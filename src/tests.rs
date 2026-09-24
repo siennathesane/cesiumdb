@@ -9,6 +9,7 @@ use crate::{
     Batch::Put,
     Db,
     DbOptions,
+    WalSyncMode,
 };
 
 const MAX_KEYS: u64 = 10_000;
@@ -549,4 +550,40 @@ fn test_scan_with_mvcc() {
     assert_eq!(&results[0].1[..], b"v1-updated");
     assert_eq!(&results[1].0[..], b"key2");
     assert_eq!(&results[1].1[..], b"v2");
+}
+
+/// Regression (found by the WAL perf run): DbOptions::build() silently
+/// dropped every wal_* option, so the DB always ran with WAL defaults
+/// regardless of configuration.
+#[test]
+fn test_wal_options_survive_dboptions_build() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut opts = DbOptions::default();
+    opts.data_dir(dir.path().to_path_buf())
+        .wal_sync_mode(WalSyncMode::PerCommit)
+        .wal_segment_size(1024 * 1024)
+        .wal_buffer_bytes(64 * 1024)
+        .wal_fsync_interval(std::time::Duration::from_millis(25));
+    let db = Db::open(opts).unwrap();
+
+    // observable effect: PerCommit must fdatasync before each Ok — the
+    // committer's fsync counter must be nonzero right after a write
+    db.put(b"k", b"v").unwrap();
+    let m = db.wal_metrics().expect("wal present for durable db");
+    assert!(m.fsyncs >= 1, "PerCommit option was dropped: fsyncs={m:?}");
+    db.close().unwrap();
+}
+
+/// WAL disabled through DbOptions really disables it.
+#[test]
+fn test_wal_disabled_survives_dboptions_build() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut opts = DbOptions::default();
+    opts.data_dir(dir.path().to_path_buf())
+        .wal_enabled(false);
+    let db = Db::open(opts).unwrap();
+    db.put(b"k", b"v").unwrap();
+    assert!(db.wal_metrics().is_none(), "wal_enabled(false) was dropped");
+    assert!(!dir.path().join("wal").exists() || dir.path().join("wal").read_dir().map(|mut d| d.next().is_none()).unwrap_or(true));
+    db.close().unwrap();
 }

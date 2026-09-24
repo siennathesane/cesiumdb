@@ -101,7 +101,7 @@ impl SegmentBuilder {
             )));
         }
 
-        let key_mmap = match Map::open(key_path) {
+        let key_mmap = match Map::open_read_only(key_path) {
             | Ok(v) => v,
             | Err(e) => return Err(e),
         };
@@ -205,7 +205,7 @@ impl SegmentBuilder {
             )));
         }
 
-        let val_mmap = match Map::open(val_path) {
+        let val_mmap = match Map::open_read_only(val_path) {
             | Ok(v) => v,
             | Err(e) => return Err(e),
         };

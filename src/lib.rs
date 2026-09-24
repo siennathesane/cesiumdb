@@ -94,6 +94,7 @@ bench_pub_mod!(segment_writer);
 pub(crate) mod simd;
 pub(crate) mod state;
 mod stats;
+pub mod wal;
 bench_pub_mod!(utils);
 bench_pub_mod!(version);
 
@@ -116,13 +117,16 @@ pub use db_options::{
     Batch,
     DbOptions,
 };
-pub use scan::OwnedSegmentIterator;
 pub use scan::{
     DbScanIterator,
+    OwnedSegmentIterator,
     ReadAmpStats,
 };
-
 pub use version::VersionStats;
+pub use wal::{
+    WalMetricsSnapshot,
+    WalSyncMode,
+};
 
 /// The core CesiumDB API. Use this to create or open a database, and perform
 /// point lookups and batch operations.
@@ -264,6 +268,24 @@ impl Db {
     /// delays under heavy write scenarios.
     pub fn sync(&self) -> Result<(), CesiumError> {
         self.inner.sync()
+    }
+
+    /// Snapshot of the write-ahead log telemetry counters.
+    /// `None` when the WAL is disabled (in-memory database or
+    /// `wal_enabled(false)`).
+    pub fn wal_metrics(&self) -> Option<WalMetricsSnapshot> {
+        self.inner.wal.as_ref().map(|wal| wal.metrics_snapshot())
+    }
+
+    /// Durability barrier for the write-ahead log: forces
+    /// an fsync of the WAL tail and returns once every previously-acked write
+    /// is durable. Cheap compared to [`Db::sync`] — no memtable freeze, no
+    /// flush, no rotation. No-op when the WAL is disabled.
+    pub fn sync_wal(&self) -> Result<(), CesiumError> {
+        match self.inner.wal.as_ref() {
+            | Some(wal) => wal.sync_tail(),
+            | None => Ok(()),
+        }
     }
 
     /// Close the database. This performs an orderly shutdown:

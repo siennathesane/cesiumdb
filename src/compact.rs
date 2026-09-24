@@ -57,11 +57,11 @@ fn reopen_segment_for_reading(
     let key_path = output_path.join(key_id.to_string());
     let val_path = output_path.join(val_id.to_string());
 
-    let key_map = Arc::new(match Map::open(key_path) {
+    let key_map = Arc::new(match Map::open_read_only(key_path) {
         | Ok(v) => v,
         | Err(e) => return Err(e),
     });
-    let val_map = Arc::new(match Map::open(val_path) {
+    let val_map = Arc::new(match Map::open_read_only(val_path) {
         | Ok(v) => v,
         | Err(e) => return Err(e),
     });
@@ -413,11 +413,11 @@ pub fn flush_memtable(
     let key_path = output_path.join(key_id.to_string());
     let val_path = output_path.join(val_id.to_string());
 
-    let key_map = Arc::new(match Map::open(key_path) {
+    let key_map = Arc::new(match Map::open_read_only(key_path) {
         | Ok(v) => v,
         | Err(e) => return Err(e),
     });
-    let val_map = Arc::new(match Map::open(val_path) {
+    let val_map = Arc::new(match Map::open_read_only(val_path) {
         | Ok(v) => v,
         | Err(e) => return Err(e),
     });

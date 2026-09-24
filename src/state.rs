@@ -35,6 +35,10 @@ use crate::{
         CesiumError,
         FsError,
     },
+    keypair::{
+        KeyBytes,
+        ValueBytes,
+    },
     levels::KeyRange,
     manifest_reader::ManifestReader,
     manifest_writer::ManifestWriter,
@@ -45,6 +49,12 @@ use crate::{
     version::{
         VersionEdit,
         VersionManager,
+    },
+    wal::{
+        WalManager,
+        WalOptions,
+        WalSyncMode,
+        recover as wal_recover,
     },
 };
 
@@ -68,6 +78,20 @@ pub struct DbStorageBuilder {
     pub scheduler_config: SchedulerConfig,
     /// Base path for database storage
     pub base_path: Option<PathBuf>,
+    /// Enable the write-ahead log (default: on when `base_path` is set).
+    pub wal_enabled: bool,
+    /// WAL directory override (default: `<base_path>/wal`).
+    pub wal_dir: Option<PathBuf>,
+    /// WAL sync mode (default: [`WalSyncMode::Group`]).
+    pub wal_sync_mode: WalSyncMode,
+    /// Background fsync interval for `Group` mode (default 100 ms). The
+    /// power-loss window of acked writes is bounded by this interval.
+    pub wal_fsync_interval: Duration,
+    /// WAL file rotation size (default 64 MiB; secondary trigger — the
+    /// primary is the memtable swap).
+    pub wal_segment_size: u64,
+    /// Pending-buffer cap before appends park (default 8 MiB).
+    pub wal_buffer_bytes: usize,
 }
 
 impl DbStorageBuilder {
@@ -80,7 +104,54 @@ impl DbStorageBuilder {
             memtable_size: DEFAULT_MEMTABLE_SIZE_IN_BYTES,
             scheduler_config: SchedulerConfig::default(),
             base_path: None,
+            wal_enabled: true,
+            wal_dir: None,
+            wal_sync_mode: WalSyncMode::Group,
+            wal_fsync_interval: Duration::from_millis(100),
+            wal_segment_size: 64 * 1024 * 1024,
+            wal_buffer_bytes: 8 * 1024 * 1024,
         }
+    }
+
+    /// Enables/disables the write-ahead log (default: on for durable
+    /// databases). With no `base_path` the database is in-memory and the WAL
+    /// stays off regardless.
+    pub fn wal_enabled(mut self, enabled: bool) -> Self {
+        self.wal_enabled = enabled;
+        self
+    }
+
+    /// Overrides the WAL directory (default `<base_path>/wal`).
+    pub fn wal_dir(mut self, dir: PathBuf) -> Self {
+        self.wal_dir = Some(dir);
+        self
+    }
+
+    /// Sets the WAL sync mode: `Group` (default) acks once
+    /// bytes reach the OS; `PerCommit` acks once bytes are fdatasynced;
+    /// `Off` queues (benchmark parity with pre-WAL behavior).
+    pub fn wal_sync_mode(mut self, mode: WalSyncMode) -> Self {
+        self.wal_sync_mode = mode;
+        self
+    }
+
+    /// Sets the background fsync interval for `Group` mode (default 100 ms).
+    pub fn wal_fsync_interval(mut self, interval: Duration) -> Self {
+        self.wal_fsync_interval = interval;
+        self
+    }
+
+    /// Sets the WAL file rotation size (default 64 MiB).
+    pub fn wal_segment_size(mut self, size: u64) -> Self {
+        self.wal_segment_size = size;
+        self
+    }
+
+    /// Sets the WAL pending-buffer cap (default 8 MiB) — the backpressure
+    /// point where appenders park until the committer drains.
+    pub fn wal_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.wal_buffer_bytes = bytes;
+        self
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
@@ -156,6 +227,8 @@ pub struct DbStorageState {
     /// Notification channel to wake the flusher when new frozen memtables
     /// arrive
     flush_notify_tx: Option<Sender<()>>,
+    /// Write-ahead log manager; `None` when disabled.
+    pub(crate) wal: Option<Arc<WalManager>>,
 }
 
 impl DbStorageState {
@@ -177,8 +250,13 @@ impl DbStorageState {
                     Arc::new(VersionManager::new(DEFAULT_NUM_LEVELS))
                 },
                 | Err(e) => {
-                    tracing::warn!("Failed to recover from manifest: {:?}, starting fresh", e);
-                    Arc::new(VersionManager::new(DEFAULT_NUM_LEVELS))
+                    // a manifest read error is fatal.
+                    // Starting fresh here would silently discard the whole
+                    // database on a corrupt manifest.
+                    return Err(CesiumError::InitializationError(format!(
+                        "manifest replay failed; refusing to open (on-disk state \
+                         preserved for recovery): {e}"
+                    )));
                 },
             }
         } else {
@@ -224,6 +302,116 @@ impl DbStorageState {
             None
         };
 
+        // ---------------- WAL setup ---------------
+        // Order: create dir → acquire LOCK (fails on second instance) →
+        // recovery (sweep files ≤ HIGHWATER, replay the rest, quarantine
+        // torn tails) → rebuild memtables (freeze+queue recovered
+        // generations in order; newest becomes the live memtable) → open
+        // the committer on the recovered active file.
+        // WAL setup runs only for durable databases with the WAL enabled
+        // (default on when base_path is set; forced off for
+        // in-memory databases or wal_enabled(false))
+        let wal_requested = base_path.is_some() && opts.wal_enabled;
+        let (wal, initial_memtable) = if wal_requested {
+            let path = base_path.as_ref().expect("wal_requested implies base_path");
+            let wal_dir = opts.wal_dir.clone().unwrap_or_else(|| path.join("wal"));
+            std::fs::create_dir_all(&wal_dir)
+                .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
+            let lock = WalManager::acquire_lock(&wal_dir)?;
+            let high = WalManager::read_high_water(&wal_dir);
+            let (files, stats) =
+                wal_recover(&*std::sync::Arc::new(crate::wal::RealWalIo), &wal_dir, high)?;
+
+            // rebuild memtables: recovered generations keep their file's id
+            // and run with an enlarged soft cap — replayed bytes equal what
+            // the pre-crash memtable held, and the swap machinery must not
+            // reject a full recovery mid-replay (the live memtable swaps
+            // normally afterwards)
+            let recovered_cap = opts.memtable_size.saturating_mul(2);
+            let mut frozen_guard = frozen_memtables.lock();
+            let mut live: Option<Arc<Memtable>> = None;
+            let last_idx = files.len().saturating_sub(1);
+            for (idx, file) in files.iter().enumerate() {
+                let mt = Arc::new(Memtable::new(file.memtable_id, recovered_cap));
+                for batch in &file.batches {
+                    for op in batch {
+                        let (key, val) = match op {
+                            | crate::wal::format::WalOp::Put { ns, ts, key, value } => (
+                                KeyBytes::new(*ns, key.clone(), *ts),
+                                ValueBytes::new(*ns, value.clone()),
+                            ),
+                            | crate::wal::format::WalOp::Delete { ns, ts, key } => (
+                                KeyBytes::new(*ns, key.clone(), *ts),
+                                ValueBytes::new_tombstone(*ns),
+                            ),
+                        };
+                        // replay through the normal write entry point; the
+                        // enlarged cap means a full batch always fits, but
+                        // keep making progress even if it doesn't
+                        let mut remaining: &[(KeyBytes, ValueBytes)] = &[(key, val)];
+                        loop {
+                            match mt.put_batch(remaining) {
+                                | Ok(w) if w == remaining.len() => break,
+                                | Ok(w) => remaining = &remaining[w..],
+                                | Err(crate::errs::MemtableError::MemtableIsFrozen) => {
+                                    // cannot happen pre-freeze; defensive
+                                    break;
+                                },
+                                | Err(e) => {
+                                    return Err(CesiumError::MemtableError(e));
+                                },
+                            }
+                        }
+                    }
+                }
+                if idx != last_idx {
+                    mt.freeze();
+                    frozen_guard.push(mt);
+                } else {
+                    live = Some(mt);
+                }
+            }
+            drop(frozen_guard);
+
+            tracing::info!(
+                swept_files = stats.swept_files,
+                replayed_files = stats.replayed_files,
+                quarantined = stats.quarantined_files,
+                ops = stats.ops,
+                high = stats.high,
+                live_id = stats.live_memtable_id,
+                next_id = stats.next_memtable_id,
+                "WAL recovery complete"
+            );
+
+            let live_id = stats.live_memtable_id;
+            let live = live.unwrap_or_else(|| {
+                if live_id == 0 {
+                    // fresh database: normal cap
+                    Arc::new(Memtable::new(0, opts.memtable_size))
+                } else {
+                    // empty WAL dir with a nonzero HIGHWATER: live id = high
+                    Arc::new(Memtable::new(live_id, opts.memtable_size))
+                }
+            });
+
+            let manager = WalManager::open(
+                wal_dir,
+                WalOptions {
+                    sync_mode: opts.wal_sync_mode,
+                    fsync_interval: opts.wal_fsync_interval,
+                    segment_size: opts.wal_segment_size,
+                    buffer_bytes: opts.wal_buffer_bytes,
+                },
+                lock,
+                live_id,
+                stats.resume_active,
+            )?;
+            (Some(Arc::new(manager)), live)
+        } else {
+            (None, Arc::new(Memtable::new(0, opts.memtable_size)))
+        };
+
         // Spawn background flusher thread if we have a base_path
         let flusher_thread = if let Some(ref path) = base_path {
             let frozen_clone = Arc::clone(&frozen_memtables);
@@ -234,6 +422,7 @@ impl DbStorageState {
             let path_clone = Arc::clone(path);
             let flush_rx = flush_rx.clone();
             let registry_clone = registry.clone();
+            let wal_clone = wal.clone();
 
             Some(thread::spawn(move || {
                 Self::background_flusher(
@@ -245,6 +434,7 @@ impl DbStorageState {
                     path_clone,
                     flush_rx,
                     registry_clone,
+                    wal_clone,
                 );
             }))
         } else {
@@ -252,7 +442,7 @@ impl DbStorageState {
         };
 
         Ok(Self {
-            curr_memtable: RwLock::new(Arc::new(Memtable::new(0, opts.memtable_size))),
+            curr_memtable: RwLock::new(initial_memtable),
             frozen_memtables,
             version_manager,
             compaction_manager,
@@ -267,6 +457,7 @@ impl DbStorageState {
             } else {
                 None
             },
+            wal,
         })
     }
 
@@ -280,6 +471,7 @@ impl DbStorageState {
         base_path: Arc<PathBuf>,
         _flush_rx: Receiver<()>,
         registry: Option<Arc<SegmentRegistry>>,
+        wal: Option<Arc<WalManager>>,
     ) {
         while !shutdown.load(Ordering::Relaxed) {
             // Check if we need to flush
@@ -320,8 +512,13 @@ impl DbStorageState {
                             let key_range =
                                 KeyRange::new(min_key.clone(), max_key.clone(), segment_id);
 
-                            // Log to manifest BEFORE updating version (write-ahead)
-                            if let Some(ref manifest_writer) = manifest {
+                            // Log to manifest BEFORE updating version (write-ahead).
+                            // An append error is fatal to this flush: the segment
+                            // must not become visible while its edit is not in the
+                            // manifest — GC would then reclaim the WAL and the data
+                            // would be lost on restart. Leave the memtable queued
+                            // for a retry.
+                            let manifest_ok = if let Some(ref manifest_writer) = manifest {
                                 let edit = VersionEdit::AddL0Segment {
                                     segment_id,
                                     key_range: (min_key, max_key),
@@ -336,19 +533,34 @@ impl DbStorageState {
                                         if manifest_guard.entry_count() % 10 == 0 {
                                             let _ = manifest_guard.sync();
                                         }
+                                        true
                                     },
                                     | Err(e) => {
-                                        tracing::error!(error = ?e, "Failed to write to manifest");
+                                        tracing::error!(error = ?e, "Failed to write to manifest; skipping version update for this flush");
+                                        false
                                     },
                                 }
-                                // Lock released here when manifest_guard goes
-                                // out of scope
+                            } else {
+                                // no manifest ⇒ nothing durable to protect
+                                true
+                            };
+                            if !manifest_ok {
+                                break;
                             }
 
                             // Register the new L0 Segment with VersionManager
                             version_manager.update(|version| {
                                 version.add_to_l0(segment.clone(), key_range);
                             });
+
+                            // WAL GC: the flush is
+                            // durable — manifest edit recorded, segment
+                            // closed (msync'd). The GC helper performs the
+                            // segment/directory fsyncs and reclaims the
+                            // memtable's WAL files contiguously.
+                            if let Some(ref wal) = wal {
+                                wal.gc_after_flush(memtable_to_flush.id(), &segment_path);
+                            }
 
                             // Register the segment with the registry for lifecycle tracking
                             if let Some(ref reg) = registry {
@@ -472,6 +684,12 @@ impl DbStorageState {
 
         self.curr_memtable = new_table;
 
+        // WAL rotation request: flag only — the committer
+        // performs the file switch at its next group boundary. Non-blocking.
+        if let Some(ref wal) = self.wal {
+            wal.request_rotate(next_id);
+        }
+
         // Wake the background flusher if it's sleeping
         if let Some(ref tx) = self.flush_notify_tx {
             let _ = tx.try_send(());
@@ -499,31 +717,42 @@ impl DbStorageState {
     /// Performs an orderly shutdown of the database storage layer.
     ///
     /// 1. Freezes the current memtable and waits for background flusher to
-    ///    drain
+    /// drain
     /// 2. Shuts down the compaction manager
     /// 3. Syncs manifest to disk
     /// 4. Runs final segment cleanup
     pub fn shutdown(&mut self) -> Result<(), crate::errs::CesiumError> {
-        // 1. Signal shutdown first so flusher stops
+        // 1. Freeze current memtable FIRST: this sets the final WAL rotation
+        // flag so the committer's drain closes the tail
+        // file for the last generation.
+        self.new_memtable();
+
+        // 2. Drain the WAL committer: pending records written + fsynced +
+        // committer joined before anything else.
+        // Stranded PerCommit waiters wake with WalError::ShuttingDown.
+        if let Some(ref wal) = self.wal {
+            wal.shutdown_and_join();
+        }
+
+        // 3. Signal shutdown so the flusher stops, then join
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = self.flusher_thread.take() {
             let _ = handle.join();
         }
 
-        // 2. Freeze current memtable
-        self.new_memtable();
-
-        // 3. Drain any remaining frozen memtables ourselves
+        // 4. Drain any remaining frozen memtables ourselves (GC included;
+        // the committer is down, so its liveness guard no longer defers)
         self.drain_frozen_memtables();
 
-        // 4. Drop compaction manager (joins bg_thread + executor)
+        // 5. Drop compaction manager (joins bg_thread + executor)
         self.compaction_manager.take();
 
-        // 5. Sync manifest to ensure all edits are persisted
-        if let Some(ref manifest) = self.manifest
-            && let Err(e) = manifest.lock().sync() {
-                tracing::error!(error = ?e, "Failed to sync manifest during shutdown");
-            }
+        // 6. Sync manifest to ensure all edits are persisted
+        if let Some(ref manifest) = self.manifest &&
+            let Err(e) = manifest.lock().sync()
+        {
+            tracing::error!(error = ?e, "Failed to sync manifest during shutdown");
+        }
 
         Ok(())
     }
@@ -538,10 +767,11 @@ impl DbStorageState {
         self.drain_frozen_memtables();
 
         // Sync manifest to ensure all version edits are persisted
-        if let Some(ref manifest) = self.manifest
-            && let Err(e) = manifest.lock().sync() {
-                tracing::error!(error = ?e, "Failed to sync manifest during sync()");
-            }
+        if let Some(ref manifest) = self.manifest &&
+            let Err(e) = manifest.lock().sync()
+        {
+            tracing::error!(error = ?e, "Failed to sync manifest during sync()");
+        }
 
         Ok(())
     }
@@ -565,13 +795,15 @@ impl DbStorageState {
             let segment_id = self.version_manager.next_segment_id();
             let segment_path = base_path.join("segments").join(segment_id.to_string());
 
-            match flush_memtable(memtable.clone(), segment_path, segment_id) {
+            match flush_memtable(memtable.clone(), segment_path.clone(), segment_id) {
                 | Ok((segment, min_key, max_key)) => {
                     // Create KeyRange before moving min/max into manifest edit
                     let key_range = KeyRange::new(min_key.clone(), max_key.clone(), segment_id);
 
-                    // Log to manifest BEFORE updating version (write-ahead)
-                    if let Some(ref manifest_writer) = self.manifest {
+                    // Log to manifest BEFORE updating version (write-ahead);
+                    // an append error skips the version update so the segment
+                    // never becomes visible without its edit
+                    let manifest_ok = if let Some(ref manifest_writer) = self.manifest {
                         let edit = VersionEdit::AddL0Segment {
                             segment_id,
                             key_range: (min_key, max_key),
@@ -586,17 +818,31 @@ impl DbStorageState {
                                 if manifest_writer.lock().entry_count() % 10 == 0 {
                                     let _ = manifest_writer.lock().sync();
                                 }
+                                true
                             },
                             | Err(e) => {
-                                tracing::error!(error = ?e, "Failed to write to manifest during drain");
+                                tracing::error!(error = ?e, "Failed to write to manifest during drain; skipping version update");
+                                false
                             },
                         }
+                    } else {
+                        true
+                    };
+                    if !manifest_ok {
+                        break;
                     }
 
                     // Register the new L0 Segment with VersionManager
                     self.version_manager.update(|version| {
                         version.add_to_l0(segment.clone(), key_range);
                     });
+
+                    // WAL GC — same shared helper the
+                    // background flusher uses, so sync()/shutdown() drains
+                    // reclaim WAL files too
+                    if let Some(ref wal) = self.wal {
+                        wal.gc_after_flush(memtable.id(), &segment_path);
+                    }
 
                     // Only remove if this memtable is still at the front
                     // (another thread may have already removed it)
@@ -616,6 +862,13 @@ impl DbStorageState {
 
 impl Drop for DbStorageState {
     fn drop(&mut self) {
+        // WAL first: signal + join the committer, then
+        // the LOCK file drops (flock released) only after the committer is
+        // gone. Idempotent when shutdown() already ran.
+        if let Some(ref wal) = self.wal {
+            wal.shutdown_and_join();
+        }
+
         // Signal shutdown to flusher
         self.shutdown.store(true, Ordering::Relaxed);
 
@@ -744,7 +997,8 @@ mod tests {
             .block_size(custom_block_size)
             .target_segment_size(custom_segment_size)
             .num_memtable_limit(custom_memtable_limit)
-            .build().unwrap();
+            .build()
+            .unwrap();
 
         // verify state is created successfully
         let current = state.lock().current_memtable();
@@ -757,7 +1011,8 @@ mod tests {
             .block_size(4096)
             .target_segment_size(8192)
             .num_memtable_limit(6)
-            .build().unwrap();
+            .build()
+            .unwrap();
 
         assert_eq!(state.lock().current_memtable().id(), 0);
     }

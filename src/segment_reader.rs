@@ -80,7 +80,7 @@ pub(crate) struct SegmentReader {
     pub(crate) key_index: Arc<parking_lot::RwLock<Index>>,
     pub(crate) visible_key_blocks: usize,
     pub(crate) visible_val_blocks: usize,
-    value_block_cache: parking_lot::Mutex<BlockCache<8>>,
+    value_block_cache: parking_lot::Mutex<BlockCache<64>>,
 }
 
 impl SegmentReader {

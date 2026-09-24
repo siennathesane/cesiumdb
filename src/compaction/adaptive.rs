@@ -97,8 +97,8 @@ pub struct AdaptiveExecutor {
     /// Version manager
     version_manager: Arc<VersionManager>,
 
-    /// Worker threads
-    workers: parking_lot::Mutex<Vec<thread::JoinHandle<()>>>,
+    /// Worker threads (Arc so monitor can append scaled-up workers)
+    workers: Arc<parking_lot::Mutex<Vec<thread::JoinHandle<()>>>>,
 
     /// Shutdown signal
     shutdown: Arc<AtomicBool>,
@@ -136,7 +136,7 @@ impl AdaptiveExecutor {
         let desired_workers = Arc::new(AtomicUsize::new(limits.min_workers));
         let jobs_completed = Arc::new(AtomicU64::new(0));
 
-        let mut workers = Vec::new();
+        let workers = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         // Start initial worker threads
         for _ in 0..limits.min_workers {
@@ -149,7 +149,7 @@ impl AdaptiveExecutor {
                 Arc::clone(&desired_workers),
                 Arc::clone(&jobs_completed),
             );
-            workers.push(worker);
+            workers.lock().push(worker);
         }
         worker_count.store(limits.min_workers, Ordering::Relaxed);
 
@@ -162,6 +162,7 @@ impl AdaptiveExecutor {
             Arc::clone(&worker_count),
             Arc::clone(&desired_workers),
             Arc::clone(&jobs_completed),
+            Arc::clone(&workers),
             limits,
         );
 
@@ -169,7 +170,7 @@ impl AdaptiveExecutor {
             executor,
             queue,
             version_manager,
-            workers: parking_lot::Mutex::new(workers),
+            workers,
             shutdown,
             limits,
             active_workers,
@@ -252,6 +253,7 @@ impl AdaptiveExecutor {
         worker_count: Arc<AtomicUsize>,
         desired_workers: Arc<AtomicUsize>,
         jobs_completed: Arc<AtomicU64>,
+        workers: Arc<parking_lot::Mutex<Vec<thread::JoinHandle<()>>>>,
         limits: ResourceLimits,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
@@ -277,10 +279,7 @@ impl AdaptiveExecutor {
                     // Spawn the additional worker immediately
                     let current_count = worker_count.load(Ordering::Relaxed);
                     if current_count < new_desired {
-                        // We don't store the handle since workers are in the Mutex
-                        // and we can't access it from here. The worker will self-manage
-                        // its lifecycle via worker_count.
-                        let _handle = Self::spawn_worker(
+                        let handle = Self::spawn_worker(
                             Arc::clone(&executor),
                             Arc::clone(&queue),
                             Arc::clone(&shutdown),
@@ -289,6 +288,7 @@ impl AdaptiveExecutor {
                             Arc::clone(&desired_workers),
                             Arc::clone(&jobs_completed),
                         );
+                        workers.lock().push(handle);
                         worker_count.fetch_add(1, Ordering::Relaxed);
                     }
 
@@ -367,6 +367,16 @@ impl AdaptiveExecutor {
 impl Drop for AdaptiveExecutor {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+
+        // Wait for monitor to finish
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+
+        // Wait for all workers to finish (includes initial + monitor-spawned)
+        for worker in self.workers.lock().drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 

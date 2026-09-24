@@ -386,18 +386,12 @@ impl VersionSet {
     pub fn new(sequence: u64, num_levels: usize) -> Self {
         let mut levels = Vec::with_capacity(num_levels);
 
-        // L1-L2: Transition zone, can be tiered or leveled depending on workload
-        for level_num in 1..=2 {
-            levels.push(Level::new(
-                level_num,
-                CompactionStrategy::default_l0(),
-                Self::max_size_for_level(level_num),
-                Self::target_file_size_for_level(level_num),
-            ));
-        }
-
-        // L3+: Leveled compaction for read optimization
-        for level_num in 3..=num_levels as u8 {
+        // L1+: Leveled compaction for read optimization.
+        // L1 is the transition from overlapping L0 to strict leveled hierarchy.
+        // Using leveled here matches RocksDB/LevelDB and keeps read amplification
+        // bounded by the number of levels (O(log N)) instead of the number of
+        // segments (O(N)) for the hot L1-L2 zone.
+        for level_num in 1..=num_levels as u8 {
             levels.push(Level::new(
                 level_num,
                 CompactionStrategy::default_leveled(),
@@ -572,13 +566,10 @@ mod tests {
         assert_eq!(version.l0.len(), 0);
         assert_eq!(version.total_segments, 0);
 
-        // Check that strategies are set correctly
-        assert_eq!(version.levels[0].strategy, CompactionStrategy::default_l0()); // L1
-        assert_eq!(version.levels[1].strategy, CompactionStrategy::default_l0()); // L2
-        assert_eq!(
-            version.levels[2].strategy,
-            CompactionStrategy::default_leveled()
-        ); // L3
+        // Check that strategies are set correctly (all leveled for read optimization)
+        for level in &version.levels {
+            assert_eq!(level.strategy, CompactionStrategy::default_leveled());
+        }
     }
 
     #[test]

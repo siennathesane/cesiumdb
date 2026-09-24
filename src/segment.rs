@@ -242,7 +242,7 @@ pub struct Segment {
     bytes_written: AtomicU64,
 
     /// Small per-segment value block cache for hot keys.
-    val_block_cache: parking_lot::Mutex<BlockCache<8>>,
+    val_block_cache: parking_lot::Mutex<BlockCache<64>>,
 
     /// Pre-computed visible block counts (valid for read-only segments).
     visible_key_blocks: usize,

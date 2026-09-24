@@ -82,20 +82,23 @@ impl ManifestReader {
                             offset += bytes_read;
                         },
                         | Err(e) => {
-                            // Log warning but continue
-                            tracing::warn!(
-                                "Failed to decode VersionEdit at offset {}: {:?}",
-                                offset,
-                                e
-                            );
-                            break;
+                            // never silently truncate the
+                            // edit log and replay a prefix. A bad edit at a
+                            // known offset means the manifest is not fully
+                            // interpretable — fail the open loudly instead of
+                            // silently dropping this and every later edit.
+                            return Err(ManifestError::CorruptEntry {
+                                offset: offset as u64,
+                                reason: format!("version edit failed to decode: {e}"),
+                            });
                         },
                     }
                 },
                 | Err(e) => {
-                    // Log warning but return edits parsed so far
-                    tracing::warn!("Corruption detected at offset {}: {:?}", offset, e);
-                    break;
+                    return Err(ManifestError::CorruptEntry {
+                        offset: offset as u64,
+                        reason: format!("entry framing/CRC failed: {e}"),
+                    });
                 },
             }
         }
@@ -133,16 +136,60 @@ impl ManifestReader {
         // Create initial version set
         let mut version = VersionSet::new(0, num_levels);
 
-        // Apply all edits
+        // Apply all edits. An apply failure means a referenced segment could
+        // not be opened. Two very different cases hide in there (
+        //
+        // 1. Benign: the segment was superseded by a later compaction edit
+        // (RemoveL0Segment/RemoveSegment) and reclaimed — replay eager-
+        // opens every historical Add edit, so cleaned-up intermediates
+        // fail here but must NOT fail the open.
+        // 2. Fatal: the segment is still LIVE in the final version set and
+        // its data is missing — a real hole (possibly reclaimed while
+        // the manifest lost its edit). Fail the open loudly.
+        let mut failed_adds: Vec<(Option<u8>, u64)> = Vec::new();
         for edit in edits {
-            // Note: apply() can fail if segments are missing, but we ignore
-            // those errors during recovery to be resilient
             match edit.apply(&mut version, base_path) {
                 | Ok(()) => {},
-                | Err(e) => {
-                    tracing::warn!("Failed to apply edit during recovery: {:?}", e);
-                    // Continue with other edits
+                | Err(e) => match edit {
+                    | VersionEdit::AddL0Segment { segment_id, .. } => {
+                        tracing::warn!(segment_id, error = ?e, "manifest replay: L0 segment unopenable");
+                        failed_adds.push((None, segment_id));
+                    },
+                    | VersionEdit::AddSegment {
+                        level, segment_id, ..
+                    } => {
+                        tracing::warn!(segment_id, level, error = ?e, "manifest replay: segment unopenable");
+                        failed_adds.push((Some(level), segment_id));
+                    },
+                    | other => {
+                        tracing::warn!(error = ?e, edit = ?other, "manifest replay: edit failed to apply");
+                    },
                 },
+            }
+        }
+
+        // final-state integrity: a failed ADD whose segment is still
+        // live in the recovered version is missing data — refuse to open.
+        for (level, segment_id) in failed_adds {
+            let live = match level {
+                | None => version
+                    .l0_key_ranges
+                    .iter()
+                    .any(|r| r.segment_id == segment_id),
+                | Some(lvl) => version
+                    .levels
+                    .get(lvl as usize)
+                    .is_some_and(|l| l.key_ranges.iter().any(|r| r.segment_id == segment_id)),
+            };
+            if live {
+                return Err(ManifestError::CorruptEntry {
+                    offset: 0,
+                    reason: format!(
+                        "segment {segment_id} is referenced by the recovered state but its \
+                         files are missing or unreadable — refusing to open (on-disk state \
+                         preserved for recovery)"
+                    ),
+                });
             }
         }
 
@@ -152,6 +199,8 @@ impl ManifestReader {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -312,10 +361,66 @@ mod tests {
             file.write_all(&[0xff; 100]).unwrap();
         }
 
-        // Should read the 2 valid edits and stop at corruption
+        // corruption is a hard error naming the
+        // offset — never a silent prefix replay.
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let edits = reader.read_all_edits().unwrap();
+        let err = reader.read_all_edits().unwrap_err();
+        match err {
+            | ManifestError::CorruptEntry { offset, reason } => {
+                assert!(offset >= 48, "corruption is past the header");
+                assert!(reason.contains("framing/CRC"));
+            },
+            | other => panic!("expected CorruptEntry, got {other:?}"),
+        }
+    }
 
-        assert_eq!(edits.len(), 2);
+    /// an unknown edit type must also hard-fail (the type byte is
+    /// outside the entry CRC, so skipping "unknown but CRC-valid" could
+    /// silently drop a live edit whose type byte flipped).
+    #[test]
+    fn test_unknown_edit_type_hard_fails() {
+        use bytes::{
+            BufMut,
+            BytesMut,
+        };
+
+        let temp_dir = TempDir::new().unwrap();
+        {
+            let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
+            writer
+                .append_edit(&VersionEdit::UpdateSequence { sequence: 1 })
+                .unwrap();
+            writer.sync().unwrap();
+
+            // hand-craft an entry with an unknown type but a valid CRC over
+            // its payload: the reader must still reject it
+            let payload = {
+                let mut b = BytesMut::new();
+                b.put_u8(0x99);
+                b.freeze()
+            };
+            let entry = crate::manifest::EditEntry::new(0x99, payload);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(temp_dir.path().join("MANIFEST"))
+                .unwrap();
+            file.write_all(&entry.encode()).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
+        let err = reader.read_all_edits().unwrap_err();
+        assert!(matches!(err, ManifestError::CorruptEntry { .. }));
+    }
+
+    /// a missing manifest still means a fresh database (no error).
+    #[test]
+    fn test_missing_manifest_is_fresh_start() {
+        let temp_dir = TempDir::new().unwrap();
+        let result = ManifestReader::recover_version_set(temp_dir.path(), 7).unwrap();
+        assert!(
+            result.is_none(),
+            "missing manifest ⇒ Ok(None): a fresh start"
+        );
     }
 }

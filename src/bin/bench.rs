@@ -65,6 +65,7 @@ struct Args {
     l0_stop: usize,
     max_background_jobs: usize,
     max_db_size_gb: u64,
+    wal_mode: String,
 }
 
 impl Default for Args {
@@ -91,6 +92,7 @@ impl Default for Args {
             l0_stop: 16,
             max_background_jobs: 8,
             max_db_size_gb: 0,
+            wal_mode: "group".to_string(),
         }
     }
 }
@@ -154,6 +156,9 @@ fn parse_args() -> Args {
             | "--l0_stop" => args.l0_stop = get_val(&mut value, &mut i).parse().unwrap(),
             | "--max_background_jobs" => {
                 args.max_background_jobs = get_val(&mut value, &mut i).parse().unwrap();
+            }
+            | "--wal_mode" => {
+                args.wal_mode = get_val(&mut value, &mut i).to_lowercase();
             },
             | "--max_db_size_gb" => {
                 args.max_db_size_gb = get_val(&mut value, &mut i).parse().unwrap();
@@ -313,6 +318,25 @@ fn open_db(args: &Args) -> Arc<Db> {
     scheduler.target_segment_size = args.target_segment_size;
     scheduler.target_file_size_multiplier = args.target_file_size_multiplier;
     opts.scheduler_config(scheduler);
+
+    match args.wal_mode.as_str() {
+        | "group" => {
+            opts.wal_enabled(true);
+            opts.wal_sync_mode(cesiumdb::WalSyncMode::Group);
+        },
+        | "percommit" => {
+            opts.wal_enabled(true);
+            opts.wal_sync_mode(cesiumdb::WalSyncMode::PerCommit);
+        },
+        | "off" => {
+            opts.wal_enabled(true);
+            opts.wal_sync_mode(cesiumdb::WalSyncMode::Off);
+        },
+        | "none" => {
+            opts.wal_enabled(false);
+        },
+        | other => panic!("unknown --wal_mode {other} (group|percommit|off|none)"),
+    }
 
     // Note: block_size isn't directly exposed on DbOptions yet.
     Db::open(opts).unwrap()
@@ -511,8 +535,9 @@ fn run_readrandom(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
 fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
     let num = args.num;
     let threads = args.threads.max(2);
-    let read_threads = threads / 2;
-    let write_threads = threads - read_threads;
+    // Match RocksDB db_bench semantics: 1 writer, N-1 readers
+    let read_threads = threads - 1;
+    let write_threads = 1;
     let duration = if args.duration > 0 { args.duration } else { 30 };
 
     let read_ops = Arc::new(AtomicU64::new(0));
@@ -680,6 +705,27 @@ fn run_stats(db: &Arc<Db>) {
     if let Ok(stats) = db.compaction_stats() {
         println!("\n=== Compaction Statistics ===");
         println!("{}", stats);
+    }
+
+    if let Some(m) = db.wal_metrics() {
+        println!("\n=== WAL Metrics ===");
+        println!("Appends: {}  Groups: {}  Fsycns: {}", m.appends, m.groups, m.fsyncs);
+        println!(
+            "Avg fsync: {:.1} us  Bytes written: {:.2} MB  Duplicate crossings: {}",
+            m.avg_fsync_ns as f64 / 1000.0,
+            m.bytes_written as f64 / (1024.0 * 1024.0),
+            m.duplicate_crossings
+        );
+        println!(
+            "GC passes: {}  Files unlinked: {}  Retries: {}  Deferred: {}",
+            m.gc_passes, m.gc_files_unlinked, m.gc_retries, m.gc_deferred
+        );
+        println!(
+            "Recovered: {} ops / {:.2} MB / {} corrupt files",
+            m.recovered_ops,
+            m.recovered_bytes as f64 / (1024.0 * 1024.0),
+            m.corrupt_files
+        );
     }
 
     let read_amp = db.read_amp_stats();

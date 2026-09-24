@@ -23,6 +23,7 @@ use parking_lot::{
     Mutex,
     RwLock,
 };
+use rayon::prelude::*;
 
 use crate::{
     Batch::{
@@ -46,7 +47,6 @@ use crate::{
     memtable::Memtable,
     merge,
     state::DbStorageState,
-
     version::VersionManager,
 };
 
@@ -68,6 +68,9 @@ pub(crate) struct DbInner {
     pub(crate) total_gets: AtomicU64,
     pub(crate) l0_reads: AtomicU64,
     pub(crate) ln_reads: AtomicU64,
+    /// Write-ahead log: `None` when disabled or when the
+    /// database is in-memory (no base_path).
+    pub(crate) wal: Option<std::sync::Arc<crate::wal::WalManager>>,
 }
 
 impl DbInner {
@@ -111,23 +114,53 @@ impl DbInner {
 
             // Prepare key without timestamp for bloom filter checks.
             // Use SmallVec to avoid heap allocation for typical key sizes.
-            let mut key_for_bloom = smallvec::SmallVec::<[u8; 64]>::with_capacity(8 + key.as_bytes().len());
+            let mut key_for_bloom =
+                smallvec::SmallVec::<[u8; 64]>::with_capacity(8 + key.as_bytes().len());
             key_for_bloom.extend_from_slice(&key.ns().to_le_bytes());
             key_for_bloom.extend_from_slice(&key.as_bytes());
 
-            // Check L0 segments in reverse chronological order (newest first)
-            for segment in version.l0.iter().rev() {
-                self.l0_reads.fetch_add(1, Ordering::Relaxed);
-                match segment.get(&key_for_bloom) {
-                    | Ok(Some(val_bytes)) => {
-                        let val = ValueBytes::deserialize(val_bytes);
-                        if val.is_tombstone() {
-                            return Ok(None);
-                        }
-                        return Ok(Some(val));
-                    },
-                    | Ok(None) => {},
-                    | Err(e) => return Err(CesiumError::SegmentError(e)),
+            // Check L0 segments in reverse chronological order (newest first).
+            // For small L0, sequential search avoids parallel overhead.
+            // For larger L0, parallel search amortizes bloom+index costs across cores.
+            if version.l0.len() <= 2 {
+                for segment in version.l0.iter().rev() {
+                    self.l0_reads.fetch_add(1, Ordering::Relaxed);
+                    match segment.get(&key_for_bloom) {
+                        | Ok(Some(val_bytes)) => {
+                            let val = ValueBytes::deserialize(val_bytes);
+                            if val.is_tombstone() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(val));
+                        },
+                        | Ok(None) => {},
+                        | Err(e) => return Err(CesiumError::SegmentError(e)),
+                    }
+                }
+            } else {
+                let l0_results: Vec<Result<Option<Bytes>, crate::errs::SegmentError>> =
+                    self.read_pool.install(|| {
+                        version
+                            .l0
+                            .par_iter()
+                            .map(|segment| segment.get(&key_for_bloom))
+                            .collect()
+                    });
+                // Results are in forward order (oldest first), so iterate backwards
+                // to preserve newest-first semantics.
+                for result in l0_results.into_iter().rev() {
+                    self.l0_reads.fetch_add(1, Ordering::Relaxed);
+                    match result {
+                        | Ok(Some(val_bytes)) => {
+                            let val = ValueBytes::deserialize(val_bytes);
+                            if val.is_tombstone() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(val));
+                        },
+                        | Ok(None) => {},
+                        | Err(e) => return Err(CesiumError::SegmentError(e)),
+                    }
                 }
             }
 
@@ -150,7 +183,8 @@ impl DbInner {
                     }
                 } else {
                     if let Some(segment_id) = level.find_segment_for_key_binary(&key_for_bloom) {
-                        if let Some(segment) = level.segments.iter().find(|s| s.id() == segment_id) {
+                        if let Some(segment) = level.segments.iter().find(|s| s.id() == segment_id)
+                        {
                             self.ln_reads.fetch_add(1, Ordering::Relaxed);
                             match segment.get(&key_for_bloom) {
                                 | Ok(Some(val_bytes)) => {
@@ -264,8 +298,9 @@ impl DbInner {
                         | Ok(i) => i,
                         | Err(e) => return Err(CesiumError::SegmentError(e)),
                     };
-                    iters.push(Box::new(iter)
-                        as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
+                    iters
+                        .push(Box::new(iter)
+                            as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
                 }
             }
         }
@@ -294,13 +329,19 @@ impl DbInner {
     }
 
     /// Helper: write the remaining portion of a batch, swapping memtables as
-    /// needed.  Deduplicates the retry logic used by both the partial-write
-    /// and the DataExceedsMaximum paths.
+    /// needed. Deduplicates the retry logic used by the partial-write,
+    /// DataExceedsMaximum, and MemtableIsFrozen paths (
+    /// all insert paths route through here so `max_touched` tracking covers
+    /// every generation a batch's ops actually landed in).
+    ///
+    /// Returns the **highest memtable generation touched** by successful
+    /// inserts — the duplicate-on-crossing rule needs it.
     fn write_batch_with_swap(
         &self,
         batch: &[(KeyBytes, ValueBytes)],
         offset: &mut usize,
         last_attempted: &mut Arc<Memtable>,
+        max_touched: &mut u64,
     ) -> Result<(), CesiumError> {
         while *offset < batch.len() {
             self.wait_for_frozen_capacity();
@@ -319,6 +360,7 @@ impl DbInner {
             match new_mtable.put_batch(&batch[*offset..]) {
                 | Ok(w) => {
                     *offset += w;
+                    *max_touched = (*max_touched).max(new_mtable.id());
                     if *offset >= batch.len() {
                         return Ok(());
                     }
@@ -372,19 +414,36 @@ impl DbInner {
             }
         }
 
-        // Fast path: try to write entire batch to current memtable
+        // WAL integration: one append for the whole
+        // logical batch, tagged with the generation of the memtable Arc the
+        // insert will target — read once, from the same read the fast path
+        // uses. On WAL error the batch is NOT inserted (fail-stop: memory
+        // never becomes ahead of disk,
         let mtable = self.curr_memtable.read().clone();
+        let tag = mtable.id();
 
-        match mtable.put_batch(_batch.as_ref()) {
-            | Ok(written) if written == _batch.len() => {
-                // All written, done!
-                Ok(())
-            },
+        if let Some(wal) = self.wal.as_ref() {
+            let ops = wal_ops_for(&_batch);
+            wal.append(tag, &ops)?;
+        }
+
+        // max_touched: the highest generation this batch's ops actually land
+        // in. The fast path can only touch `tag`; the swap paths may touch
+        // newer generations (straddle), which is what duplicate-on-crossing
+        // covers.
+        let mut max_touched = tag;
+        let insert_result = match mtable.put_batch(_batch.as_ref()) {
+            | Ok(written) if written == _batch.len() => Ok(()),
             | Ok(written) => {
                 // Partial write - need to handle remaining with memtable swaps
                 let mut offset = written;
                 let mut last_attempted = mtable.clone();
-                self.write_batch_with_swap(&_batch, &mut offset, &mut last_attempted)
+                self.write_batch_with_swap(
+                    &_batch,
+                    &mut offset,
+                    &mut last_attempted,
+                    &mut max_touched,
+                )
             },
             | Err(e) => {
                 match e {
@@ -392,27 +451,59 @@ impl DbInner {
                         // First entry doesn't fit - same logic as partial write loop
                         let mut offset = 0usize;
                         let mut last_attempted = mtable.clone();
-                        self.write_batch_with_swap(&_batch, &mut offset, &mut last_attempted)
+                        self.write_batch_with_swap(
+                            &_batch,
+                            &mut offset,
+                            &mut last_attempted,
+                            &mut max_touched,
+                        )
                     },
                     | MtError::MemtableIsFrozen => {
-                        // Memtable was frozen during write - get current and retry
-                        let new_mtable = {
-                            let guard = self.state.lock();
-                            let new = guard.current_memtable();
-                            *self.curr_memtable.write() = new.clone();
-                            new
-                        };
-                        match new_mtable.put_batch(_batch.as_ref()) {
-                            | Ok(_) => Ok(()),
-                            | Err(e) => Err(MemtableError(e)),
-                        }
+                        // Memtable was frozen before any op was written:
+                        // route through write_batch_with_swap like the other
+                        // error arms (this arm was the
+                        // one path outside max_touched tracking, and its old
+                        // inline retry silently dropped a full batch tail
+                        // while acking).
+                        let mut offset = 0usize;
+                        let mut last_attempted = mtable.clone();
+                        self.write_batch_with_swap(
+                            &_batch,
+                            &mut offset,
+                            &mut last_attempted,
+                            &mut max_touched,
+                        )
                     },
                 }
             },
+        };
+        insert_result?;
+
+        // duplicate-on-crossing: if the batch straddled a memtable
+        // boundary, ops live in a generation newer than `tag`'s file. Append
+        // an idempotent duplicate tagged `max_touched` so at least one record
+        // is durable in a file ≥ T(B) (placement invariant P1). The
+        // duplicate is free on replay: (ns, key, ts) identifies the op and
+        // replay writes byte-identical values.
+        if max_touched > tag &&
+            let Some(wal) = self.wal.as_ref()
+        {
+            let ops = wal_ops_for(&_batch);
+            wal.append(max_touched, &ops)?;
+            wal.metrics()
+                .duplicate_crossings
+                .fetch_add(1, Ordering::Relaxed);
         }
+
+        Ok(())
     }
 
     pub(crate) fn sync(&self) -> Result<(), CesiumError> {
+        // WAL barrier first: make the tail durable before
+        // the full flush; sync_wal() is the cheap public form of this.
+        if let Some(wal) = self.wal.as_ref() {
+            wal.sync_tail()?;
+        }
         let mut guard = self.state.lock();
         guard.sync()?;
         // Update cached curr_memtable to match the new empty memtable
@@ -461,4 +552,29 @@ impl DbInner {
     pub(crate) fn frozen_memtable_count(&self) -> usize {
         self.state.lock().frozen_count()
     }
+}
+
+/// Converts an in-memory batch into the WAL's logical op form (
+/// namespaces and timestamps travel explicitly; the memtable's
+/// serialized "latest pointer" forms are never logged.
+fn wal_ops_for(batch: &[(KeyBytes, ValueBytes)]) -> Vec<crate::wal::format::WalOp> {
+    batch
+        .iter()
+        .map(|(key, val)| {
+            if val.is_tombstone() {
+                crate::wal::format::WalOp::Delete {
+                    ns: key.ns(),
+                    ts: key.ts(),
+                    key: key.as_bytes(),
+                }
+            } else {
+                crate::wal::format::WalOp::Put {
+                    ns: key.ns(),
+                    ts: key.ts(),
+                    key: key.as_bytes(),
+                    value: val.as_bytes(),
+                }
+            }
+        })
+        .collect()
 }

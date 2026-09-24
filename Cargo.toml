@@ -20,12 +20,14 @@ telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk"]
 
 [dependencies]
 bytes = "1.9"# no_std support
+crc32c = "0.6" # hardware CRC32C (SSE4.2 / ARMv8 crypto extension) — WAL record checksums (WAL_DESIGN §4.2)
 crc32fast = "1.4" # no_std support
 crossbeam-channel = "0.5" # no_std might be supported soon?
-crossbeam-queue = "0.3"# no_std support, i think
+crossbeam-queue = "0.3"# no_std support
 crossbeam-skiplist = "0.1" # no_std support, i think
 gxhash = "3.4.1"# no_std support
 lazy_static = "1.5.0"
+libc = "0.2" # flock (WAL LOCK file) + F_PREALLOCATE/fallocate (WAL preallocation) — WAL_DESIGN §5
 loom = { version = "0.7" }
 memmap2 = "0.9.5" # there would need to be a functional replacement of the filesystem library, but it might be possible
 mimalloc = { version = "0.1.43" } # maybe there's no_std support? big question mark

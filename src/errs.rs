@@ -21,6 +21,11 @@ pub enum ManifestError {
     CrcMismatch { expected: u32, actual: u32 },
     #[error("invalid VersionEdit type: {0:#x}")]
     InvalidEditType(u8),
+    /// A manifest entry could not be decoded/validated at `offset`. Replay
+    /// stops here and the open fails loudly (never silently
+    /// truncate the edit log and continue with a prefix).
+    #[error("corrupt manifest entry at offset {offset}: {reason}")]
+    CorruptEntry { offset: u64, reason: String },
     #[error("segment error: {0}")]
     SegmentError(#[from] SegmentError),
 }
@@ -35,8 +40,8 @@ pub enum CesiumError {
     BlockError(BlockError),
     #[error("segment error")]
     SegmentError(SegmentError),
-    #[error("journal error")]
-    JournalError(JournalError),
+    #[error("wal error: {0}")]
+    WalError(#[from] WalError),
     #[error("compaction error: {0}")]
     CompactionError(#[from] CompactionError),
     #[error("manifest error: {0}")]
@@ -79,12 +84,37 @@ pub enum BlockError {
     TooLargeForBlock,
 }
 
+/// Write-ahead log errors.
+///
+/// Failure policy is fail-stop: a sticky `WalFailed` state is entered on the
+/// first WAL write/fsync error in `Group`/`Off` modes, and every subsequent
+/// write fails fast; reads continue. In `PerCommit` mode the error is returned
+/// before any memtable insert, so memory never becomes ahead of disk.
 #[derive(Error, Debug)]
-pub enum JournalError {
-    #[error("journal entry too short")]
-    EntryTooShort,
-    #[error("invalid journal entry type")]
-    InvalidEntryType,
+pub enum WalError {
+    #[error("i/o error: {0}")]
+    Io(#[from] io::Error),
+    #[error("corrupted record in {file} at offset {offset}: {reason}")]
+    CorruptedRecord {
+        file: String,
+        offset: u64,
+        reason: String,
+    },
+    #[error(
+        "checksum mismatch in {file} at offset {offset}: expected {expected:#x}, got {actual:#x}"
+    )]
+    ChecksumMismatch {
+        file: String,
+        offset: u64,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("wal is shutting down; the write was not acked")]
+    ShuttingDown,
+    #[error("wal is disabled")]
+    Disabled,
+    #[error("wal previously failed; writes fail fast until reopen (sticky WalFailed)")]
+    StickyFailure,
 }
 
 #[derive(Error, Debug)]
@@ -196,12 +226,34 @@ mod tests {
     }
 
     #[test]
-    fn test_journal_error_display() {
-        let err = JournalError::EntryTooShort;
-        assert_eq!(err.to_string(), "journal entry too short");
+    fn test_wal_error_display() {
+        let err = WalError::CorruptedRecord {
+            file: "wal-1.log".into(),
+            offset: 32768,
+            reason: "short read".into(),
+        };
+        assert!(err.to_string().contains("wal-1.log"));
+        assert!(err.to_string().contains("32768"));
 
-        let err = JournalError::InvalidEntryType;
-        assert_eq!(err.to_string(), "invalid journal entry type");
+        let err = WalError::ChecksumMismatch {
+            file: "wal-2.log".into(),
+            offset: 0,
+            expected: 0xdead,
+            actual: 0xbeef,
+        };
+        assert!(err.to_string().contains("checksum mismatch"));
+
+        let err = WalError::ShuttingDown;
+        assert_eq!(
+            err.to_string(),
+            "wal is shutting down; the write was not acked"
+        );
+
+        let err = WalError::Disabled;
+        assert_eq!(err.to_string(), "wal is disabled");
+
+        let err = WalError::StickyFailure;
+        assert!(err.to_string().contains("sticky"));
     }
 
     #[test]
@@ -380,8 +432,23 @@ mod tests {
     }
 
     #[test]
-    fn test_all_journal_error_variants() {
-        let errors = vec![JournalError::EntryTooShort, JournalError::InvalidEntryType];
+    fn test_all_wal_error_variants() {
+        let errors = vec![
+            WalError::ShuttingDown,
+            WalError::Disabled,
+            WalError::StickyFailure,
+            WalError::CorruptedRecord {
+                file: "f".into(),
+                offset: 0,
+                reason: "r".into(),
+            },
+            WalError::ChecksumMismatch {
+                file: "f".into(),
+                offset: 0,
+                expected: 0,
+                actual: 0,
+            },
+        ];
 
         for err in errors {
             let _ = err.to_string();

@@ -23,6 +23,7 @@ use crate::{
         HybridLogicalClock,
     },
     state::DbStorageBuilder,
+    wal::WalSyncMode,
 };
 
 /// Configuration options for Cesium.
@@ -137,16 +138,67 @@ impl DbOptions {
         self
     }
 
+    /// Enables/disables the write-ahead log. Default: on
+    /// for durable databases (a `data_dir` must be set); off for in-memory.
+    pub fn wal_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.engine_opts.wal_enabled = enabled;
+        self
+    }
+
+    /// Overrides the WAL directory (default `<data_dir>/wal`).
+    pub fn wal_dir(&mut self, dir: std::path::PathBuf) -> &mut Self {
+        self.engine_opts.wal_dir = Some(dir);
+        self
+    }
+
+    /// Sets the WAL sync mode: `Group` (default) survives
+    /// process death with near-zero cost; `PerCommit` survives power loss
+    /// per write; `Off` is benchmark parity with pre-WAL behavior.
+    pub fn wal_sync_mode(&mut self, mode: WalSyncMode) -> &mut Self {
+        self.engine_opts.wal_sync_mode = mode;
+        self
+    }
+
+    /// Sets the background fsync interval for `Group` mode (default 100 ms).
+    /// Acked writes' power-loss window is bounded by this interval.
+    pub fn wal_fsync_interval(&mut self, interval: std::time::Duration) -> &mut Self {
+        self.engine_opts.wal_fsync_interval = interval;
+        self
+    }
+
+    /// Sets the WAL file rotation size (default 64 MiB).
+    pub fn wal_segment_size(&mut self, size: u64) -> &mut Self {
+        self.engine_opts.wal_segment_size = size;
+        self
+    }
+
+    /// Sets the WAL pending-buffer cap (default 8 MiB).
+    pub fn wal_buffer_bytes(&mut self, bytes: usize) -> &mut Self {
+        self.engine_opts.wal_buffer_bytes = bytes;
+        self
+    }
+
     pub fn build(&self) -> Result<Arc<Db>, CesiumError> {
         let mut builder = DbStorageBuilder::new()
             .block_size(self.engine_opts.block_size)
             .target_segment_size(self.engine_opts.target_segment_size)
             .num_memtable_limit(self.engine_opts.num_memtable_limit)
             .memtable_size(self.engine_opts.memtable_size)
-            .scheduler_config(self.engine_opts.scheduler_config.clone());
+            .scheduler_config(self.engine_opts.scheduler_config.clone())
+            // WAL options — every field must survive the
+            // DbOptions → DbStorageBuilder handoff or the DB silently runs
+            // with defaults regardless of user configuration.
+            .wal_enabled(self.engine_opts.wal_enabled)
+            .wal_sync_mode(self.engine_opts.wal_sync_mode)
+            .wal_fsync_interval(self.engine_opts.wal_fsync_interval)
+            .wal_segment_size(self.engine_opts.wal_segment_size)
+            .wal_buffer_bytes(self.engine_opts.wal_buffer_bytes);
 
         if let Some(ref path) = self.engine_opts.base_path {
             builder = builder.base_path(path.clone());
+        }
+        if let Some(ref wal_dir) = self.engine_opts.wal_dir {
+            builder = builder.wal_dir(wal_dir.clone());
         }
 
         let state = match builder.build() {
@@ -183,6 +235,7 @@ impl DbOptions {
             )
         };
 
+        let wal = state.lock().wal.clone();
         let inner = DbInner {
             state,
             curr_memtable: RwLock::new(curr_memtable),
@@ -192,6 +245,7 @@ impl DbOptions {
             total_gets: AtomicU64::new(0),
             l0_reads: AtomicU64::new(0),
             ln_reads: AtomicU64::new(0),
+            wal,
         };
 
         Ok(Arc::new(Db {
