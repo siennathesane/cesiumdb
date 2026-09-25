@@ -156,7 +156,7 @@ fn parse_args() -> Args {
             | "--l0_stop" => args.l0_stop = get_val(&mut value, &mut i).parse().unwrap(),
             | "--max_background_jobs" => {
                 args.max_background_jobs = get_val(&mut value, &mut i).parse().unwrap();
-            }
+            },
             | "--wal_mode" => {
                 args.wal_mode = get_val(&mut value, &mut i).to_lowercase();
             },
@@ -250,7 +250,11 @@ impl BenchmarkResult {
         let (ops_label, ops_display, rate_label) = if self.read_ops > 0 {
             (
                 self.read_ops,
-                format!("{} reads + {} writes", self.read_ops, self.ops - self.read_ops),
+                format!(
+                    "{} reads + {} writes",
+                    self.read_ops,
+                    self.ops - self.read_ops
+                ),
                 "reads/sec",
             )
         } else {
@@ -308,8 +312,7 @@ fn open_db(args: &Args) -> Arc<Db> {
         .memtable_size(args.memtable_size)
         .max_memtables(args.max_memtables)
         .target_segment_size(args.target_segment_size)
-        .target_file_size_multiplier(args.target_file_size_multiplier)
-;
+        .target_file_size_multiplier(args.target_file_size_multiplier);
 
     let mut scheduler = cesiumdb::compaction::SchedulerConfig::default();
     scheduler.l0_compaction_trigger = args.l0_trigger;
@@ -709,7 +712,10 @@ fn run_stats(db: &Arc<Db>) {
 
     if let Some(m) = db.wal_metrics() {
         println!("\n=== WAL Metrics ===");
-        println!("Appends: {}  Groups: {}  Fsycns: {}", m.appends, m.groups, m.fsyncs);
+        println!(
+            "Appends: {}  Groups: {}  Fsycns: {}",
+            m.appends, m.groups, m.fsyncs
+        );
         println!(
             "Avg fsync: {:.1} us  Bytes written: {:.2} MB  Duplicate crossings: {}",
             m.avg_fsync_ns as f64 / 1000.0,

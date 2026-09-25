@@ -732,7 +732,7 @@ mod tests {
         }
 
         #[test]
-        fn parked_writer_gets_sticky_failure_when_committer_write_fails() {
+        fn parked_writer_gets_sticky_failure_when_group_write_fails() {
             let dir = temp_wal_dir("park_sticky");
             let lock = WalManager::acquire_lock(&dir).unwrap();
             let io = FaultIo::new();
@@ -753,9 +753,10 @@ mod tests {
                 .unwrap(),
             );
 
-            // record 1 fills past the cap; record 2 parks in backpressure.
-            // The write fault makes the committer's group fail, waking the
-            // parked writer into the sticky-failure exit.
+            // record 1 fills past the cap; record 2 exceeds it while the
+            // first group is in flight. The write fault fails the group:
+            // the leader's own append and any parked writer both exit with
+            // the sticky failure.
             wal.append(0, &[put(0, 1, b"k", &vec![b'v'; 8192])])
                 .unwrap();
             io.fail_write.store(true, Ordering::Relaxed);
@@ -769,6 +770,168 @@ mod tests {
             ));
             assert!(wal.is_failed());
 
+            wal.shutdown_and_join();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn concurrent_group_appends_all_acked() {
+            // 8 threads × 50 appends in Group mode: followers park on the
+            // watermark while leaders rotate through tenures — the handoff
+            // must lose nothing and cover every lsn
+            let dir = temp_wal_dir("concurrent_group");
+            let lock = WalManager::acquire_lock(&dir).unwrap();
+            let wal = Arc::new(
+                WalManager::open(dir.clone(), opts(WalSyncMode::Group), lock, 0, None).unwrap(),
+            );
+
+            let mut handles = Vec::new();
+            for t in 0..8u64 {
+                let w = Arc::clone(&wal);
+                handles.push(std::thread::spawn(move || {
+                    for i in 0..50u64 {
+                        w.append(0, &[put(0, u128::from(t * 1000 + i), b"key", b"value")])
+                            .unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            settle(&wal);
+            wal.shutdown_and_join();
+
+            let (files, _stats) = wal_recover(&RealWalIo, &dir, 0).unwrap();
+            let total: usize = files[0].batches.len();
+            assert_eq!(total, 400, "every concurrent group append is durable");
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn backpressure_under_concurrency_all_acked() {
+            // 4 concurrent Off writers with a 4 KiB cap: records pile up
+            // while a leader is mid-group, so appenders must park on the
+            // capacity condvar and complete only as leadership drains
+            let dir = temp_wal_dir("backpressure_conc");
+            let lock = WalManager::acquire_lock(&dir).unwrap();
+            let wal = Arc::new(
+                WalManager::open(
+                    dir.clone(),
+                    WalOptions {
+                        sync_mode: WalSyncMode::Off,
+                        fsync_interval: Duration::from_millis(10),
+                        segment_size: 64 * 1024 * 1024,
+                        buffer_bytes: 4096,
+                    },
+                    lock,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            );
+
+            let mut handles = Vec::new();
+            for t in 0..4u64 {
+                let w = Arc::clone(&wal);
+                handles.push(std::thread::spawn(move || {
+                    let big = vec![b'v'; 8192];
+                    for i in 0..32u64 {
+                        w.append(0, &[put(0, u128::from(t * 100 + i), b"k", &big)])
+                            .unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            settle(&wal);
+            wal.shutdown_and_join();
+
+            let (files, _stats) = wal_recover(&RealWalIo, &dir, 0).unwrap();
+            let total: usize = files[0].batches.len();
+            assert_eq!(total, 128, "every parked append is durable");
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn ticker_fsyncs_idle_tail_without_leader() {
+            // Group mode, 100 ms interval: one self-led append publishes
+            // `written` but the leader's per-group interval check cannot
+            // fire yet (open was < interval ago). After the writers go
+            // quiet, the ticker must fdatasync the idle tail on its own.
+            let dir = temp_wal_dir("ticker_idle");
+            let lock = WalManager::acquire_lock(&dir).unwrap();
+            let wal = WalManager::open(
+                dir.clone(),
+                WalOptions {
+                    sync_mode: WalSyncMode::Group,
+                    fsync_interval: Duration::from_millis(100),
+                    segment_size: 64 * 1024 * 1024,
+                    buffer_bytes: 8 * 1024 * 1024,
+                },
+                lock,
+                0,
+                None,
+            )
+            .unwrap();
+
+            wal.append(0, &[put(0, 1, b"a", b"1")]).unwrap();
+            assert!(
+                wal.metrics().fsyncs.load(Ordering::Relaxed) == 0,
+                "leader interval fsync must not have fired within the interval"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline
+                && wal.metrics().fsyncs.load(Ordering::Relaxed) == 0
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                wal.metrics().fsyncs.load(Ordering::Relaxed) >= 1,
+                "ticker must fsync the idle tail without a leader"
+            );
+            assert!(!wal.is_failed());
+            // the durability barrier sees the ticker's progress immediately
+            wal.sync_tail().unwrap();
+
+            wal.shutdown_and_join();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn group_interval_fsync_bound_holds_under_load() {
+            // 4 threads appending for well past the 20 ms interval while
+            // tenures change hands: the power-loss window bound requires
+            // durable to keep advancing under sustained load (leader
+            // time-check and/or ticker — the contract is the fsync count)
+            let dir = temp_wal_dir("group_load_fsync");
+            let lock = WalManager::acquire_lock(&dir).unwrap();
+            let wal = Arc::new(
+                WalManager::open(dir.clone(), opts(WalSyncMode::Group), lock, 0, None).unwrap(),
+            );
+
+            let mut handles = Vec::new();
+            for t in 0..4u64 {
+                let w = Arc::clone(&wal);
+                handles.push(std::thread::spawn(move || {
+                    for i in 0..200u64 {
+                        w.append(0, &[put(0, u128::from(t * 1000 + i), b"key", b"value")])
+                            .unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert!(
+                wal.metrics().fsyncs.load(Ordering::Relaxed) >= 1,
+                "interval fsyncs must fire under sustained Group load"
+            );
+
+            settle(&wal);
             wal.shutdown_and_join();
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -883,9 +1046,9 @@ mod fault_tests {
     use crate::wal::*;
 
 
-        //! Fault-injected coverage of the I/O-error branches (
-        //! INV3 fault injection). Every liveness retry and sticky-failure path is
-        //! driven deterministically through [`FaultIo`].
+        /// Fault-injected coverage of the I/O-error branches (
+        /// INV3 fault injection). Every liveness retry and sticky-failure path is
+        /// driven deterministically through [`FaultIo`].
 
         use std::sync::atomic::AtomicBool;
 

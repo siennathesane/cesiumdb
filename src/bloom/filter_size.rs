@@ -1,7 +1,6 @@
 // Copyright (c) Dom Dwyer <dom@itsallbroken.com>
 // SPDX-License-Identifier: BSD-3-Clause
 
-
 // TODO: run test w/ FilterSize3 distribution, try xor with other
 
 /// FilterSize bounds the allocated size and false-positive rate of a

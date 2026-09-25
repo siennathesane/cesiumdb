@@ -3,7 +3,6 @@
 //! Writes data, drops the Db without shutdown (simulating a crash),
 //! then reopens and verifies all committed data is present.
 
-
 use cesiumdb::{
     Db,
     DbOptions,

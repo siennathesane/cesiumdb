@@ -266,8 +266,17 @@ impl CompactionScheduler {
         let mut l0_segments = version.l0.clone();
         l0_segments.sort_by_key(|s| s.id());
 
-        // Take at most l0_compaction_trigger segments per batch
-        let batch_size = self.config.l0_compaction_trigger.min(l0_segments.len());
+        // Trigger-sized batches in steady state; the WHOLE backlog once the
+        // stop rail is near (COMPACTION_REPORT I3, backlog-depth gating).
+        // Gate-serialized sessions draining trigger-sized batches cannot
+        // recover from a deep backlog — the rail stays pinned and writers
+        // hard-stop for the life of the episode. Measured: P99.99 stall
+        // cliffs of 274 ms and ±50% run-to-run throughput without this.
+        let batch_size = if l0_segments.len() >= self.config.l0_stop_writes_trigger {
+            l0_segments.len()
+        } else {
+            self.config.l0_compaction_trigger.min(l0_segments.len())
+        };
         l0_segments.truncate(batch_size);
 
         // Get corresponding key ranges for the L0 segments

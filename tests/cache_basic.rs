@@ -1,5 +1,10 @@
 use std::sync::Arc;
-use cesiumdb::{Db, DbOptions, Batch::Put};
+
+use cesiumdb::{
+    Batch::Put,
+    Db,
+    DbOptions,
+};
 use tempfile::TempDir;
 
 #[test]
@@ -15,7 +20,8 @@ fn test_cache_basic() {
     for i in 0..1000 {
         let key = format!("key-{:06}", i);
         let val = format!("val-{:06}", i);
-        db.batch(&[Put(key.into_bytes(), val.into_bytes(), db.time())]).unwrap();
+        db.batch(&[Put(key.into_bytes(), val.into_bytes(), db.time())])
+            .unwrap();
     }
 
     // Read them back

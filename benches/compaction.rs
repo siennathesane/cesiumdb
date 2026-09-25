@@ -7,11 +7,10 @@ use bytes::Bytes;
 use cesiumdb::{
     compact::compact,
     compaction::{
-        AdaptiveExecutor,
+        CompactionEngine,
         CompactionExecutor,
         CompactionJob,
         CompactionQueue,
-        ResourceLimits,
     },
     hlc::{
         HLC,
@@ -291,13 +290,11 @@ fn bench_compaction_with_tombstones(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark: Adaptive executor performance
-///
-/// Tests the overhead and scaling of the adaptive executor
+/// Benchmark: Engine submission/processing overhead (replaces the removed
+/// AdaptiveExecutor benchmark; same shape, unified pool).
 fn bench_adaptive_executor(c: &mut Criterion) {
     let mut group = c.benchmark_group("adaptive_executor");
 
-    // Test job submission and processing overhead
     group.bench_function("job_submission_overhead", |b| {
         b.iter_batched(
             || {
@@ -309,31 +306,20 @@ fn bench_adaptive_executor(c: &mut Criterion) {
                     None,
                 ));
                 let queue = Arc::new(CompactionQueue::new());
-                let limits = ResourceLimits {
-                    min_workers: 1,
-                    max_workers: 2,
-                    ..Default::default()
-                };
+                let engine =
+                    CompactionEngine::new(queue.clone(), executor_impl, version_manager);
 
-                let executor =
-                    AdaptiveExecutor::new(executor_impl, queue.clone(), version_manager, limits);
-
-                (executor, queue)
+                (engine, queue)
             },
-            |(executor, _queue)| {
-                // Create dummy jobs and submit them
+            |(engine, _queue)| {
                 for i in 0..100 {
                     let job = create_dummy_job(i);
-                    executor.submit(job);
+                    engine.shared.queue.enqueue(job);
                 }
-
-                // Wait a bit for processing
                 std::thread::sleep(std::time::Duration::from_millis(100));
-
-                let stats = executor.usage();
-                black_box(stats);
-
-                executor.shutdown();
+                let completed = engine.jobs_completed();
+                black_box(completed);
+                engine.shutdown();
             },
             BatchSize::SmallInput,
         )

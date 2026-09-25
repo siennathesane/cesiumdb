@@ -22,13 +22,16 @@ use thiserror::Error;
 
 use crate::{
     compact::compact_raw,
+    compact::compact_raw_chopped,
     compaction::{
         SegmentRegistry,
         SubcompactionJob,
         SubcompactionPlanner,
         job::{
+            CompactionInput,
             CompactionJob,
             CompactionJobType,
+            CompactionOutput,
         },
     },
     errs::SegmentError,
@@ -49,6 +52,9 @@ pub enum ExecutorError {
 
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+
+    #[error("Manifest error: {0}")]
+    Manifest(#[from] crate::errs::ManifestError),
 
     #[error("Job aborted: version changed")]
     VersionChanged,
@@ -89,6 +95,14 @@ struct SubcompactionResult {
 /// Compaction executor
 ///
 /// Executes compaction jobs and updates the version set.
+/// One finished slice: its (possibly chopped) output segments with their
+/// key ranges, plus the slice's byte accounting for the session roll-up.
+pub struct SliceOutputs {
+    pub outputs: Vec<(Arc<Segment>, KeyRange)>,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+}
+
 pub struct CompactionExecutor {
     /// Version manager for atomic updates
     version_manager: Arc<VersionManager>,
@@ -345,8 +359,7 @@ impl CompactionExecutor {
 
         let iterators: Vec<_> = readers
             .into_iter()
-            .map(|reader| reader.scan_raw(Bound::Unbounded, Bound::Unbounded))
-            .collect();
+            .map(|reader| reader.scan_raw(Bound::Unbounded, Bound::Unbounded))            .collect();
 
         let segment_id = job.allocated_segment_ids[0];
         let output_dir = self
@@ -503,13 +516,152 @@ impl CompactionExecutor {
         })
     }
 
+    /// Executes one range-bounded slice of a session WITHOUT installing:
+    /// merge all inputs bounded to the slice range, write the output
+    /// segments (chopped at `output_target_size` — disjoint bounded outputs
+    /// are what keep L1 partitionable for later sessions), return their
+    /// handles + ranges. The engine commits all slices' outputs in one
+    /// `install_compaction_result` when the last slice lands
+    /// (design §3.3: all-or-nothing session commit).
+    pub fn execute_slice(
+        &self,
+        l0_segments: &[Arc<crate::segment::Segment>],
+        l1_segments: &[Arc<crate::segment::Segment>],
+        _l1_level: u8,
+        start: &[u8],
+        end: &[u8],
+        segment_id: u64,
+        output_target_size: u64,
+    ) -> Result<SliceOutputs, ExecutorError> {
+        let range = crate::levels::KeyRange::new(start.to_vec(), end.to_vec(), segment_id);
+        // construct directly: the slice range bounds the merge; total_size is
+        // not needed for slice execution
+        let input = CompactionInput {
+            level: 0,
+            segments: l0_segments.to_vec(),
+            key_range: range.clone(),
+            total_size: 0,
+        };
+        let next = CompactionInput {
+            level: 1,
+            segments: l1_segments.to_vec(),
+            key_range: range.clone(),
+            total_size: 0,
+        };
+        let subjob = SubcompactionJob {
+            parent_id: 0,
+            index: 0,
+            key_range: range,
+            input,
+            next_level_input: Some(next),
+            output: CompactionOutput::new(1, output_target_size),
+        };
+        let mut all_inputs = subjob.input.segments.clone();
+        if let Some(ref next_level) = subjob.next_level_input {
+            all_inputs.extend(next_level.segments.clone());
+        }
+
+        // Bounded readers — the slice only reads keys in its range
+        let readers: Vec<_> = match all_inputs
+            .iter()
+            .map(|seg| seg.reader())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            | Ok(v) => v,
+            | Err(e) => return Err(ExecutorError::SegmentError(e)),
+        };
+        let start_bound = Bound::Included(subjob.key_range.start.as_slice());
+        let end_bound = Bound::Excluded(subjob.key_range.end.as_slice());
+        let iterators: Vec<_> = readers
+            .into_iter()
+            .map(|reader| reader.scan_raw(start_bound, end_bound))
+            .collect();
+
+        let bytes_read = subjob.input.total_size +
+            subjob
+                .next_level_input
+                .as_ref()
+                .map(|i| i.total_size)
+                .unwrap_or(0);
+        // 0 target = no chopping (single whole-range output, legacy shape)
+        let chop = if output_target_size == 0 {
+            u64::MAX
+        } else {
+            output_target_size
+        };
+        let base_path = self.base_path.clone();
+        let outputs = compact_raw_chopped(
+            iterators,
+            &|id| {
+                base_path
+                    .join(format!("L{}", subjob.output.level))
+                    .join("segments")
+                    .join(id.to_string())
+            },
+            || self.version_manager.next_segment_id(),
+            segment_id,
+            chop,
+        )
+        .map_err(ExecutorError::SegmentError)?;
+
+        let bytes_written: u64 = outputs.iter().map(|o| o.segment.size_in_bytes()).sum();
+        let outs = outputs
+            .into_iter()
+            .map(|o| {
+                let range = KeyRange::new(o.min_key, o.max_key, o.segment.id());
+                (o.segment, range)
+            })
+            .collect();
+        Ok(SliceOutputs {
+            outputs: outs,
+            bytes_read,
+            bytes_written,
+        })
+    }
+
+    /// Installs a session's outputs: manifest burst (removes for every input,
+    /// adds for every output) + fsync + one atomic version update (INV3).
+    pub fn install_session_outputs(
+        &self,
+        job: &CompactionJob,
+        outputs: &[(Arc<Segment>, KeyRange)],
+        bytes_read: u64,
+        bytes_written: u64,
+    ) -> Result<(), ExecutorError> {
+        let result = CompactionResult {
+            output_segments: outputs.iter().map(|(s, _)| Arc::clone(s)).collect(),
+            output_ranges: outputs.iter().map(|(_, r)| r.clone()).collect(),
+            inputs_to_delete: job
+                .input
+                .segments
+                .iter()
+                .chain(
+                    job.next_level_input
+                        .as_ref()
+                        .map(|n| n.segments.iter())
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|s| s.id())
+                .collect(),
+            bytes_read,
+            bytes_written,
+        };
+        self.install_compaction_result(job, &result)
+    }
+
     /// Installs compaction result into the version set
     fn install_compaction_result(
         &self,
         job: &CompactionJob,
         result: &CompactionResult,
     ) -> Result<(), ExecutorError> {
-        // Log to manifest BEFORE updating version (write-ahead)
+        // Log to manifest BEFORE updating version (write-ahead). The whole
+        // burst must land: any append error aborts the install BEFORE the
+        // version moves, and the burst is fsynced before the version update
+        // — otherwise a crash could durably hold a prefix (inputs removed,
+        // outputs never installed) and replay would amputate the compaction.
+        let install_failed = std::sync::atomic::AtomicBool::new(false);
         if let Some(ref manifest_writer) = self.manifest {
             // Log removals
             match job.job_type {
@@ -577,6 +729,7 @@ impl CompactionExecutor {
                     };
                     if let Err(e) = manifest_writer.lock().append_edit(&edit) {
                         tracing::error!(error = ?e, "Failed to log AddL0Segment to manifest");
+                        install_failed.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
             } else {
@@ -594,13 +747,22 @@ impl CompactionExecutor {
                     };
                     if let Err(e) = manifest_writer.lock().append_edit(&edit) {
                         tracing::error!(error = ?e, "Failed to log AddSegment to manifest");
+                        install_failed.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
             }
 
-            // Sync manifest periodically
-            if manifest_writer.lock().entry_count() % 10 == 0 {
-                let _ = manifest_writer.lock().sync();
+            // Fsync the commit point: the whole burst (removes then adds)
+            // becomes durable atomically-ish; replay can never observe a
+            // prefix that removes inputs without installing outputs
+            // (design M0/§3.3: durability before the version moves).
+            if install_failed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ExecutorError::IoError(std::io::Error::other(
+                    "manifest append failed; compaction install aborted before version update",
+                )));
+            }
+            if let Err(e) = manifest_writer.lock().sync() {
+                return Err(ExecutorError::Manifest(e));
             }
         }
 

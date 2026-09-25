@@ -1,5 +1,7 @@
 use std::collections::Bound;
+
 use bytes::Bytes;
+
 use crate::{
     block::EntryFlag,
     errs::SegmentError,
@@ -29,6 +31,7 @@ pub struct SegmentScanIterator {
 }
 impl Iterator for SegmentScanIterator {
     type Item = Result<(KeyBytes, ValueBytes), SegmentError>;
+
     fn next(&mut self) -> Option<Self::Item> {
         // Keep trying until we find a valid entry or exhaust all blocks
         loop {
@@ -116,6 +119,7 @@ impl SegmentScanIterator {
             upper_bound,
         }
     }
+
     /// Loads the next block for scanning.
     ///
     /// Returns:
@@ -142,6 +146,7 @@ impl SegmentScanIterator {
             },
         }
     }
+
     /// Reads a multi-block key using the shared reader helper.
     fn read_full_key(&self, flag: EntryFlag, initial_data: &[u8]) -> Result<Bytes, SegmentError> {
         // Delegate to the reader's shared multi-block entry handler
@@ -150,6 +155,7 @@ impl SegmentScanIterator {
         self.reader
             .read_multiblock_entry(flag, initial_data, self.current_block_index - 1)
     }
+
     /// Checks if a key is within the scan range.
     fn is_in_range(&self, key: &Bytes) -> bool {
         let satisfies_lower = match &self.lower_bound {
@@ -202,6 +208,7 @@ pub(crate) struct RawSegmentScanIterator {
 }
 impl Iterator for RawSegmentScanIterator {
     type Item = Result<crate::raw_entry::RawEntry, SegmentError>;
+
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.current_key_block.is_none() ||
@@ -264,6 +271,7 @@ impl RawSegmentScanIterator {
             upper_bound,
         }
     }
+
     fn load_next_block(&mut self) -> Result<bool, SegmentError> {
         if self.current_block_index >= self.reader.visible_key_blocks {
             return Ok(false);
@@ -281,10 +289,12 @@ impl RawSegmentScanIterator {
             },
         }
     }
+
     fn read_full_key(&self, flag: EntryFlag, initial_data: &[u8]) -> Result<Bytes, SegmentError> {
         self.reader
             .read_multiblock_entry(flag, initial_data, self.current_block_index - 1)
     }
+
     fn is_in_range(&self, key: &Bytes) -> bool {
         let satisfies_lower = match &self.lower_bound {
             | Bound::Included(lower) => key.as_ref() >= lower.as_ref(),
@@ -298,6 +308,7 @@ impl RawSegmentScanIterator {
         };
         satisfies_lower && satisfies_upper
     }
+
     fn read_value_for_key(&self, key: &Bytes) -> Result<Option<Bytes>, SegmentError> {
         if key.len() < 10 {
             return Ok(None);
@@ -322,8 +333,9 @@ mod tests {
         collections::Bound,
         sync::Arc,
     };
-    
+
     use tempfile::tempdir;
+
     use super::*;
     use crate::{
         block::{
@@ -485,8 +497,14 @@ mod tests {
         let val_index = Index::new(2, seed);
         let (reader, _dir) = create_scan_test_segment(key_index, val_index);
         // Verify we can get information about the stored blocks
-        assert!(reader.visible_key_blocks > 0, "Should have visible key blocks");
-        assert!(reader.visible_val_blocks > 0, "Should have visible value blocks");
+        assert!(
+            reader.visible_key_blocks > 0,
+            "Should have visible key blocks"
+        );
+        assert!(
+            reader.visible_val_blocks > 0,
+            "Should have visible value blocks"
+        );
     }
     #[test]
     fn test_segment_scan_iterator_mixed_bounds() {

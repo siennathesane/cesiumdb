@@ -85,11 +85,7 @@ impl ManifestWriter {
         let manifest_path = base_path.join("MANIFEST");
 
         // Open in append mode
-        let file = match OpenOptions::new()
-            
-            .append(true)
-            .open(&manifest_path)
-        {
+        let file = match OpenOptions::new().append(true).open(&manifest_path) {
             | Ok(f) => f,
             | Err(e) => return Err(ManifestError::Io(e)),
         };
@@ -217,11 +213,7 @@ impl ManifestWriter {
         }
 
         // Reopen the new file
-        let file = match OpenOptions::new()
-            
-            .append(true)
-            .open(&manifest_path)
-        {
+        let file = match OpenOptions::new().append(true).open(&manifest_path) {
             | Ok(f) => f,
             | Err(e) => return Err(ManifestError::Io(e)),
         };

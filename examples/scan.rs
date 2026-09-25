@@ -38,7 +38,10 @@ fn main() {
     let end = b"key_007".to_vec();
 
     println!("scanning key_003 .. key_007:");
-    for (key, value) in db.scan(Bound::Included(&start), Bound::Excluded(&end)).unwrap() {
+    for (key, value) in db
+        .scan(Bound::Included(&start), Bound::Excluded(&end))
+        .unwrap()
+    {
         println!(
             "  {} = {}",
             String::from_utf8_lossy(&key),

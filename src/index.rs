@@ -524,7 +524,6 @@ impl Debug for Index {
 
 #[cfg(test)]
 mod tests {
-    
 
     use bytes::Bytes;
 

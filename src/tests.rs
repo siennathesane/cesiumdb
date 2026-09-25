@@ -579,11 +579,17 @@ fn test_wal_options_survive_dboptions_build() {
 fn test_wal_disabled_survives_dboptions_build() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut opts = DbOptions::default();
-    opts.data_dir(dir.path().to_path_buf())
-        .wal_enabled(false);
+    opts.data_dir(dir.path().to_path_buf()).wal_enabled(false);
     let db = Db::open(opts).unwrap();
     db.put(b"k", b"v").unwrap();
     assert!(db.wal_metrics().is_none(), "wal_enabled(false) was dropped");
-    assert!(!dir.path().join("wal").exists() || dir.path().join("wal").read_dir().map(|mut d| d.next().is_none()).unwrap_or(true));
+    assert!(
+        !dir.path().join("wal").exists() ||
+            dir.path()
+                .join("wal")
+                .read_dir()
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true)
+    );
     db.close().unwrap();
 }

@@ -226,12 +226,13 @@ impl DbOptions {
             },
         };
 
-        let (curr_memtable, version_manager, frozen_memtables) = {
+        let (curr_memtable, version_manager, frozen_memtables, slowdown_us) = {
             let guard = state.lock();
             (
                 guard.current_memtable(),
                 Arc::clone(&guard.version_manager),
                 guard.frozen_memtables_arc(),
+                Arc::clone(&guard.slowdown_us),
             )
         };
 
@@ -246,6 +247,8 @@ impl DbOptions {
             l0_reads: AtomicU64::new(0),
             ln_reads: AtomicU64::new(0),
             wal,
+            stalls: crate::compaction::StallMetrics::default(),
+            slowdown_us: Arc::clone(&slowdown_us),
         };
 
         Ok(Arc::new(Db {

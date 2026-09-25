@@ -117,11 +117,13 @@ impl Iterator for DbScanIterator {
                     let current_key = key.as_bytes();
 
                     // Check if this is a duplicate key (different timestamp of same key)
-                    if let Some((last_ns, ref last_key_bytes)) = self.last_key
-                        && last_ns == current_ns && last_key_bytes == &current_key {
-                            // Skip older version of the same key
-                            continue;
-                        }
+                    if let Some((last_ns, ref last_key_bytes)) = self.last_key &&
+                        last_ns == current_ns &&
+                        last_key_bytes == &current_key
+                    {
+                        // Skip older version of the same key
+                        continue;
+                    }
 
                     // Update last seen key
                     self.last_key = Some((current_ns, current_key.clone()));

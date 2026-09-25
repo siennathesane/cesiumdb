@@ -264,6 +264,172 @@ where
     })
 }
 
+/// Zero-copy compaction like [`compact_raw`], but the output is **chopped**
+/// into a fresh segment whenever the current one reaches `chop_size` payload
+/// bytes. Rolls never split a key and dedup state carries across rolls; each
+/// rolled segment gets a fresh id from `next_id` and its own directory from
+/// `dir_for` (the first segment uses `first_segment_id`). At least one output
+/// is always returned (an empty input yields one empty segment, matching
+/// [`compact_raw`]).
+///
+/// Chopped, disjoint outputs are what keep L1 key ranges partitionable:
+/// whole-hull output monsters leave no interior boundaries for
+/// `partition_hull` to cut at, which forces every later L0 session into a
+/// single serial slice (measured 2.6× end-to-end slowdown, 2026-09-25).
+pub(crate) fn compact_raw_chopped<I>(
+    iterators: Vec<I>,
+    dir_for: &impl Fn(u64) -> PathBuf,
+    mut next_id: impl FnMut() -> u64,
+    first_segment_id: u64,
+    chop_size: u64,
+) -> Result<Vec<CompactOutput>, SegmentError>
+where
+    I: Iterator<Item = Result<RawEntry, SegmentError>>, {
+    use std::time::Instant;
+    let start_time = Instant::now();
+
+    fn open_writer(
+        seg_id: u64,
+        output_path: &PathBuf,
+    ) -> Result<crate::segment::Segment, SegmentError> {
+        if let Some(parent) = output_path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            return Err(SegmentError::IoError(e));
+        }
+        if let Err(e) = fs::create_dir_all(output_path) {
+            return Err(SegmentError::IoError(e));
+        }
+        let builder = SegmentBuilder::new(output_path.clone())?;
+        let seed = random();
+        let segment = builder.new_segment(seg_id, seed, DEFAULT_SEGMENT_SIZE)?;
+        // the freshly built writer segment has no other owners yet
+        Arc::try_unwrap(segment)
+            .map_err(|_| SegmentError::CantCreateWriter(crate::segment::BlockType::Key, seg_id))
+    }
+
+    let mut outputs: Vec<CompactOutput> = Vec::new();
+    let mut seg_id = first_segment_id;
+    let mut output_path = dir_for(seg_id);
+    let mut seg = open_writer(seg_id, &output_path)?;
+    let merge_iter = RawMergeIterator::new(iterators);
+
+    // Track the last dedup key to handle duplicates; it must persist across
+    // rolls so a key straddling a chop boundary still dedups.
+    // dedup_key = [ns:8][user_key] (everything except timestamp)
+    let mut last_dedup_key: Option<Bytes> = None;
+    let mut min_key: Option<Vec<u8>> = None;
+    let mut max_key: Option<Vec<u8>> = None;
+    let mut seg_bytes: u64 = 0;
+
+    let mut write_time = std::time::Duration::ZERO;
+    let loop_start = Instant::now();
+
+    macro_rules! finish_segment {
+        ($seg:expr, $seg_id:expr, $output_path:expr) => {{
+            if let Err(e) = $seg.close() {
+                return Err(e);
+            } // Automatically rebuilds index
+            // Drop the writer segment to release mmap locks before reopening
+            drop($seg);
+            let reopened = match reopen_segment_for_reading($output_path, $seg_id) {
+                | Ok(s) => s,
+                | Err(e) => return Err(e),
+            };
+            outputs.push(CompactOutput {
+                segment: reopened,
+                min_key: min_key.take().unwrap_or_default(),
+                max_key: max_key.take().unwrap_or_default(),
+            });
+        }};
+    }
+
+    for result in merge_iter {
+        let entry = match result {
+            | Ok(e) => e,
+            | Err(_) => continue, // Skip read errors (same as existing filter_map behavior)
+        };
+
+        let current_dedup = entry.dedup_key();
+
+        // Check if this is a new logical key
+        let is_new_key = match &last_dedup_key {
+            | None => true,
+            | Some(prev) => prev.as_ref() != current_dedup,
+        };
+
+        if is_new_key {
+            if entry.is_tombstone() {
+                last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
+                continue;
+            }
+            last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
+        } else {
+            // Older version of a key we've already processed - skip it
+            continue;
+        }
+
+        // Roll BEFORE writing the next key (never mid-key); a roll on an
+        // empty segment would emit a useless empty output
+        if seg_bytes >= chop_size && seg_bytes > 0 {
+            finish_segment!(seg, seg_id, &output_path);
+            seg_id = next_id();
+            output_path = dir_for(seg_id);
+            seg = open_writer(seg_id, &output_path)?;
+            seg_bytes = 0;
+        }
+
+        // Write raw bytes directly — NO serialize() calls
+        let key_ref = entry.raw_key();
+        let val_ref = entry.raw_val();
+
+        // Track min/max using raw byte comparison to match KeyRange ordering.
+        // The merge iterator may use cmp_key (integer ns) ordering, which can
+        // differ from raw byte ordering when namespaces differ (little-endian
+        // byte order != integer order). We must ensure min_key <= max_key in
+        // the byte comparison used by KeyRange.
+        match &min_key {
+            | None => min_key = Some(key_ref.to_vec()),
+            | Some(current) => {
+                if key_ref.as_ref() < current.as_slice() {
+                    min_key = Some(key_ref.to_vec());
+                }
+            },
+        }
+        match &max_key {
+            | None => max_key = Some(key_ref.to_vec()),
+            | Some(current) => {
+                if key_ref.as_ref() > current.as_slice() {
+                    max_key = Some(key_ref.to_vec());
+                }
+            },
+        }
+
+        let write_start = Instant::now();
+        if let Err(e) = seg.write(key_ref.as_ref(), val_ref.as_ref()) {
+            return Err(e);
+        }
+        write_time += write_start.elapsed();
+        seg_bytes += (key_ref.len() + val_ref.len()) as u64;
+    }
+
+    let loop_time = loop_start.elapsed();
+
+    finish_segment!(seg, seg_id, &output_path);
+
+    let total_time = start_time.elapsed();
+
+    tracing::info!(
+        segments = outputs.len(),
+        total_ms = total_time.as_millis(),
+        loop_ms = loop_time.as_millis(),
+        write_ms = write_time.as_millis(),
+        "Chopped raw compaction timing breakdown (zero-copy + deferred index)"
+    );
+
+    Ok(outputs)
+}
+
 /// Flush a memtable to disk as an L0 segment.
 ///
 /// This function preserves tombstones because:

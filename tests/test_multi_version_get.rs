@@ -38,7 +38,10 @@ fn test_multi_version_point_read() {
     let start = b"testkey".to_vec();
     let end = b"testkey".to_vec();
     let mut count = 0;
-    for (k, v) in db.scan(Bound::Included(&start), Bound::Included(&end)).unwrap() {
+    for (k, v) in db
+        .scan(Bound::Included(&start), Bound::Included(&end))
+        .unwrap()
+    {
         println!(
             "Scan entry {}: key={:?}, value={:?}",
             count,

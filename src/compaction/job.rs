@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::{
     levels::KeyRange,
     segment::Segment,
@@ -194,10 +196,22 @@ impl CompactionOutput {
     }
 }
 
+/// One slice of a partitioned L0 session (design §3.1).
+#[derive(Debug, Clone)]
+pub struct SessionSlice {
+    pub session_id: u64,
+    pub output_segment_id: u64,
+    /// half-open slice start
+    pub start: Bytes,
+    /// half-open slice end (exclusive)
+    pub end: Bytes,
+}
+
 /// A compaction job
 ///
 /// Represents a single compaction operation with inputs, outputs,
 /// and metadata for scheduling and execution.
+#[derive(Clone)]
 pub struct CompactionJob {
     /// Unique job ID
     pub id: u64,
@@ -225,6 +239,13 @@ pub struct CompactionJob {
     /// - Write amplification
     /// - User priority (for manual compactions)
     pub score: f64,
+
+    /// Session tag for partitioned L0 merges (design §3.1): when set, this
+    /// job is one slice of a multi-slice L0 session — the worker executes a
+    /// range-bounded merge and the engine commits when the last slice lands.
+    /// `id` = session id; `output_segment_id` = the pre-allocated output
+    /// segment for this slice; `start`/`end` = the half-open slice range.
+    pub session: Option<SessionSlice>,
 
     /// Whether this job can run in parallel with others
     ///
@@ -266,6 +287,7 @@ impl CompactionJob {
             score,
             can_parallelize,
             allocated_segment_ids,
+            session: None,
         }
     }
 

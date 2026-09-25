@@ -89,9 +89,9 @@ impl BuildHasher for SeedableHasher {
 #[cfg(test)]
 mod tests {
     use std::hash::{
-            Hash,
-            Hasher,
-        };
+        Hash,
+        Hasher,
+    };
 
     use super::*;
 

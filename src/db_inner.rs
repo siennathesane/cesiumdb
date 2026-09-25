@@ -71,6 +71,13 @@ pub(crate) struct DbInner {
     /// Write-ahead log: `None` when disabled or when the
     /// database is in-memory (no base_path).
     pub(crate) wal: Option<std::sync::Arc<crate::wal::WalManager>>,
+    /// Write-stall telemetry, split by source: the L0-stop gate and the
+    /// frozen-memtable-capacity gate are different failure modes with
+    /// different fixes; conflating them made stall attribution impossible.
+    pub(crate) stalls: crate::compaction::StallMetrics,
+    /// Graded writer-slowdown µs, published by the compaction controller
+    /// (design M3): read pre-insert; 0 ⇒ no delay
+    pub(crate) slowdown_us: Arc<AtomicU64>,
 }
 
 impl DbInner {
@@ -315,17 +322,21 @@ impl DbInner {
     }
 
     /// Block until the compaction manager indicates writes may proceed.
+    /// Stall telemetry enters/exits here: the L0-stop gate is one of the two
+    /// distinct stall sources (the other is frozen-memtable capacity).
     fn stall_if_needed(&self) {
+        let guard = self.stalls.enter(crate::compaction::stall::StallSource::L0Stop);
         loop {
             let should_stall = {
                 let guard = self.state.lock();
                 guard.should_stall_writes()
             };
             if !should_stall {
-                break;
+                    break;
             }
             thread::sleep(Duration::from_millis(10));
         }
+        drop(guard);
     }
 
     /// Helper: write the remaining portion of a batch, swapping memtables as
@@ -525,6 +536,7 @@ impl DbInner {
         if limit == 0 {
             return;
         }
+        let guard = self.stalls.enter(crate::compaction::stall::StallSource::Frozen);
         loop {
             let frozen = {
                 let guard = self.state.lock();
@@ -535,6 +547,7 @@ impl DbInner {
             }
             thread::sleep(Duration::from_millis(1));
         }
+        drop(guard);
     }
 
     pub(crate) fn version_stats(&self) -> VersionStats {

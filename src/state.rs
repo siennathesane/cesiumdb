@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
 use std::{
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::{
         Arc,
         atomic::{
             AtomicBool,
+            AtomicU64,
             Ordering,
         },
     },
@@ -229,6 +233,9 @@ pub struct DbStorageState {
     flush_notify_tx: Option<Sender<()>>,
     /// Write-ahead log manager; `None` when disabled.
     pub(crate) wal: Option<Arc<WalManager>>,
+    /// Graded writer-slowdown µs (published by the compaction controller,
+    /// read pre-insert by DbInner — design M3)
+    pub(crate) slowdown_us: Arc<AtomicU64>,
 }
 
 impl DbStorageState {
@@ -239,20 +246,45 @@ impl DbStorageState {
         let base_path = opts.base_path.map(Arc::new);
 
         // Recover version set from manifest (if exists) or create new
+        let mut replay_quality = crate::manifest_reader::ReplayQuality::Clean;
         let version_manager = if let Some(ref path) = base_path {
-            match ManifestReader::recover_version_set(path.as_ref(), DEFAULT_NUM_LEVELS) {
-                | Ok(Some(version_set)) => {
-                    tracing::info!("Recovered version set from manifest");
-                    Arc::new(VersionManager::with_version(version_set))
-                },
-                | Ok(None) => {
-                    tracing::info!("No manifest found, starting fresh");
-                    Arc::new(VersionManager::new(DEFAULT_NUM_LEVELS))
+            match ManifestReader::recover_with_quality(path.as_ref(), DEFAULT_NUM_LEVELS) {
+                | Ok(recovered) => {
+                    use crate::manifest_reader::ReplayQuality;
+                    replay_quality = recovered.quality;
+                    // replay-quality verdict: non-Clean replay skips the
+                    // compaction engine's orphan sweep (degraded recovery
+                    // must never meet destructive reclamation)
+                    match recovered.quality {
+                        | ReplayQuality::Clean => {
+                            tracing::info!("Recovered version set from manifest (clean replay)");
+                        },
+                        | ReplayQuality::Truncated { offset } => {
+                            tracing::warn!(
+                                offset,
+                                "Manifest replay truncated; orphan sweep will be skipped"
+                            );
+                        },
+                        | ReplayQuality::SkippedApplies { count } => {
+                            tracing::warn!(
+                                count,
+                                "Manifest replay skipped unopenable segments; orphan sweep will be skipped"
+                            );
+                        },
+                    }
+                    match recovered.version_set {
+                        | Some(version_set) => Arc::new(VersionManager::with_version(version_set)),
+                        // no manifest: fresh start (quality is Clean/None)
+                        | None => {
+                            tracing::info!("No manifest found, starting fresh");
+                            Arc::new(VersionManager::new(DEFAULT_NUM_LEVELS))
+                        },
+                    }
                 },
                 | Err(e) => {
-                    // a manifest read error is fatal.
-                    // Starting fresh here would silently discard the whole
-                    // database on a corrupt manifest.
+                    // M0 (manifest hardening): a manifest read error is
+                    // fatal. Starting fresh here would silently discard the
+                    // whole database on a corrupt manifest.
                     return Err(CesiumError::InitializationError(format!(
                         "manifest replay failed; refusing to open (on-disk state \
                          preserved for recovery): {e}"
@@ -287,6 +319,7 @@ impl DbStorageState {
             .as_ref()
             .map(|path| Arc::new(SegmentRegistry::new(path.as_ref().clone())));
 
+        let slowdown_us = Arc::new(AtomicU64::new(0));
         let compaction_manager = if let Some(ref path) = base_path {
             let reg = registry.as_ref().unwrap().clone();
             let mut manager = CompactionManager::new_with_scheduler_config(
@@ -295,6 +328,7 @@ impl DbStorageState {
                 manifest.clone(),
                 reg,
                 opts.scheduler_config.clone(),
+                Arc::clone(&slowdown_us),
             );
             manager.start(); // Start background compaction thread
             Some(Arc::new(Mutex::new(manager)))
@@ -395,6 +429,21 @@ impl DbStorageState {
                 }
             });
 
+            // Orphan sweep (design M2c): gated on a CLEAN replay. A torn
+            // manifest tail or skipped apply means the recovered version
+            // under-references on-disk material that may be recovery
+            // evidence — destructive reclamation must never run. Quarantine
+            // unreferenced segment dirs into orphans/.
+            if replay_quality == crate::manifest_reader::ReplayQuality::Clean {
+                let swept = orphan_sweep(path, &version_manager);
+                tracing::info!(swept, "orphan sweep complete (clean replay)");
+            } else {
+                tracing::warn!(
+                    quality = ?replay_quality,
+                    "degraded manifest replay: orphan sweep skipped"
+                );
+            }
+
             let manager = WalManager::open(
                 wal_dir,
                 WalOptions {
@@ -458,6 +507,7 @@ impl DbStorageState {
                 None
             },
             wal,
+            slowdown_us: Arc::clone(&slowdown_us),
         })
     }
 
@@ -1032,4 +1082,84 @@ mod tests {
             prev_id = current_id;
         }
     }
+}
+
+/// Orphan sweep (design M2c): with a fully clean manifest replay, any
+/// segment directory under `base_path/segments/` or `base_path/L*/segments/`
+/// not referenced by the recovered version is an orphan (a compaction that
+/// never committed). Quarantine by renaming into `base_path/orphans/` —
+/// recovery evidence preserved, never destroyed during degraded states.
+/// Returns the number of dirs moved.
+fn orphan_sweep(
+    base_path: &Path,
+    version_manager: &VersionManager,
+) -> usize {
+    use std::collections::HashSet;
+
+    // collect referenced segment ids from the recovered version
+    let version = version_manager.current();
+    let mut referenced: HashSet<u64> = HashSet::new();
+    for range in &version.l0_key_ranges {
+        referenced.insert(range.segment_id);
+    }
+    for level in &version.levels {
+        for range in &level.key_ranges {
+            referenced.insert(range.segment_id);
+        }
+    }
+
+    let orphans_dir = base_path.join("orphans");
+    let mut swept = 0usize;
+
+    // scan candidates: segments/*/ and L*/segments/*/ — never orphans/
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base_path.join("segments")) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                candidate_dirs.push(e.path());
+            }
+        }
+    }
+    for level in 1..=7u8 {
+        let dir = base_path.join(format!("L{level}")).join("segments");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    candidate_dirs.push(e.path());
+                }
+            }
+        }
+    }
+
+    std::fs::create_dir_all(&orphans_dir).ok();
+
+    for dir in candidate_dirs {
+        // dir names are numeric segment ids; non-numeric names are skipped
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(id) = name.parse::<u64>() else {
+            continue;
+        };
+        if referenced.contains(&id) {
+            continue;
+        }
+        // quarantine: move to orphans/<id>
+        let dest = orphans_dir.join(name);
+        if dest.exists() {
+            // already swept in a previous (crashed) run
+            continue;
+        }
+        match std::fs::rename(&dir, &dest) {
+            | Ok(()) => swept += 1,
+            | Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = ?e, "orphan sweep: rename failed");
+            },
+        }
+    }
+    if swept > 0 {
+        // persist the moves: fsync the wal-adjacent filesystem tree
+        let _ = std::fs::File::open(&orphans_dir).and_then(|f| f.sync_all());
+    }
+    swept
 }

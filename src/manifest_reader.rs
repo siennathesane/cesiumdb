@@ -29,6 +29,28 @@ pub struct ManifestReader {
     file: File,
 }
 
+/// Replay-quality verdict reported alongside the recovered state. The orphan
+/// sweep (compaction engine) may only run when this is `Clean`; every
+/// degraded mode must keep on-disk recovery material intact
+/// (COMPACTION_UNIFICATION §3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayQuality {
+    /// Every edit decoded, CRC-valid, and applied.
+    Clean,
+    /// Replay stopped at a truncated/corrupt entry at `offset` — the version
+    /// set is a prefix of the true edit history.
+    Truncated { offset: u64 },
+    /// `count` edits referenced segments that could not be opened and were
+    /// skipped during replay.
+    SkippedApplies { count: u64 },
+}
+
+/// Recovered state plus the replay-quality verdict.
+pub struct RecoveredVersionSet {
+    pub version_set: Option<VersionSet>,
+    pub quality: ReplayQuality,
+}
+
 impl ManifestReader {
     /// Open a manifest file for reading
     pub fn open(base_path: &Path) -> Result<Self, ManifestError> {
@@ -44,7 +66,14 @@ impl ManifestReader {
     ///
     /// Returns all successfully parsed edits. If corruption is encountered,
     /// returns edits up to the corruption point.
-    pub fn read_all_edits(&mut self) -> Result<Vec<VersionEdit>, ManifestError> {
+    /// Reads all edits and reports where replay stopped: `truncated_at` is
+    /// `Some(offset)` when the tail could not be decoded (torn write or
+    /// corruption at a known offset). The engine's sweep gate consumes this
+    /// — a truncated manifest means the recovered state is a *prefix* and
+    /// unreferenced on-disk material may still be recovery evidence.
+    pub fn read_all_edits_with_quality(
+        &mut self,
+    ) -> Result<(Vec<VersionEdit>, Option<u64>), ManifestError> {
         let mut buf = Vec::new();
         if let Err(e) = self.file.read_to_end(&mut buf) {
             return Err(ManifestError::Io(e));
@@ -95,6 +124,14 @@ impl ManifestReader {
                     }
                 },
                 | Err(e) => {
+                    // a remaining tail shorter than one minimal entry framing
+                    // (type + varint + crc32 = 6 bytes) is a crashed manifest
+                    // append: replay the prefix and report it as truncated.
+                    // Anything else is corruption at a known offset — hard
+                    // error (M0 contract).
+                    if buf.len() - offset < 6 {
+                        return Ok((edits, Some(offset as u64)));
+                    }
                     return Err(ManifestError::CorruptEntry {
                         offset: offset as u64,
                         reason: format!("entry framing/CRC failed: {e}"),
@@ -103,34 +140,44 @@ impl ManifestReader {
             }
         }
 
-        Ok(edits)
+        Ok((edits, None))
     }
 
-    /// Recover a VersionSet from the manifest
-    ///
-    /// This reads all edits and applies them to reconstruct the LSM-tree state.
-    /// If the manifest doesn't exist, returns None.
-    pub fn recover_version_set(
+    /// [`Self::recover_version_set`] plus the replay-quality verdict required
+    /// by the compaction engine's orphan-sweep gate. The sole production
+    /// caller is `DbStorageState::new` (state.rs); the change is
+    /// compile-forced at that site.
+    pub fn recover_with_quality(
         base_path: &Path,
         num_levels: usize,
-    ) -> Result<Option<VersionSet>, ManifestError> {
+    ) -> Result<RecoveredVersionSet, ManifestError> {
         let manifest_path = base_path.join("MANIFEST");
 
         if !manifest_path.exists() {
-            return Ok(None);
+            return Ok(RecoveredVersionSet {
+                version_set: None,
+                quality: ReplayQuality::Clean,
+            });
         }
 
         let mut reader = match Self::open(base_path) {
             | Ok(r) => r,
             | Err(e) => return Err(e),
         };
-        let edits = match reader.read_all_edits() {
+        let (edits, truncated_at) = match reader.read_all_edits_with_quality() {
             | Ok(e) => e,
             | Err(e) => return Err(e),
         };
 
         if edits.is_empty() {
-            return Ok(Some(VersionSet::new(0, num_levels)));
+            let quality = match truncated_at {
+                | Some(offset) => ReplayQuality::Truncated { offset },
+                | None => ReplayQuality::Clean,
+            };
+            return Ok(RecoveredVersionSet {
+                version_set: Some(VersionSet::new(0, num_levels)),
+                quality,
+            });
         }
 
         // Create initial version set
@@ -147,18 +194,21 @@ impl ManifestReader {
         // its data is missing — a real hole (possibly reclaimed while
         // the manifest lost its edit). Fail the open loudly.
         let mut failed_adds: Vec<(Option<u8>, u64)> = Vec::new();
+        let mut skipped_applies: u64 = 0;
         for edit in edits {
             match edit.apply(&mut version, base_path) {
                 | Ok(()) => {},
                 | Err(e) => match edit {
                     | VersionEdit::AddL0Segment { segment_id, .. } => {
                         tracing::warn!(segment_id, error = ?e, "manifest replay: L0 segment unopenable");
+                        skipped_applies += 1;
                         failed_adds.push((None, segment_id));
                     },
                     | VersionEdit::AddSegment {
                         level, segment_id, ..
                     } => {
                         tracing::warn!(segment_id, level, error = ?e, "manifest replay: segment unopenable");
+                        skipped_applies += 1;
                         failed_adds.push((Some(level), segment_id));
                     },
                     | other => {
@@ -193,7 +243,18 @@ impl ManifestReader {
             }
         }
 
-        Ok(Some(version))
+        let quality = if skipped_applies > 0 {
+            ReplayQuality::SkippedApplies {
+                count: skipped_applies,
+            }
+        } else {
+            ReplayQuality::Clean
+        };
+
+        Ok(RecoveredVersionSet {
+            version_set: Some(version),
+            quality,
+        })
     }
 }
 
@@ -218,7 +279,7 @@ mod tests {
 
         // Read it back
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let edits = reader.read_all_edits().unwrap();
+        let (edits, _quality_offset) = reader.read_all_edits_with_quality().unwrap();
 
         assert_eq!(edits.len(), 0);
     }
@@ -237,7 +298,7 @@ mod tests {
 
         // Read it back
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let edits = reader.read_all_edits().unwrap();
+        let (edits, _quality_offset) = reader.read_all_edits_with_quality().unwrap();
 
         assert_eq!(edits.len(), 1);
         match &edits[0] {
@@ -283,7 +344,7 @@ mod tests {
 
         // Read them back
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let edits = reader.read_all_edits().unwrap();
+        let (edits, _quality_offset) = reader.read_all_edits_with_quality().unwrap();
 
         assert_eq!(edits.len(), 3);
     }
@@ -292,7 +353,7 @@ mod tests {
     fn test_recover_version_set_no_manifest() {
         let temp_dir = TempDir::new().unwrap();
 
-        let result = ManifestReader::recover_version_set(temp_dir.path(), 7).unwrap();
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
         assert!(result.is_none());
     }
 
@@ -305,7 +366,7 @@ mod tests {
             let _writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
         }
 
-        let result = ManifestReader::recover_version_set(temp_dir.path(), 7).unwrap();
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
         assert!(result.is_some());
 
         let version = result.unwrap();
@@ -325,7 +386,7 @@ mod tests {
             writer.sync().unwrap();
         }
 
-        let result = ManifestReader::recover_version_set(temp_dir.path(), 7).unwrap();
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
         let version = result.unwrap();
         assert_eq!(version.sequence, 123);
     }
@@ -364,7 +425,7 @@ mod tests {
         // corruption is a hard error naming the
         // offset — never a silent prefix replay.
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let err = reader.read_all_edits().unwrap_err();
+        let err = reader.read_all_edits_with_quality().unwrap_err();
         match err {
             | ManifestError::CorruptEntry { offset, reason } => {
                 assert!(offset >= 48, "corruption is past the header");
@@ -409,7 +470,7 @@ mod tests {
         }
 
         let mut reader = ManifestReader::open(temp_dir.path()).unwrap();
-        let err = reader.read_all_edits().unwrap_err();
+        let err = reader.read_all_edits_with_quality().unwrap_err();
         assert!(matches!(err, ManifestError::CorruptEntry { .. }));
     }
 
@@ -417,7 +478,7 @@ mod tests {
     #[test]
     fn test_missing_manifest_is_fresh_start() {
         let temp_dir = TempDir::new().unwrap();
-        let result = ManifestReader::recover_version_set(temp_dir.path(), 7).unwrap();
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
         assert!(
             result.is_none(),
             "missing manifest ⇒ Ok(None): a fresh start"

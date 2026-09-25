@@ -13,7 +13,7 @@ DB_DIR_ROCKS="/tmp/rocksdb_cmp"
 # ---------------------------------------------------------------------------
 # Realistic configuration (avoids the pathological equal-size levels)
 # ---------------------------------------------------------------------------
-NUM_KEYS=11504376        # ~5 GiB with 20-byte keys + 400-byte values
+NUM_KEYS="${NUM_KEYS:-11504376}"  # ~5 GiB default; override for smaller runs
 KEY_SIZE=20
 VALUE_SIZE=400
 THREADS=8

@@ -44,7 +44,10 @@ fn test_simple_write_and_read() {
     println!("Frozen memtables: {}", db.frozen_memtable_count());
 
     // Try scanning a few keys
-    let scan_results: Vec<_> = db.scan(Bound::Unbounded, Bound::Unbounded).unwrap().collect();
+    let scan_results: Vec<_> = db
+        .scan(Bound::Unbounded, Bound::Unbounded)
+        .unwrap()
+        .collect();
     println!("Total keys in DB scan: {}", scan_results.len());
 
     // Try reading the first filler key

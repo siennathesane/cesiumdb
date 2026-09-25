@@ -2,10 +2,12 @@ use std::{
     ops::Bound,
     sync::Arc,
 };
+
 use bytes::{
     Bytes,
     BytesMut,
 };
+
 use crate::{
     block::{
         BLOCK_SIZE,
@@ -235,7 +237,9 @@ impl SegmentReader {
                     | Ok(v) => v,
                     | Err(e) => return Err(e),
                 };
-                self.value_block_cache.lock().insert(val_block_index, block.clone());
+                self.value_block_cache
+                    .lock()
+                    .insert(val_block_index, block.clone());
                 block
             }
         };
@@ -307,6 +311,7 @@ impl SegmentReader {
     pub(crate) fn key_handle(&self) -> &Arc<Map> {
         &self.key_handle
     }
+
     /// Returns a reference to the value map handle
     pub(crate) fn val_handle(&self) -> &Arc<Map> {
         &self.val_handle
@@ -348,7 +353,11 @@ impl SegmentReader {
     /// * `upper_bound` - The upper bound of the key range (inclusive if
     ///   Included, exclusive if Excluded)
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub(crate) fn scan(self, lower_bound: Bound<&[u8]>, upper_bound: Bound<&[u8]>) -> SegmentScanIterator {
+    pub(crate) fn scan(
+        self,
+        lower_bound: Bound<&[u8]>,
+        upper_bound: Bound<&[u8]>,
+    ) -> SegmentScanIterator {
         // Determine starting block based on lower bound
         let start_block = match lower_bound {
             | Bound::Included(key) | Bound::Excluded(key) => {
@@ -370,6 +379,7 @@ impl SegmentReader {
         };
         SegmentScanIterator::new(self, (lower_bound, upper_bound), start_block)
     }
+
     /// Create a raw scan iterator for compaction (zero-copy, no
     /// deserialization).
     ///
@@ -406,7 +416,9 @@ impl SegmentReader {
 #[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use std::sync::Arc;
+
     use tempfile::tempdir;
+
     use super::*;
     use crate::{
         block::{

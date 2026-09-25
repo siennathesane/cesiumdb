@@ -283,6 +283,7 @@ mod tests {
 
         CompactionJob {
             id,
+            session: None,
             job_type: CompactionJobType::LevelCompaction,
             input,
             next_level_input: None,
