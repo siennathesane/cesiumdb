@@ -15,39 +15,40 @@ default_features = []
 # you have to enable benchmarks to run them. this is due to criterion only being able to access the public API, but i
 # don't want to expose most of the API to the public.
 benchmarks = []
+# profiling hook: disables the mimalloc global allocator for alloc counting
+count_allocs = []
 # Enable OpenTelemetry instrumentation for production observability
 telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk"]
 
 [dependencies]
-bytes = "1.9"# no_std support
-crc32c = "0.6" # hardware CRC32C (SSE4.2 / ARMv8 crypto extension) — WAL record checksums (WAL_DESIGN §4.2)
-crc32fast = "1.4" # no_std support
+bytes = "1" # no_std support
+crc32c = "0.6" # hardware CRC32C (SSE4.2 / ARMv8 crypto extension) — WAL record checksums
+crc32fast = "1" # no_std support
 crossbeam-channel = "0.5" # no_std might be supported soon?
-crossbeam-queue = "0.3"# no_std support
-crossbeam-skiplist = "0.1" # no_std support, i think
-gxhash = "3.4.1"# no_std support
+crossbeam-queue = "0.3" # no_std support
+gxhash = "3" # no_std support
 lazy_static = "1.5.0"
 libc = "0.2" # flock (WAL LOCK file) + F_PREALLOCATE/fallocate (WAL preallocation) — WAL_DESIGN §5
 loom = { version = "0.7" }
-memmap2 = "0.9.5" # there would need to be a functional replacement of the filesystem library, but it might be possible
-mimalloc = { version = "0.1.43" } # maybe there's no_std support? big question mark
-once_cell = "1.20.2"
-parking_lot = { version = "0.12.3", features = ["deadlock_detection"] } # we would need to find a replacement for this, maybe lock_api?
-rand = "0.9.0" # has no_std support
-rayon = "1.10" # parallel iterators for concurrent shard writes
-smallvec = "1.15"
-thiserror = "2.0" # it looks like there is no_std support
+memmap2 = "0.9" # there would need to be a functional replacement of the filesystem library, but it might be possible
+mimalloc = { version = "0.1" } # maybe there's no_std support? big question mark
+once_cell = "1.21"
+parking_lot = { version = "0.12", features = ["deadlock_detection"] } # we would need to find a replacement for this, maybe lock_api?
+rand = "0.10" # has no_std support
+rayon = "1.12" # parallel iterators for concurrent shard writes
+smallvec = "2"
+thiserror = "2" # it looks like there is no_std support
 tracing = "0.1"
 # OpenTelemetry for optional production telemetry (enable with "telemetry" feature)
-opentelemetry = { version = "0.27", optional = true }
-opentelemetry_sdk = { version = "0.27", optional = true }
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", optional = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 hex = "0.4"
 proptest = "1"
-rand = { version = "0.9", features = ["small_rng"] }
-tempfile = "3.14.0"
+rand = { version = "0.10" }
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 
 [profile.bench]
