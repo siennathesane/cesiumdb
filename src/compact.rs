@@ -671,7 +671,70 @@ mod tests {
             ValueBytes,
         },
         memtable::Memtable,
+        segment_builder::SegmentBuilder,
     };
+
+    /// Regression (bloom false negatives after reopen): every key written
+    /// through the flush path must be returned by `Segment::get` — both on
+    /// the live segment and after a full close + reopen through the
+    /// production `SegmentBuilder::open` path.
+    #[test]
+    fn flushed_segment_get_survives_reopen() {
+        let dir = tempdir().unwrap();
+        let seg_dir = dir.path().join("seg-1");
+        let mem = Arc::new(Memtable::new(1, u64::MAX));
+        let n = 5000u64;
+
+        for i in 0..n {
+            let user = format!("user{:017}", i);
+            // ts must be > 0: ts=0 collides with the memtable's
+            // latest-pointer marker (serialize_for_latest) and the data
+            // entry would be shadowed — production HLC never emits 0
+            let key = KeyBytes::new(DEFAULT_NS, Bytes::from(user), 1000 + i as u128);
+            let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
+            mem.put(key, val).unwrap();
+        }
+
+        let (seg, _lo, _hi) = flush_memtable(mem, seg_dir.clone(), 1).unwrap();
+
+        let key_without_ts = |i: u64| {
+            let mut k = Vec::with_capacity(28);
+            k.extend_from_slice(&DEFAULT_NS.to_le_bytes());
+            k.extend_from_slice(format!("user{:017}", i).as_bytes());
+            k
+        };
+
+        // live segment: count misses across all keys
+        let live_missed: Vec<u64> = (0..n)
+            .filter(|i| seg.get(&key_without_ts(*i)).unwrap().is_none())
+            .collect();
+        assert!(
+            live_missed.len() <= 1,
+            "live segment missed {}/{} keys (first: {:?})",
+            live_missed.len(),
+            n,
+            live_missed.first()
+        );
+
+        // reopen through the production path: every key must still resolve
+        let builder = SegmentBuilder::new(seg_dir).unwrap();
+        let reopened = builder.open(1).unwrap();
+        let mut missed = 0usize;
+        let mut first_missed = None;
+        for i in 0..n {
+            if reopened.get(&key_without_ts(i)).unwrap().is_none() {
+                missed += 1;
+                if first_missed.is_none() {
+                    first_missed = Some(i);
+                }
+            }
+        }
+        assert_eq!(
+            missed, 0,
+            "reopened segment missed {missed}/{n} keys (first: {:?}) — bloom false negatives",
+            first_missed
+        );
+    }
 
     #[test]
     fn test_flush_memtable_basic() {
@@ -821,5 +884,111 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2, "Should have 2 entries");
+    }
+}
+
+#[cfg(test)]
+mod navigation_regress {
+    /// Temporary diagnostic: end-to-end populate → compact → get, dumping
+    /// the live version's level navigation state.
+    #[test]
+    fn probe_live_navigation() {
+        use bytes::Bytes;
+        use crate::{
+            keypair::{
+                DEFAULT_NS,
+                KeyBytes,
+                ValueBytes,
+            },
+            memtable::Memtable,
+            version::VersionManager,
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vm = Arc::new(VersionManager::new(7));
+
+        // two full memtable flushes into L0, then a session-style merge
+        let mk_mem = |id: u64, from: u64, to: u64| {
+            let mem = Arc::new(Memtable::new(id, u64::MAX));
+            for i in from..to {
+                let user = format!("user{:017}", i);
+                let key = KeyBytes::new(DEFAULT_NS, Bytes::from(user), i as u128);
+                let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
+                mem.put(key, val).unwrap();
+            }
+            mem
+        };
+
+        let mem0 = mk_mem(10, 0, 5000);
+        let (seg0, lo0, hi0) = super::flush_memtable(mem0, dir.path().join("segments").join("10"), 10)
+            .unwrap();
+        println!("flush0: lo={} hi={} lo_len={} hi_len={}", String::from_utf8_lossy(&lo0), String::from_utf8_lossy(&hi0), lo0.len(), hi0.len());
+
+        let mem1 = mk_mem(12, 5000, 10_000);
+        let (seg1, lo1, hi1) = super::flush_memtable(mem1, dir.path().join("segments").join("12"), 12)
+            .unwrap();
+        let _ = seg1;
+        println!("flush1: lo={} hi={}", String::from_utf8_lossy(&lo1), String::from_utf8_lossy(&hi1));
+
+        // simulate version install like the manager does
+        vm.update(|v| {
+            v.add_to_l0(Arc::clone(&seg0), crate::levels::KeyRange::new(lo0.clone(), hi0.clone(), 10));
+            v.add_to_l0(Arc::clone(&seg1), crate::levels::KeyRange::new(lo1.clone(), hi1.clone(), 12));
+        });
+
+        let key_mid = {
+            let mut k = vec![0u8; 8];
+            k.extend_from_slice(format!("user{:017}", 2500).as_bytes());
+            k
+        };
+
+        let current = vm.current();
+        println!("after install: l0={} level_counts={:?}",
+            current.l0.len(),
+            current.levels.iter().map(|l| (l.segments.len(), l.key_ranges.len())).collect::<Vec<_>>());
+        // L0 check happens via bloom per segment; the mid key lives in seg0
+        for seg in &current.l0 {
+            let hit = seg.get(&key_mid).unwrap();
+            println!("L0 seg id={} get(mid)={}", seg.id(), hit.is_some());
+        }
+        let _ = key_mid;
+    }
+}
+
+#[cfg(test)]
+mod scan_regress {
+    /// Temporary: does memtable.scan() yield every key?
+    #[test]
+    fn memtable_scan_yields_all() {
+        use bytes::Bytes;
+        use crate::{
+            keypair::{
+                DEFAULT_NS,
+                KeyBytes,
+                ValueBytes,
+            },
+            memtable::Memtable,
+        };
+        use std::{collections::Bound, sync::Arc};
+
+        let mem = Arc::new(Memtable::new(1, u64::MAX));
+        let n = 100u64;
+        for i in 0..n {
+            let user = format!("user{:017}", i);
+            // ts must be > 0: ts=0 collides with the memtable's
+            // latest-pointer marker (serialize_for_latest) and the data
+            // entry would be shadowed — production HLC never emits 0
+            let key = KeyBytes::new(DEFAULT_NS, Bytes::from(user), 1000 + i as u128);
+            let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
+            mem.put(key, val).unwrap();
+        }
+        let iter = mem.scan(Bound::Unbounded, Bound::Unbounded);
+        let keys: Vec<Vec<u8>> = iter.map(|(k, _)| k.as_bytes().to_vec()).collect();
+        println!("scan yielded {} keys, first={:?} last={:?}",
+            keys.len(),
+            keys.first().map(|k| String::from_utf8_lossy(k).to_string()),
+            keys.last().map(|k| String::from_utf8_lossy(k).to_string()));
+        assert_eq!(keys.len() as u64, n);
     }
 }

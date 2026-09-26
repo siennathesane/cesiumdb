@@ -487,7 +487,6 @@ impl CompactionEngine {
             shared.active_workers.fetch_add(1, Ordering::Relaxed);
 
             if let Some(slice) = &job.session {
-                eprintln!("DIAG worker: session slice sid={} out={} [{}..{})", slice.session_id, slice.output_segment_id, slice.start.as_ref().len(), slice.end.as_ref().len());
                 let result = shared.executor.execute_slice(
                     &job.input.segments,
                     &job.next_level_input
@@ -497,6 +496,7 @@ impl CompactionEngine {
                     job.output.level,
                     slice.start.as_ref(),
                     slice.end.as_ref(),
+                    slice.is_last,
                     slice.output_segment_id,
                     job.output.target_segment_size,
                 );
@@ -520,13 +520,23 @@ impl CompactionEngine {
                                 | Ok(()) => {
                                     shared.jobs_completed.fetch_add(1, Ordering::Relaxed);
                                     for (seg, _r) in &outputs {
-                                        shared.registry.register(
-                                            Arc::clone(seg),
+                                        // register at the OUTPUT level's dir —
+                                        // session outputs live in L{n}/segments
+                                        // (level 0 outputs in segments/), and the
+                                        // registry path is what GC deletes by
+                                        let path = if install_job.output.level == 0 {
                                             shared
                                                 .base_path
                                                 .join("segments")
-                                                .join(seg.id().to_string()),
-                                        );
+                                                .join(seg.id().to_string())
+                                        } else {
+                                            shared
+                                                .base_path
+                                                .join(format!("L{}", install_job.output.level))
+                                                .join("segments")
+                                                .join(seg.id().to_string())
+                                        };
+                                        shared.registry.register(Arc::clone(seg), path);
                                     }
                                     let ids: Vec<u64> = install_job
                                         .input
@@ -584,6 +594,11 @@ impl CompactionEngine {
                     tracing::error!(job_id = job.id, error = ?e, "compaction job failed");
                 },
             }
+            // INV1: the plain path acquires inputs itself, so it must release
+            // them here — a plain L0 job that skips this wedges the
+            // generation flag shut and strands its input ids in-flight
+            // forever (no L0 compaction ever again; L0 grows every cycle).
+            shared.release_job(&job);
             // INV1 release: plain-job inputs free for re-admission. Workers
             // own release on both paths — the coordinator never clears.
             shared.release_job(&job);
@@ -999,6 +1014,7 @@ mod session_worker_tests {
                 output_segment_id: out_id,
                 start: Bytes::copy_from_slice(&start),
                 end: Bytes::copy_from_slice(&end),
+                is_last: true,
             });
             engine.enqueue(slice_job);
         }

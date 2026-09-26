@@ -63,6 +63,11 @@ pub struct SubcompactionJob {
 
     /// Output configuration
     pub output: CompactionOutput,
+
+    /// True for the subjob holding the parent range's upper edge: its `end`
+    /// key must be scanned INCLUSIVELY, or the merge silently drops the
+    /// segment's largest key while consuming its inputs.
+    pub is_last: bool,
 }
 
 /// Subcompaction planner
@@ -139,6 +144,7 @@ impl SubcompactionPlanner {
             .map(|(index, range)| SubcompactionJob {
                 parent_id: job.id,
                 index,
+                is_last: index == num_subcompactions - 1,
                 key_range: range.clone(),
                 input: CompactionInput {
                     level: job.input.level,

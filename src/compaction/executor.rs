@@ -305,6 +305,38 @@ impl CompactionExecutor {
             return Err(ExecutorError::NoInputSegments);
         }
 
+        // Physically relocate each segment directory to the destination
+        // level. Recovery replays `AddSegment { level }` by opening
+        // `L{level}/segments/{id}` — a move that only edits the version
+        // strands the files in the source level and the replayed segment
+        // silently vanishes (measured: the dominant read-miss bug,
+        // 2026-09-25). A directory rename is atomic and cheap; a cross-
+        // device failure surfaces as an error rather than a silent loss.
+        for segment in &job.input.segments {
+            let source_dir = if job.input.level == 0 {
+                self.base_path.join("segments").join(segment.id().to_string())
+            } else {
+                self.base_path
+                    .join(format!("L{}", job.input.level))
+                    .join("segments")
+                    .join(segment.id().to_string())
+            };
+            let dest_dir = if job.output.level == 0 {
+                self.base_path.join("segments").join(segment.id().to_string())
+            } else {
+                self.base_path
+                    .join(format!("L{}", job.output.level))
+                    .join("segments")
+                    .join(segment.id().to_string())
+            };
+            if source_dir != dest_dir && source_dir.exists() {
+                if let Some(parent) = dest_dir.parent() {
+                    std::fs::create_dir_all(parent).map_err(ExecutorError::IoError)?;
+                }
+                std::fs::rename(&source_dir, &dest_dir).map_err(ExecutorError::IoError)?;
+            }
+        }
+
         // For trivial move, output segments are the same as input segments
         let output_segments = job.input.segments.clone();
 
@@ -480,7 +512,14 @@ impl CompactionExecutor {
         };
 
         let start_bound = Bound::Included(subjob.key_range.start.as_slice());
-        let end_bound = Bound::Excluded(subjob.key_range.end.as_slice());
+        let end_bound = if subjob.is_last {
+            // the parent range's upper edge key belongs to the last subjob —
+            // an unconditional Excluded here dropped every split merge's top
+            // key while its inputs were consumed
+            Bound::Included(subjob.key_range.end.as_slice())
+        } else {
+            Bound::Excluded(subjob.key_range.end.as_slice())
+        };
 
         let iterators: Vec<_> = readers
             .into_iter()
@@ -520,9 +559,13 @@ impl CompactionExecutor {
     /// merge all inputs bounded to the slice range, write the output
     /// segments (chopped at `output_target_size` — disjoint bounded outputs
     /// are what keep L1 partitionable for later sessions), return their
-    /// handles + ranges. The engine commits all slices' outputs in one
+    /// handles + ranges. `is_last` marks the slice containing the hull's
+    /// upper edge: its `end` key is INCLUDED (partition_hull's last slice
+    /// covers [cursor, hi] inclusive), every interior slice is half-open.
+    /// The engine commits all slices' outputs in one
     /// `install_compaction_result` when the last slice lands
     /// (design §3.3: all-or-nothing session commit).
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_slice(
         &self,
         l0_segments: &[Arc<crate::segment::Segment>],
@@ -530,6 +573,7 @@ impl CompactionExecutor {
         _l1_level: u8,
         start: &[u8],
         end: &[u8],
+        is_last: bool,
         segment_id: u64,
         output_target_size: u64,
     ) -> Result<SliceOutputs, ExecutorError> {
@@ -551,6 +595,7 @@ impl CompactionExecutor {
         let subjob = SubcompactionJob {
             parent_id: 0,
             index: 0,
+            is_last,
             key_range: range,
             input,
             next_level_input: Some(next),
@@ -571,7 +616,13 @@ impl CompactionExecutor {
             | Err(e) => return Err(ExecutorError::SegmentError(e)),
         };
         let start_bound = Bound::Included(subjob.key_range.start.as_slice());
-        let end_bound = Bound::Excluded(subjob.key_range.end.as_slice());
+        let end_bound = if is_last {
+            // the hull's upper edge key belongs to the last slice
+            // (partition_hull: [cursor, hi] inclusive)
+            Bound::Included(subjob.key_range.end.as_slice())
+        } else {
+            Bound::Excluded(subjob.key_range.end.as_slice())
+        };
         let iterators: Vec<_> = readers
             .into_iter()
             .map(|reader| reader.scan_raw(start_bound, end_bound))
@@ -847,12 +898,15 @@ impl CompactionExecutor {
             | _ => {},
         }
 
-        // Register new output segments with the registry (merge compactions only)
-        // Trivial moves reuse existing segments that are already registered.
+        // Register output segments with the registry (merge compactions only)
+        // Trivial moves RELOCATE their (reused) segments to the destination
+        // level dir, so they must re-register at the new path — otherwise the
+        // registry later deletes a stale path and the live file lingers.
         match job.job_type {
             | CompactionJobType::L0Compaction |
             CompactionJobType::LevelCompaction |
-            CompactionJobType::Manual => {
+            CompactionJobType::Manual |
+            CompactionJobType::TrivialMove => {
                 for segment in &result.output_segments {
                     let path = if job.output.level == 0 {
                         self.base_path

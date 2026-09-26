@@ -80,6 +80,10 @@ pub(crate) struct DbInner {
     pub(crate) slowdown_us: Arc<AtomicU64>,
 }
 
+/// L0 fan-in below which point reads probe segments sequentially instead
+/// of dispatching into the read pool.
+const L0_PARALLEL_THRESHOLD: usize = 10;
+
 impl DbInner {
     pub(crate) fn get(&self, key: KeyBytes) -> Result<Option<ValueBytes>, CesiumError> {
         // Track that we did a get (for read amplification instrumentation)
@@ -127,9 +131,12 @@ impl DbInner {
             key_for_bloom.extend_from_slice(&key.as_bytes());
 
             // Check L0 segments in reverse chronological order (newest first).
-            // For small L0, sequential search avoids parallel overhead.
-            // For larger L0, parallel search amortizes bloom+index costs across cores.
-            if version.l0.len() <= 2 {
+            // A bloom-miss probe is ~100ns, while dispatching into the read
+            // pool costs a task round trip (~20-30us under load) — stay
+            // sequential until the fan-out genuinely amortizes (measured
+            // 2026-09-25: a threshold of 2 put point reads ~3x behind
+            // RocksDB on fillrandom-workload reads).
+            if version.l0.len() <= L0_PARALLEL_THRESHOLD {
                 for segment in version.l0.iter().rev() {
                     self.l0_reads.fetch_add(1, Ordering::Relaxed);
                     match segment.get(&key_for_bloom) {

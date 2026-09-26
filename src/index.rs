@@ -32,10 +32,17 @@ use crate::{
         Bloom2,
         BloomFilterBuilder,
         BytesBitmap,
+        FilterSize,
         FilterSize::KeyBytes3,
     },
     hash::SeedableHasher,
 };
+
+/// Maximum key count for which the small (KeyBytes2 / 64KB bitmap) filter
+/// is selected during the rebuild-resize. Beyond this the false-positive
+/// rate climbs toward 1-in-2 (FilterSize docs: ~30K keys) and KeyBytes3
+/// takes over.
+const KEYBYTES2_MAX_KEYS: usize = 8_000;
 
 // Index header constants
 /// Number of u64 fields in the index header
@@ -76,6 +83,12 @@ pub struct Index {
     // in-memory only fields
     /// The bloom filter.
     bloom_filter: Bloom2<SeedableHasher, BytesBitmap, u64>,
+    /// The `FilterSize` the bloom filter was built with. Persisted with the
+    /// index so a filter rebuilt at a different size (dynamic resize during
+    /// compaction) is restored with the chunking it was written under —
+    /// restoring a KeyBytes2 filter as KeyBytes3 turns every lookup into a
+    /// false negative.
+    bloom_key_size: FilterSize,
 
     /// Indexed block offsets. The memory layout of this item:
     ///
@@ -102,6 +115,7 @@ impl Index {
                 .with_bitmap()
                 .size(KeyBytes3)
                 .build(),
+            bloom_key_size: KeyBytes3,
             block_offset_entries: Vec::new(),
         }
     }
@@ -136,25 +150,40 @@ impl Index {
     /// Batch rebuild bloom filter from a collection of (key, block_idx) pairs.
     /// Much faster than calling insert_item() repeatedly.
     ///
+    /// This is the resize/migrate point of the filter: the actual key count
+    /// is known here (the deferred-index rebuild after flush/compaction), so
+    /// the filter is RESIZED to the smallest `FilterSize` that holds the load
+    /// and every key is re-inserted (migrated) into it. The chosen size is
+    /// persisted alongside the bitmap.
+    ///
     /// # Arguments
     /// * `key_block_pairs` - Iterator of (key_bytes, block_index) tuples
     pub fn rebuild_bloom_from_keys<'a, I>(&mut self, key_block_pairs: I)
     where
         I: Iterator<Item = (&'a [u8], u64)>, {
-        // Build new bloom filter
+        // Collect hashes with block indices
+        let mut hashes = Vec::with_capacity(1000); // Preallocate for common case
+        for (key, block_idx) in key_block_pairs {
+            let hash = safe_gxhash64(key, self.bloom_filter_seed);
+            hashes.push((hash, block_idx));
+        }
+
+        // Dynamic resize: KeyBytes2 (64KB bitmap) holds ~8K keys at a ~1%
+        // false-positive rate; larger loads take KeyBytes3 (2MB bitmap,
+        // ~10M keys at 1-in-2). Building the bitmap to the real load keeps
+        // small segments from carrying a 2MB filter.
+        let size = if hashes.len() <= KEYBYTES2_MAX_KEYS {
+            FilterSize::KeyBytes2
+        } else {
+            FilterSize::KeyBytes3
+        };
         let hasher = SeedableHasher::new(self.bloom_filter_seed);
         let mut new_bloom = BloomFilterBuilder::hasher(hasher)
             .with_bitmap()
-            .size(KeyBytes3)
+            .size(size)
             .build();
-
-        // Collect hashes with block indices
-        let mut hashes = Vec::with_capacity(1000); // Preallocate for common case
-
-        for (key, block_idx) in key_block_pairs {
-            let hash = safe_gxhash64(key, self.bloom_filter_seed);
-            new_bloom.insert(&hash);
-            hashes.push((hash, block_idx));
+        for (hash, _) in &hashes {
+            new_bloom.insert(hash);
         }
 
         // Sort and dedup by hash (keep first occurrence for block_offset_entries)
@@ -164,6 +193,7 @@ impl Index {
         // Replace structures
         self.block_offset_entries = hashes;
         self.bloom_filter = new_bloom;
+        self.bloom_key_size = size;
     }
 
     /// Increment the block counter.
@@ -255,8 +285,8 @@ impl Index {
         //   num_blocks
         let header_size = INDEX_HEADER_SIZE;
 
-        // the size of the bloom filter data
-        let bloom_size = self.bloom_filter.bitmap().clone().freeze().len();
+        // the size of the bloom filter data: one key-size byte + the bitmap
+        let bloom_size = 1 + self.bloom_filter.bitmap().clone().freeze().len();
 
         // the size of the block offsets
         let block_offset_size = self.block_offset_entries.len() * OFFSET_ENTRY_SIZE;
@@ -264,7 +294,10 @@ impl Index {
         // the size of the namespace offsets
         let ns_offset_size = self.ns_offset_entries.len() * OFFSET_ENTRY_SIZE;
 
-        header_size + bloom_size + block_offset_size + ns_offset_size
+        // Round to 8 so the metadata that follows the index in the segment
+        // file stays u64-aligned (the bloom section itself carries the +1
+        // key-size byte; the trailing pad bytes are never read back).
+        (header_size + bloom_size + block_offset_size + ns_offset_size).div_ceil(8) * 8
     }
 
     /// Finalizes the Index by writing it directly to a memory location.
@@ -304,9 +337,11 @@ impl Index {
         });
         let ns_offset_entries = ns_offset_entries.freeze();
 
-        // get bloom filter data
+        // get bloom filter data: one key-size byte + the raw bitmap, so a
+        // dynamically resized filter is restored with the chunking it was
+        // written under
         let bloom_data = self.bloom_filter.bitmap().clone().freeze();
-        let bloom_filter_size = bloom_data.len() as u64;
+        let bloom_filter_size = (1 + bloom_data.len()) as u64;
 
         // SAFETY: All writes stay within the allocated buffer size (verified by
         // caller). Each write advances the offset to ensure non-overlapping
@@ -378,7 +413,10 @@ impl Index {
             );
             offset += ns_offset_entries.len();
 
-            // write bloom_filter data
+            // write bloom_filter data: key-size byte first, then the bitmap
+            let key_size_byte = [self.bloom_key_size as u8];
+            ptr::copy_nonoverlapping(key_size_byte.as_ptr(), dst.add(offset), 1);
+            offset += 1;
             ptr::copy_nonoverlapping(bloom_data.as_ptr(), dst.add(offset), bloom_data.len());
         }
     }
@@ -487,16 +525,25 @@ impl From<Bytes> for Index {
             }
         });
 
-        let bloom_filter_data = BytesMut::from(&value[offset..offset + bloom_filter_size as usize]);
+        // bloom section: [key_size:1][bitmap..] — the persisted key size
+        // lets a dynamically resized filter migrate across restarts
+        let key_size_byte = value[offset];
+        let key_size = match key_size_byte {
+            | 2 => FilterSize::KeyBytes2,
+            | _ => FilterSize::KeyBytes3,
+        };
+        offset += 1;
+        let bitmap_len = bloom_filter_size as usize - 1;
+        let bloom_filter_data = BytesMut::from(&value[offset..offset + bitmap_len]);
 
         // recreate the bloom filter
         let hasher = SeedableHasher::new(bloom_filter_seed);
         let bitmap = BytesBitmap::from_bytes(bloom_filter_data.clone());
 
-        // Ensure we're using the correct filter size and configuration
+        // Restore the filter with the key size it was written under
         let bloom_filter = BloomFilterBuilder::hasher(hasher)
             .with_bitmap()
-            .with_bitmap_data(bitmap, KeyBytes3)
+            .with_bitmap_data(bitmap, key_size)
             .build();
 
         Self {
@@ -505,6 +552,7 @@ impl From<Bytes> for Index {
             block_offset_entries,
             ns_offset_entries,
             bloom_filter,
+            bloom_key_size: key_size,
             num_blocks,
         }
     }
@@ -726,6 +774,42 @@ mod tests {
         assert_eq!(deserialized.block_count(), 0);
         assert_eq!(deserialized.ns_offset_count(), 0);
         assert_eq!(deserialized.block_offset_entries.len(), 0);
+    }
+
+    /// Regression (bloom false negatives): a bloom filter rebuilt via
+    /// `rebuild_bloom_from_keys` (the deferred-index path used by flush and
+    /// compaction) must round-trip through serialization exactly like an
+    /// `insert_item`-built one.
+    #[test]
+    fn test_rebuild_bloom_serialization_roundtrip() {
+        let seed = 123;
+        let mut index = Index::new(42, seed);
+
+        let keys: Vec<Vec<u8>> = (0..5000)
+            .map(|i| {
+                let mut k = vec![0u8; 8]; // ns
+                k.extend_from_slice(format!("key{:016}", i).as_bytes());
+                k
+            })
+            .collect();
+
+        index.rebuild_bloom_from_keys(keys.iter().enumerate().map(|(i, k)| (k.as_slice(), i as u64)));
+
+        // pre-serialization: every key must be contained
+        for key in &keys {
+            assert!(index.may_contain(key), "live rebuild missed a key");
+        }
+
+        let serialized = Bytes::from(&index);
+        let deserialized = Index::from(serialized);
+
+        assert_eq!(seed, deserialized.bloom_filter_seed);
+        for key in &keys {
+            assert!(
+                deserialized.may_contain(key),
+                "deserialized rebuild-bloom missed a key"
+            );
+        }
     }
 
     #[test]

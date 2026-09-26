@@ -203,8 +203,11 @@ pub struct SessionSlice {
     pub output_segment_id: u64,
     /// half-open slice start
     pub start: Bytes,
-    /// half-open slice end (exclusive)
+    /// slice end: exclusive for interior slices, INCLUSIVE (the hull's upper
+    /// edge key) for the last slice
     pub end: Bytes,
+    /// true for the slice containing the hull's upper edge
+    pub is_last: bool,
 }
 
 /// A compaction job

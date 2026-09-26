@@ -372,6 +372,7 @@ impl CompactionManager {
                 output_segment_id: out_id,
                 start: slice.start.clone(),
                 end: slice.end.clone(),
+                is_last: slice.is_last,
             });
             engine.enqueue(slice_job);
             enqueued += 1;
@@ -415,8 +416,14 @@ impl CompactionManager {
             let mut enqueued_any = false;
             for job in jobs {
                 if let Ok(true) = self.engine.try_acquire_job(&job) {
-                    let _ = self.runway.push(job);
-                    enqueued_any = true;
+                    // L0 merges run as sessions (see notify_flush)
+                    if job.job_type == CompactionJobType::L0Compaction {
+                        enqueued_any |=
+                            Self::enqueue_l0_slices(&job, &self.engine, &self.version_manager) > 0;
+                    } else {
+                        let _ = self.runway.push(job);
+                        enqueued_any = true;
+                    }
                 }
             }
             if !enqueued_any {
@@ -441,7 +448,17 @@ impl CompactionManager {
         let jobs = self.scheduler.pick_compactions(&version, &in_flight_set, slots);
         for job in jobs {
             if let Ok(true) = self.engine.try_acquire_job(&job) {
-                let _ = self.runway.push(job);
+                // L0 merges MUST run as sessions (sliced), exactly like the
+                // coordinator's admissions. A raw L0 job takes the plain
+                // worker path — and any leak there (inputs, generation flag)
+                // wedges every future L0 compaction while L0 grows every
+                // cycle (measured: reads collapse over reopen cycles,
+                // 2026-09-26).
+                if job.job_type == CompactionJobType::L0Compaction {
+                    let _ = Self::enqueue_l0_slices(&job, &self.engine, &self.version_manager);
+                } else {
+                    let _ = self.runway.push(job);
+                }
             }
         }
     }

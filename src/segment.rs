@@ -977,7 +977,38 @@ impl Segment {
         let key_bytes = key_handle.read_bytes(offset..offset + BLOCK_SIZE)?;
         let key_block = ReadOnlyBlock::deserialize(key_bytes);
 
-        for entry_index in 0..key_block.num_entries() as usize {
+        // Entries are ordered by serialized key ([ns][user][inv_ts]). Binary
+        // search for the first entry whose key is >= the query, then run the
+        // exact flag-aware match from there — a linear scan over a full
+        // 64KB block cost ~20us per point lookup and put reads ~3x behind
+        // RocksDB (measured 2026-09-25).
+        let entry_count = key_block.num_entries() as usize;
+        let mut lo = 0usize;
+        let mut hi = entry_count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let ord = match key_block.get(mid) {
+                | Some((_, data)) if data.len() > 10 => {
+                    let entry_key = &data[10..];
+                    let n = entry_key.len().min(key_without_ts.len());
+                    match entry_key[..n].cmp(&key_without_ts[..n]) {
+                        | std::cmp::Ordering::Equal if entry_key.len() >= key_without_ts.len() => {
+                            std::cmp::Ordering::Equal
+                        },
+                        | std::cmp::Ordering::Equal => std::cmp::Ordering::Less,
+                        | other => other,
+                    }
+                },
+                | _ => std::cmp::Ordering::Less,
+            };
+            if ord == std::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        for entry_index in lo..entry_count {
             let (flag, data) = match key_block.get(entry_index) {
                 | Some(v) => v,
                 | None => continue,
@@ -991,6 +1022,12 @@ impl Segment {
 
             let key_matches = match flag {
                 | EntryFlag::Complete => {
+                    // past the query: ordered keys mean no later entry matches
+                    if actual_key_data.len() >= key_without_ts.len()
+                        && &actual_key_data[..key_without_ts.len()] > key_without_ts
+                    {
+                        break;
+                    }
                     actual_key_data.len() >= key_without_ts.len()
                         && &actual_key_data[..key_without_ts.len()] == key_without_ts
                 },

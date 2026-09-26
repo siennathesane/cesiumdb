@@ -485,3 +485,142 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod probe_regress {
+    /// Temporary diagnostic: replay the real benchmark DB and inspect level
+    /// navigation (find_segment_for_key_binary) for a scan-visible key.
+    #[test]
+    fn probe_real_manifest_navigation() {
+        use crate::manifest_reader::ManifestReader;
+        use crate::version::VersionEdit;
+        let base = std::path::Path::new("/tmp/cesiumdb_read");
+        if !base.exists() {
+            return; // probe DB absent — nothing to inspect
+        }
+        let recovered = ManifestReader::recover_with_quality(base, 7).unwrap();
+        let version = recovered.version_set.expect("version present");
+        println!("quality={:?} l0={} total_segments={:?}", recovered.quality, version.l0.len(),
+            version.levels.iter().map(|l| l.segments.len()).collect::<Vec<_>>());
+
+        // bookkeeping live-set: pure add/remove accounting, no opens
+        let mut reader2 = ManifestReader::open(base).unwrap();
+        let (edits2, _) = reader2.read_all_edits_with_quality().unwrap();
+        let mut live: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let mut kind_counts = std::collections::BTreeMap::new();
+        for e in &edits2 {
+            *kind_counts.entry(format!("{:?}", std::mem::discriminant(e))).or_insert(0) += 1;
+            match e {
+                | VersionEdit::AddL0Segment { segment_id, size, .. } => {
+                    live.insert(*segment_id, *size);
+                },
+                | VersionEdit::AddSegment { segment_id, size, .. } => {
+                    live.insert(*segment_id, *size);
+                },
+                | VersionEdit::RemoveL0Segment { segment_id } => {
+                    live.remove(segment_id);
+                },
+                | VersionEdit::RemoveSegment { segment_id, .. } => {
+                    live.remove(segment_id);
+                },
+                | _ => {},
+            }
+        }
+        let live_bytes: u64 = live.values().sum();
+        println!(
+            "bookkeeping live: {} segments, {} bytes; edit kinds: {:?}",
+            live.len(),
+            live_bytes,
+            kind_counts
+        );
+
+        // sample ranges per level
+        for level in &version.levels {
+            println!(
+                "L{}: segments={} ranges={} first_range={:?}",
+                level.level_num,
+                level.segments.len(),
+                level.key_ranges.len(),
+                level.key_ranges.first().map(|r| (r.segment_id, r.start.len(), r.end.len()))
+            );
+        }
+
+        // the probe key: ns 0 + "user1000000000000000"
+        let mut key = vec![0u8; 8];
+        key.extend_from_slice(b"user1000000000000000");
+        for level in &version.levels {
+            let hit = level.find_segment_for_key_binary(&key);
+            println!("L{} binary_search({:?}) = {:?}", level.level_num, key.len(), hit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_regress2 {
+    #[test]
+    fn probe_read_probe_db_manifest() {
+        use crate::manifest_reader::ManifestReader;
+        let base = std::path::Path::new("/tmp/read_probe_db");
+        if !base.exists() {
+            return;
+        }
+        let recovered = ManifestReader::recover_with_quality(base, 7).unwrap();
+        println!(
+            "read_probe_db: quality={:?} l0={:?} per_level={:?}",
+            recovered.quality,
+            recovered.version_set.as_ref().map(|v| v.l0.len()),
+            recovered
+                .version_set
+                .as_ref()
+                .map(|v| v.levels.iter().map(|l| l.segments.len()).collect::<Vec<_>>())
+        );
+        let _ = ManifestReader::open(base);
+    }
+}
+
+#[cfg(test)]
+mod probe_regress3 {
+    #[test]
+    fn probe_skipped_segment_reasons() {
+        use crate::manifest_reader::ManifestReader;
+        use crate::version::VersionEdit;
+        let base = std::path::Path::new("/tmp/cesiumdb_read");
+        if !base.exists() {
+            return;
+        }
+        let mut reader = ManifestReader::open(base).unwrap();
+        let (edits, truncated) = reader.read_all_edits_with_quality().unwrap();
+        println!("truncated_at={:?} edits={}", truncated, edits.len());
+        let mut fails = 0usize;
+        for edit in &edits {
+            if let Err(e) = edit.apply(&mut crate::levels::VersionSet::new(0, 7), base) {
+                fails += 1;
+                {
+                    let (lvl, sid, empty_range) = match edit {
+                        | VersionEdit::AddL0Segment { segment_id, .. } => (0u8, *segment_id, false),
+                        | VersionEdit::AddSegment { level, segment_id, key_range, .. } => {
+                            (*level, *segment_id, key_range.0.is_empty())
+                        },
+                        | _ => continue,
+                    };
+                    // where is the file, if anywhere?
+                    let mut loc = String::from("NOWHERE");
+                    for cand in [
+                        format!("segments/{}", sid),
+                        format!("L1/segments/{}", sid),
+                        format!("L2/segments/{}", sid),
+                        format!("L3/segments/{}", sid),
+                        format!("L4/segments/{}", sid),
+                    ] {
+                        if base.join(&cand).exists() {
+                            loc = cand.clone();
+                            break;
+                        }
+                    }
+                    println!("FAIL L{} seg={} empty_range={} file={} err={}", lvl, sid, empty_range, loc, e);
+                }
+            }
+        }
+        println!("total failed applies: {fails}");
+    }
+}

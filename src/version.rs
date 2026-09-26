@@ -18,7 +18,10 @@
 //! - Automatic cleanup of old versions via Arc drop
 
 use std::{
-    path::Path,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::{
         Arc,
         atomic::{
@@ -500,7 +503,29 @@ impl VersionEdit {
                 };
                 let segment = match builder.open(*segment_id) {
                     | Ok(s) => s,
-                    | Err(e) => return Err(e),
+                    | Err(e) => {
+                        // Fallback: manifests written before trivial moves
+                        // physically relocated directories reference the
+                        // destination level while the files still sit in the
+                        // source level (or base segments/). Segment ids are
+                        // globally unique, so locating by id is sound.
+                        let mut found = None;
+                        for candidate in segment_candidates(base_path, *segment_id, *level) {
+                            if candidate.exists() {
+                                if let Ok(b) = SegmentBuilder::new(candidate) {
+                                    found = Some(b.open(*segment_id));
+                                    break;
+                                }
+                            }
+                        }
+                        match found {
+                            | Some(Ok(s)) => s,
+                            | other => {
+                                let _ = other;
+                                return Err(e);
+                            },
+                        }
+                    },
                 };
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
                 let level_idx = *level as usize - 1;
@@ -526,6 +551,25 @@ impl VersionEdit {
             },
         }
     }
+}
+
+/// Candidate directories for a segment id, excluding the canonical
+/// `L{level}` path (tried first by the caller): every other level dir plus
+/// the L0 `segments/` dir.
+fn segment_candidates(base_path: &Path, segment_id: u64, level: u8) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for l in 1..=7u8 {
+        if l != level {
+            out.push(
+                base_path
+                    .join(format!("L{}", l))
+                    .join("segments")
+                    .join(segment_id.to_string()),
+            );
+        }
+    }
+    out.push(base_path.join("segments").join(segment_id.to_string()));
+    out
 }
 
 #[cfg(test)]
