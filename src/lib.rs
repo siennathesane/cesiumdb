@@ -26,7 +26,10 @@ compile_warn!("cesiumdb is not tested on 32-bit systems");
 
 use mimalloc::MiMalloc;
 
-#[global_allocator]
+// `count_allocs` disables the mimalloc global allocator so measurement
+// binaries can install a counting allocator (temporary profiling hook).
+#[cfg_attr(not(feature = "count_allocs"), global_allocator)]
+#[allow(dead_code)]
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[allow(unused)]

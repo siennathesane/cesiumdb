@@ -55,12 +55,12 @@ mod recovery;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "count_allocs"))]
+mod alloc_gate;
+
 
 use std::{
-    collections::{
-        BTreeMap,
-        VecDeque,
-    },
+    collections::VecDeque,
     fs::{
         File,
         OpenOptions,
@@ -91,7 +91,6 @@ use std::{
     },
 };
 
-use bytes::Bytes;
 use parking_lot::{
     Condvar,
     Mutex,
@@ -108,13 +107,18 @@ use crate::{
         CesiumError,
         WalError,
     },
+    keypair::{
+        KeyBytes,
+        ValueBytes,
+    },
     wal::format::{
         FILE_HEADER_SIZE,
         FileHeader,
         WalOp,
-        encode_batch,
+        encode_batch_into,
+        encode_batch_kv_into,
         file_name,
-        fragment_record,
+        fragment_into,
         part_file_name,
     },
 };
@@ -174,6 +178,36 @@ impl Default for WalOptions {
             buffer_bytes: 8 * 1024 * 1024,
         }
     }
+}
+
+// Per-thread reusable frame buffer for the leader's write path: framing
+// (fragment headers, CRC, block padding) is written into this buffer and
+// handed to `write_all` — zero allocations per append after warmup.
+std::thread_local! {
+    static FRAME_BUF: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(2 * 32 * 1024));
+}
+
+/// Per-leadership-thread scratch (compaction-engine style): staging and
+/// written-slot vectors are reused across groups — the group cycle performs
+/// zero heap allocations in steady state.
+struct LeaderScratch {
+    staging: Vec<PendingRecord>,
+    written_slots: Vec<Vec<u8>>,
+}
+
+impl Default for LeaderScratch {
+    fn default() -> Self {
+        LeaderScratch {
+            staging: Vec::new(),
+            written_slots: Vec::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static LEADER_SCRATCH: std::cell::RefCell<LeaderScratch> =
+        std::cell::RefCell::new(LeaderScratch::default());
 }
 
 /// How long a Group/PerCommit waiter spins on the watermark atomics before
@@ -276,10 +310,11 @@ impl WalIo for RealWalIo {
 struct PendingRecord {
     target: u64,
     lsn: u64,
-    /// unfragmented batch payload; the leader adds fragment framing at
-    /// write time (fragmentation depends on the file offset, which only the
-    /// leader knows)
-    payload: Bytes,
+    /// unfragmented batch payload, written into a REUSED slot buffer from
+    /// the pool — the write path allocates nothing per record. The leader
+    /// adds fragment framing at write time (fragmentation depends on the
+    /// file offset, which only the leader knows).
+    payload: Vec<u8>,
 }
 
 struct Queue {
@@ -354,6 +389,10 @@ pub struct WalShared {
     durable_lsn: AtomicU64,
     /// the pending queue; held only for memcpy + push / swap (never I/O)
     queue: Mutex<Queue>,
+    /// free payload slots: encoded records are written into reused buffers
+    /// and slots return here after their group is written — the append →
+    /// frame → write path performs zero heap allocations in steady state
+    slot_pool: Mutex<Vec<Vec<u8>>>,
     /// followers park here for a watermark publish, failure, or shutdown
     done_cv: Condvar,
     /// appenders park here on backpressure
@@ -646,6 +685,7 @@ impl WalManager {
                 forced_fsync: false,
                 closed: false,
             }),
+            slot_pool: Mutex::new(Vec::new()),
             done_cv: Condvar::new(),
             space_cv: Condvar::new(),
             leader_io: Mutex::new(LeaderIo {
@@ -685,6 +725,17 @@ impl WalManager {
     /// only when the mode's watermark covers the record (, Group failure
     /// semantics per
     pub fn append(&self, target_memtable_id: u64, ops: &[WalOp]) -> Result<(), CesiumError> {
+        self.append_encoded(target_memtable_id, |buf| encode_batch_into(ops, buf))
+    }
+
+    /// Core append: encodes the batch into a reused pool slot (zero heap
+    /// allocations in steady state), assigns its lsn, and either leads the
+    /// group write or waits for the mode's watermark.
+    fn append_encoded(
+        &self,
+        target_memtable_id: u64,
+        fill: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), CesiumError> {
         if self.shared.failed.load(Ordering::Acquire) {
             return Err(CesiumError::WalError(WalError::StickyFailure));
         }
@@ -693,7 +744,6 @@ impl WalManager {
         }
         self.shared.metrics.appends.fetch_add(1, Ordering::Relaxed);
 
-        let payload = encode_batch(ops);
         let mode = self.shared.opts.sync_mode;
         let lsn = {
             let mut q = self.shared.queue.lock();
@@ -726,11 +776,14 @@ impl WalManager {
 
             let lsn = q.next_lsn;
             q.next_lsn += 1;
-            q.pending_bytes += payload.len();
+            let mut slot = self.shared.slot_pool.lock().pop().unwrap_or_default();
+            fill(&mut slot);
+            let len = slot.len();
+            q.pending_bytes += len;
             q.pending.push_back(PendingRecord {
                 target: target_memtable_id,
                 lsn,
-                payload,
+                payload: slot,
             });
             lsn
         };
@@ -804,6 +857,18 @@ impl WalManager {
                 },
             }
         }
+    }
+
+    /// Appends one logical batch encoded directly from the memtable-facing
+    /// `(KeyBytes, ValueBytes)` form — the zero-intermediate write path used
+    /// by `DbInner::batch` (no `Vec<WalOp>`, no per-op enum). Byte-identical
+    /// payload to [`Self::append`].
+    pub fn append_batch(
+        &self,
+        target_memtable_id: u64,
+        batch: &[(KeyBytes, ValueBytes)],
+    ) -> Result<(), CesiumError> {
+        self.append_encoded(target_memtable_id, |buf| encode_batch_kv_into(batch, buf))
     }
 
     /// Rotation request from `new_memtable`: one flag set under the queue
@@ -900,7 +965,7 @@ impl WalManager {
         // fsync on this thread and mark the queue closed.
         let mut tenure = self.shared.leader_io.lock();
         if !self.shared.queue.lock().closed {
-            let staging: Vec<PendingRecord>;
+            let mut staging: Vec<PendingRecord>;
             let rotate_to: u64;
             {
                 let mut q = self.shared.queue.lock();
@@ -909,7 +974,20 @@ impl WalManager {
                 rotate_to = q.rotate_to.take().unwrap_or(0);
             }
             self.shared.space_cv.notify_all();
-            Self::process_group(&self.shared, &mut tenure, staging, rotate_to, true, true);
+            let mut written_slots: Vec<Vec<u8>> = Vec::new();
+            Self::process_group(
+                &self.shared,
+                &mut tenure,
+                &mut staging,
+                &mut written_slots,
+                rotate_to,
+                true,
+                true,
+            );
+            self.shared
+                .slot_pool
+                .lock()
+                .extend(written_slots.drain(..));
             // belt-and-braces tail fsync, then the file is closed — no
             // appends can follow (shutdown fails fast at entry)
             if let Some(af) = tenure.active.take() {
@@ -971,54 +1049,77 @@ impl WalManager {
     /// a record pushed after the check finds the tenure free and leads its
     /// own group — no lost record, no stranded queue.
     fn run_leader_loop(&self, tenure: MutexGuard<'_, LeaderIo>) {
-        let mut tenure = tenure;
-        loop {
-            // one short lock: swap pending → staging, snapshot flags
-            let staging: Vec<PendingRecord>;
-            let rotate_to: u64;
-            let mut force_fsync = false;
-            {
-                let mut q = self.shared.queue.lock();
-                staging = q.pending.drain(..).collect();
-                q.pending_bytes = 0;
-                rotate_to = q.rotate_to.take().unwrap_or(0);
-                if q.forced_fsync {
-                    force_fsync = true;
-                    q.forced_fsync = false;
+        // Per-leadership-thread scratch: the staging vector moves records in
+        // and out without allocating (slots carry the payload buffers).
+        LEADER_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let scratch = &mut *scratch;
+            let staging = &mut scratch.staging;
+            let written_slots = &mut scratch.written_slots;
+            let mut tenure = tenure;
+            loop {
+                // one short lock: swap pending → staging, snapshot flags
+                let q_pending_len;
+                let rotate_to: u64;
+                let mut force_fsync = false;
+                {
+                    let mut q = self.shared.queue.lock();
+                    staging.extend(q.pending.drain(..));
+                    q_pending_len = q.pending.len();
+                    q.pending_bytes = 0;
+                    rotate_to = q.rotate_to.take().unwrap_or(0);
+                    if q.forced_fsync {
+                        force_fsync = true;
+                        q.forced_fsync = false;
+                    }
+                    if staging.is_empty() && rotate_to == 0 && !force_fsync {
+                        // release INSIDE the queue critical section
+                        self.shared.done_cv.notify_all();
+                        drop(staging);
+                        drop(written_slots);
+                        drop(tenure);
+                        return;
+                    }
                 }
-                if staging.is_empty() && rotate_to == 0 && !force_fsync {
-                    drop(tenure); // release INSIDE the queue critical section
-                    drop(q);
-                    // one wake per tenure, not per publish: at this point
-                    // every pushed record is written and its watermark
-                    // published, so every Group waiter is covered. PerCommit
-                    // and sync_tail waiters were woken by the durable
-                    // advance; this is the belt for them.
-                    self.shared.done_cv.notify_all();
-                    return;
+                if !staging.is_empty() {
+                    // the drain freed pending capacity
+                    self.shared.space_cv.notify_all();
                 }
-            }
-            if !staging.is_empty() {
-                // the drain freed pending capacity
-                self.shared.space_cv.notify_all();
-            }
+                if std::env::var("CESIUMDB_TRACE").is_ok() {
+                    eprintln!(
+                        "DIAG leader iter: staging={} rotate={} force={} pending_len={}",
+                        staging.len(),
+                        rotate_to,
+                        force_fsync,
+                        q_pending_len
+                    );
+                }
 
-            Self::process_group(&self.shared, &mut tenure, staging, rotate_to, force_fsync, false);
+                Self::process_group(
+                    &self.shared,
+                    &mut tenure,
+                    staging,
+                    written_slots,
+                    rotate_to,
+                    force_fsync,
+                    false,
+                );
 
-            // Group-mode background fsync is a time-check on EVERY group
-            // (: a timeout-tick design would starve under
-            // load); the ticker thread covers the idle tail between groups.
-            if self.shared.opts.sync_mode == WalSyncMode::Group
-                && tenure.last_fsync.elapsed() >= self.shared.opts.fsync_interval
-            {
-                if Self::fsync_active(&self.shared, &mut tenure.active) {
-                    let w = self.shared.written_lsn.load(Ordering::Acquire);
-                    self.shared.durable_lsn.fetch_max(w, Ordering::Release);
-                    self.shared.done_cv.notify_all();
+                // Group-mode background fsync is a time-check on EVERY group
+                // (: a timeout-tick design would starve under
+                // load); the ticker thread covers the idle tail between groups.
+                if self.shared.opts.sync_mode == WalSyncMode::Group
+                    && tenure.last_fsync.elapsed() >= self.shared.opts.fsync_interval
+                {
+                    if Self::fsync_active(&self.shared, &mut tenure.active) {
+                        let w = self.shared.written_lsn.load(Ordering::Acquire);
+                        self.shared.durable_lsn.fetch_max(w, Ordering::Release);
+                        self.shared.done_cv.notify_all();
+                    }
+                    tenure.last_fsync = Instant::now();
                 }
-                tenure.last_fsync = Instant::now();
             }
-        }
+        });
     }
 
     /// Group-mode ticker: fsyncs the idle tail when no leader holds the
@@ -1094,70 +1195,70 @@ impl WalManager {
     /// One group: partition `staging` by tag, write old-tag records to the
     /// active file, process rotations (rotation-before-routing), route the
     /// rest, publish `written_lsn`, fsync per mode. All file I/O happens on
-    /// the calling (leader) thread WITHOUT the queue lock held. `final_drain`
-    /// forces the fsync and rotation.
+    /// the calling (leader) thread WITHOUT the queue lock held, and every
+    /// payload buffer moves back to the slot pool before returning.
+    /// `final_drain` forces the fsync and rotation.
+    #[allow(clippy::too_many_arguments)]
     fn process_group(
         shared: &Arc<WalShared>,
         tenure: &mut LeaderIo,
-        staging: Vec<PendingRecord>,
+        staging: &mut Vec<PendingRecord>,
+        written_slots: &mut Vec<Vec<u8>>,
         rotate_to: u64,
         force_fsync: bool,
         final_drain: bool,
     ) -> GroupOutcome {
         let mut outcome = GroupOutcome::default();
 
-        let group_max_lsn = staging.last().map_or(0, |r| r.lsn);
+        // max lsn in DRAIN order (before the stable tag sort reorders rows)
+        let group_max_lsn = staging.iter().map(|r| r.lsn).max().unwrap_or(0);
         if staging.is_empty() && rotate_to == 0 && !force_fsync {
             return outcome;
         }
 
-        // 2. partition staging by tag (per-target order preserved; BTreeMap
-        // gives ascending tags: older generations first)
-        let mut by_target: BTreeMap<u64, Vec<&PendingRecord>> = BTreeMap::new();
-        for record in &staging {
-            by_target.entry(record.target).or_default().push(record);
-        }
-        // split at active_id: ≤ active → active file; > active → after
-        // rotation routing (their generations)
-        let old_records: Vec<&PendingRecord> = by_target
-            .range(..=tenure.active_id)
-            .flat_map(|(_, v)| v.iter().copied())
-            .collect();
-        let new_records: Vec<&PendingRecord> = by_target
-            .range((tenure.active_id + 1)..)
-            .flat_map(|(_, v)| v.iter().copied())
-            .collect();
+        // stable sort by tag: per-target lsn order preserved, ascending
+        // targets first — replaces the per-group BTreeMap
+        staging.sort_by_key(|r| r.target);
+        let split = staging.partition_point(|r| r.target <= tenure.active_id);
 
-        // 3–5. all file I/O happens WITHOUT the queue lock held
         let mut write_error: Option<WalError> = None;
 
-        // 3. old-tag records → active file (lazy creation for fresh DBs)
-        if !old_records.is_empty() && tenure.active.is_none() {
+        // lazy creation for fresh DBs
+        if split > 0 && tenure.active.is_none() {
             match Self::open_generation(shared, tenure.active_id, 0) {
                 | Ok(af) => tenure.active = Some(af),
                 | Err(e) => write_error = Some(e),
             }
         }
         if write_error.is_none() {
-            for record in &old_records {
+            for record in &mut staging[..split] {
                 let Some(af) = tenure.active.as_mut() else {
                     write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
                     break;
                 };
-                let framed = fragment_record(&record.payload, af.logical_len);
-                if let Err(e) = shared.io.write_all(&mut af.file, &framed) {
-                    write_error = Some(WalError::Io(e));
-                    break;
+                let framed_len = FRAME_BUF.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    buf.clear();
+                    fragment_into(&record.payload, af.logical_len, &mut buf);
+                    let len = buf.len();
+                    shared.io.write_all(&mut af.file, &buf)?;
+                    Ok(len)
+                });
+                match framed_len {
+                    | Ok(len) => {
+                        af.logical_len += len as u64;
+                        shared.metrics.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+                        outcome.wrote = true;
+                        written_slots.push(std::mem::take(&mut record.payload));
+                    },
+                    | Err(e) => {
+                        write_error = Some(WalError::Io(e));
+                        break;
+                    },
                 }
-                af.logical_len += framed.len() as u64;
-                shared
-                    .metrics
-                    .bytes_written
-                    .fetch_add(framed.len() as u64, Ordering::Relaxed);
-                outcome.wrote = true;
             }
-            // secondary rotation at segment size: same generation,
-            // next part — sorts after its parent on replay
+            // secondary rotation at segment size: same generation, next
+            // part — sorts after its parent on replay
             if write_error.is_none() &&
                 let Some(af) = tenure.active.as_ref() &&
                 af.logical_len >= shared.opts.segment_size
@@ -1178,8 +1279,8 @@ impl WalManager {
             }
         }
 
-        // 4. rotation-before-routing: open active+1 ..= rotate_to so every
-        // tag ≤ rotate_to names an open-or-closed file, never a pending one
+        // rotation-before-routing: open active+1 ..= rotate_to so every
+        // tag <= rotate_to names an open-or-closed file, never a pending one
         if write_error.is_none() && rotate_to > tenure.active_id {
             while tenure.active_id < rotate_to {
                 let next_gen = tenure.active_id + 1;
@@ -1206,35 +1307,40 @@ impl WalManager {
             }
         }
 
-        // 5. route the rest: tag == active → its file; tag < active (closed)
-        // → newest open (≥ tag: P0); tag > active impossible — step 4
-        // opened everything ≤ the snapshot's rotate_to, and rotate_to is
-        // monotone across snapshots
+        // route the rest: tag == active -> its file; tag < active (closed)
+        // -> newest open (>= tag: P0); tag > active impossible — the
+        // rotation opened everything up to the snapshot's rotate_to
         if write_error.is_none() {
-            for record in &new_records {
-                // route to the file for `record.target` — it must be active
-                // now (rotation processed); if the rotation itself was cut
-                // short by an error we already bailed out above
+            for record in &mut staging[split..] {
                 let Some(af) = tenure.active.as_mut() else {
                     write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
                     break;
                 };
-                let framed = fragment_record(&record.payload, af.logical_len);
-                if let Err(e) = shared.io.write_all(&mut af.file, &framed) {
-                    write_error = Some(WalError::Io(e));
-                    break;
+                let framed_len = FRAME_BUF.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    buf.clear();
+                    fragment_into(&record.payload, af.logical_len, &mut buf);
+                    let len = buf.len();
+                    shared.io.write_all(&mut af.file, &buf)?;
+                    Ok(len)
+                });
+                match framed_len {
+                    | Ok(len) => {
+                        af.logical_len += len as u64;
+                        shared.metrics.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+                        outcome.wrote = true;
+                        written_slots.push(std::mem::take(&mut record.payload));
+                    },
+                    | Err(e) => {
+                        write_error = Some(WalError::Io(e));
+                        break;
+                    },
                 }
-                af.logical_len += framed.len() as u64;
-                shared
-                    .metrics
-                    .bytes_written
-                    .fetch_add(framed.len() as u64, Ordering::Relaxed);
-                outcome.wrote = true;
             }
         }
 
-        // group failure semantics: wake the group with Err, publish
-        // no watermark, set the sticky flag
+        // group failure semantics: wake the group with Err, publish no
+        // watermark, set the sticky flag
         if let Some(err) = write_error {
             let mut failure = shared.failure.lock();
             if failure.is_none() {
@@ -1242,23 +1348,45 @@ impl WalManager {
             }
             drop(failure);
             shared.failed.store(true, Ordering::Release);
-            let mut q = shared.queue.lock();
-            q.pending.clear();
-            q.pending_bytes = 0;
-            drop(q);
+            {
+                let mut q = shared.queue.lock();
+                q.pending.clear();
+                q.pending_bytes = 0;
+            }
+            // every payload buffer moves back to the pool — post-failure
+            // bytes are irrelevant; replay is idempotent
+            shared.slot_pool.lock().extend(written_slots.drain(..));
+            shared
+                .slot_pool
+                .lock()
+                .extend(staging.drain(..).map(|r| r.payload));
             shared.done_cv.notify_all();
             shared.space_cv.notify_all();
             return outcome;
         }
 
-        // 6. publish written watermark (Release fetch_max: waiters check
+        // publish written watermark (Release fetch_max: waiters check
         // the atomic lock-free — no notify here; the tenure release, the
         // durable advance, failure, or shutdown will wake whoever needs it)
         shared
             .written_lsn
             .fetch_max(group_max_lsn, Ordering::Release);
 
-        // 7. fsync per mode (/PerCommit every group; forced
+        // every payload buffer moves back to the pool — the group is
+        // written, and staging MUST empty so the leader loop's quiet check
+        // can fire (a non-empty staging here loops forever). Taken-empty
+        // shells (capacity 0) are dropped: a zero-capacity slot re-grows
+        // from scratch on every encode, which reintroduces ~6 allocations
+        // per record.
+        written_slots.retain(|v| v.capacity() > 0);
+        shared.slot_pool.lock().extend(written_slots.drain(..));
+        staging.retain(|r| r.payload.capacity() > 0);
+        shared
+            .slot_pool
+            .lock()
+            .extend(staging.drain(..).map(|r| r.payload));
+
+        // fsync per mode (/PerCommit every group; forced
         // (sync_tail); final drain; Off only at final drain. Group's
         // interval fsync lives in the leader loop's time-check + ticker.
         let need_fsync = force_fsync ||

@@ -441,8 +441,7 @@ impl DbInner {
         let tag = mtable.id();
 
         if let Some(wal) = self.wal.as_ref() {
-            let ops = wal_ops_for(&_batch);
-            wal.append(tag, &ops)?;
+            wal.append_batch(tag, &_batch)?;
         }
 
         // max_touched: the highest generation this batch's ops actually land
@@ -506,8 +505,7 @@ impl DbInner {
         if max_touched > tag &&
             let Some(wal) = self.wal.as_ref()
         {
-            let ops = wal_ops_for(&_batch);
-            wal.append(max_touched, &ops)?;
+            wal.append_batch(max_touched, &_batch)?;
             wal.metrics()
                 .duplicate_crossings
                 .fetch_add(1, Ordering::Relaxed);
@@ -574,27 +572,3 @@ impl DbInner {
     }
 }
 
-/// Converts an in-memory batch into the WAL's logical op form (
-/// namespaces and timestamps travel explicitly; the memtable's
-/// serialized "latest pointer" forms are never logged.
-fn wal_ops_for(batch: &[(KeyBytes, ValueBytes)]) -> Vec<crate::wal::format::WalOp> {
-    batch
-        .iter()
-        .map(|(key, val)| {
-            if val.is_tombstone() {
-                crate::wal::format::WalOp::Delete {
-                    ns: key.ns(),
-                    ts: key.ts(),
-                    key: key.as_bytes(),
-                }
-            } else {
-                crate::wal::format::WalOp::Put {
-                    ns: key.ns(),
-                    ts: key.ts(),
-                    key: key.as_bytes(),
-                    value: val.as_bytes(),
-                }
-            }
-        })
-        .collect()
-}

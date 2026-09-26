@@ -40,7 +40,13 @@ use bytes::{
     BytesMut,
 };
 
-use crate::errs::WalError;
+use crate::{
+    errs::WalError,
+    keypair::{
+        KeyBytes,
+        ValueBytes,
+    },
+};
 
 /// Magic for WAL file headers: "CESIWAL1".
 pub const FILE_HEADER_MAGIC: &[u8; 8] = b"CESIWAL1";
@@ -345,6 +351,103 @@ pub fn encode_batch(ops: &[WalOp]) -> Bytes {
     buf.freeze()
 }
 
+/// Encodes a write batch — the memtable-facing `(KeyBytes, ValueBytes)`
+/// form — directly into the logical record payload. Appends into `buf`
+/// (cleared first); allocation-free once `buf`'s capacity suffices — the
+/// in-place form used by the slot-pool WAL queue. Byte-identical to
+/// [`encode_batch_kv`].
+pub fn encode_batch_kv_into(batch: &[(KeyBytes, ValueBytes)], buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    for (k, v) in batch {
+        if v.is_tombstone() {
+            buf.push(2);
+            buf.extend_from_slice(&k.ns().to_le_bytes());
+            buf.extend_from_slice(&k.ts().to_le_bytes());
+            buf.extend_from_slice(&(k.as_bytes().len() as u32).to_le_bytes());
+            buf.extend_from_slice(&k.as_bytes());
+            buf.push(1);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            buf.push(1);
+            buf.extend_from_slice(&k.ns().to_le_bytes());
+            buf.extend_from_slice(&k.ts().to_le_bytes());
+            buf.extend_from_slice(&(k.as_bytes().len() as u32).to_le_bytes());
+            buf.extend_from_slice(&k.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&(v.as_bytes().len() as u32).to_le_bytes());
+            buf.extend_from_slice(&v.as_bytes());
+        }
+    }
+}
+
+/// Encodes a batch of WalOps into `buf` (cleared first) — the in-place
+/// form of [`encode_batch`]. Byte-identical.
+pub fn encode_batch_into(ops: &[WalOp], buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    for op in ops {
+        match op {
+            | WalOp::Put { ns, ts, key, value } => {
+                buf.push(1);
+                buf.extend_from_slice(&ns.to_le_bytes());
+                buf.extend_from_slice(&ts.to_le_bytes());
+                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                buf.extend_from_slice(key);
+                buf.push(0);
+                buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                buf.extend_from_slice(value);
+            },
+            | WalOp::Delete { ns, ts, key } => {
+                buf.push(2);
+                buf.extend_from_slice(&ns.to_le_bytes());
+                buf.extend_from_slice(&ts.to_le_bytes());
+                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                buf.extend_from_slice(key);
+                buf.push(1);
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            },
+        }
+    }
+}
+
+pub fn encode_batch_kv(batch: &[(KeyBytes, ValueBytes)]) -> Bytes {
+    let per_op: usize = batch
+        .iter()
+        .map(|(k, v)| {
+            let key_len = 1 + 8 + 16 + 4 + k.as_bytes().len() + 1;
+            let val_len = if v.is_tombstone() { 4 } else { 4 + v.as_bytes().len() };
+            key_len + val_len
+        })
+        .sum();
+    let mut buf = BytesMut::with_capacity(8 + per_op);
+    buf.put_u32_le(batch.len() as u32);
+    buf.put_u32_le(0); // reserved
+    for (k, v) in batch {
+        if v.is_tombstone() {
+            buf.put_u8(2);
+            buf.put_u64_le(k.ns());
+            buf.put_u128_le(k.ts());
+            buf.put_u32_le(k.as_bytes().len() as u32);
+            buf.put_slice(&k.as_bytes());
+            buf.put_u8(1);
+            buf.put_u32_le(0);
+        } else {
+            buf.put_u8(1);
+            buf.put_u64_le(k.ns());
+            buf.put_u128_le(k.ts());
+            buf.put_u32_le(k.as_bytes().len() as u32);
+            buf.put_slice(&k.as_bytes());
+            buf.put_u8(0);
+            buf.put_u32_le(v.as_bytes().len() as u32);
+            buf.put_slice(&v.as_bytes());
+        }
+    }
+    buf.freeze()
+}
+
 /// Decodes a logical record payload into ops. Fails (CorruptedRecord) on any
 /// truncation or unknown discriminant — replay discards the whole batch.
 pub fn decode_batch(mut payload: &[u8]) -> Result<Vec<WalOp>, WalError> {
@@ -370,6 +473,84 @@ pub fn decode_batch(mut payload: &[u8]) -> Result<Vec<WalOp>, WalError> {
         });
     }
     Ok(ops)
+}
+
+/// Writes the framed bytes for `payload` at `file_offset` into `out`,
+/// reusing its capacity. Zero-alloc after warmup: the per-append
+/// `BytesMut` growth, per-fragment header allocations, and block-padding
+/// vectors dominated the leader write path. Byte-identical to
+/// [`fragment_record`].
+pub fn fragment_into(payload: &[u8], file_offset: u64, out: &mut Vec<u8>) {
+    out.clear();
+    let mut offset = 0usize; // payload cursor
+    let mut file_pos = file_offset as usize;
+    loop {
+        let rel = file_pos - FILE_HEADER_SIZE;
+        let space_in_block = BLOCK_SIZE - (rel % BLOCK_SIZE);
+        if space_in_block <= FRAGMENT_HEADER_SIZE {
+            // zero-pad the block tail and skip to the next block
+            let new_len = out.len() + space_in_block;
+            out.resize(new_len, 0);
+            file_pos += space_in_block;
+            continue;
+        }
+        let room = (space_in_block - FRAGMENT_HEADER_SIZE).min(MAX_FRAGMENT_PAYLOAD);
+        let remaining = payload.len() - offset;
+        let take = room.min(remaining);
+        let at_end = offset + take == payload.len();
+        let rtype = if offset == 0 {
+            if at_end {
+                FragType::Full
+            } else {
+                FragType::First
+            }
+        } else if at_end {
+            FragType::Last
+        } else {
+            FragType::Middle
+        };
+        let frag = &payload[offset..offset + take];
+        let rtype_byte = rtype as u8;
+        let crc = crc32c::crc32c_append(crc32c::crc32c(&[rtype_byte]), frag);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(take as u16).to_le_bytes());
+        out.push(rtype_byte);
+        out.extend_from_slice(frag);
+        file_pos += FRAGMENT_HEADER_SIZE + take;
+        offset += take;
+        if offset >= payload.len() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod fragment_into_tests {
+    use super::*;
+
+    /// fragment_into must be byte-identical to fragment_record and must
+    /// terminate for every offset/payload combination.
+    #[test]
+    fn fragment_into_matches_fragment_record() {
+        for offset in [
+            FILE_HEADER_SIZE as u64,
+            FILE_HEADER_SIZE as u64 + 1,
+            FILE_HEADER_SIZE as u64 + BLOCK_SIZE as u64 - 3,
+            FILE_HEADER_SIZE as u64 + BLOCK_SIZE as u64,
+            FILE_HEADER_SIZE as u64 + 3 * BLOCK_SIZE as u64 + 11,
+        ] {
+            for payload_len in [0usize, 1, 60, 200, BLOCK_SIZE, 3 * BLOCK_SIZE + 5] {
+                let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+                let reference = fragment_record(&payload, offset);
+                let mut out = Vec::new();
+                fragment_into(&payload, offset, &mut out);
+                assert_eq!(
+                    out, reference,
+                    "fragment_into diverged at offset {offset} len {payload_len}"
+                );
+            }
+        }
+    }
 }
 
 /// Logical record = one batch, fragmented across 32 KiB blocks (
@@ -639,6 +820,64 @@ pub fn scan_file(
 
 #[cfg(test)]
 mod tests {
+
+        /// The direct batch encoder must be byte-identical to the WalOp
+        /// encoder — replay cannot tell which write path produced a record.
+        #[test]
+        fn append_batch_encoding_matches_walop_encoding() {
+            use crate::{
+                keypair::{
+                    DEFAULT_NS,
+                    KeyBytes,
+                    ValueBytes,
+                },
+            };
+            use bytes::Bytes;
+
+            let mut batch = Vec::new();
+            let mut ops = Vec::new();
+            for i in 0..50u64 {
+                let user = format!("k{i}");
+                let key = Bytes::from(user.clone());
+                let ts = 1000 + i as u128;
+                if i % 7 == 3 {
+                    batch.push((
+                        KeyBytes::new(DEFAULT_NS, key.clone(), ts),
+                        ValueBytes::new_tombstone(DEFAULT_NS),
+                    ));
+                    ops.push(WalOp::Delete {
+                        ns: DEFAULT_NS,
+                        ts,
+                        key,
+                    });
+                } else {
+                    let value = Bytes::from(format!("value-{i}"));
+                    batch.push((
+                        KeyBytes::new(DEFAULT_NS, key.clone(), ts),
+                        ValueBytes::new(DEFAULT_NS, value.clone()),
+                    ));
+                    ops.push(WalOp::Put {
+                        ns: DEFAULT_NS,
+                        ts,
+                        key,
+                        value,
+                    });
+                }
+            }
+
+            let direct = encode_batch_kv(&batch);
+            let via_ops = encode_batch(&ops);
+            assert_eq!(direct, via_ops, "encoders diverged");
+
+            // the in-place slot-pool encoders must be byte-identical too
+            let mut buf = Vec::new();
+            encode_batch_kv_into(&batch, &mut buf);
+            assert_eq!(buf, direct, "encode_batch_kv_into diverged");
+            encode_batch_into(&ops, &mut buf);
+            assert_eq!(buf, via_ops, "encode_batch_into diverged");
+        }
+
+
     use super::*;
 
     fn header_bytes(id: u64) -> Bytes {

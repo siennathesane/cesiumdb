@@ -11,6 +11,7 @@
 use super::*;
 
 mod tests {
+    use bytes::Bytes;
     use crate::wal::*;
 
 
@@ -35,6 +36,7 @@ mod tests {
         }
 
         fn put(ns: u64, ts: u128, key: &[u8], value: &[u8]) -> WalOp {
+            use bytes::Bytes;
             WalOp::Put {
                 ns,
                 ts,
@@ -1171,6 +1173,7 @@ mod fault_tests {
         }
 
         fn put(ns: u64, ts: u128, key: &[u8], value: &[u8]) -> WalOp {
+            use bytes::Bytes;
             WalOp::Put {
                 ns,
                 ts,
@@ -1486,4 +1489,5 @@ mod sweep_fault_tests {
         }
 
 }
+
 

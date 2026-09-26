@@ -841,7 +841,10 @@ impl Segment {
     /// for efficient lookups. Much faster than per-entry index updates during
     /// writes.
     pub fn rebuild_key_index(&self) -> Result<(), SegmentError> {
-        use crate::utils::Deserializer; // Bring trait into scope
+        use crate::{
+            index::safe_gxhash64,
+            utils::Deserializer, // Bring trait into scope
+        };
 
         // Get key map handle
         let key_map = match &self.key_handle {
@@ -856,11 +859,16 @@ impl Segment {
         };
 
         // Scan all key blocks and collect ALL keys for batch bloom rebuild
-        // (bloom filter needs all keys for accurate lookups)
+        // (bloom filter needs all keys for accurate lookups).
+        // Collect PRE-HASHED (hash, block_idx) pairs — the seed and hash fn
+        // come from the index itself, so no key bytes are cloned (a 128MB
+        // segment rebuild previously allocated once per key).
         let block_count = self.key_index.read().block_count() as usize;
-
-        // Collect all (key, block_idx) pairs
-        let mut key_block_pairs = Vec::with_capacity(block_count * 100); // Estimate ~100 keys/block
+        let (seed, capacity_hint) = {
+            let index = self.key_index.read();
+            (index.bloom_seed(), index.block_count() as usize)
+        };
+        let mut hashes: Vec<(u64, u64)> = Vec::with_capacity(capacity_hint * 96);
 
         for block_idx in 0..block_count {
             let block_offset = block_idx * BLOCK_SIZE;
@@ -882,8 +890,9 @@ impl Segment {
                     // entry_bytes format: [val_loc:10][ns:8][user_key][inv_ts:16]
                     // Strip val_loc (first 10 bytes) and timestamp (last 16 bytes)
                     if entry_bytes.len() > 26 {
-                        let key_without_ts = entry_bytes[10..entry_bytes.len() - 16].to_vec();
-                        key_block_pairs.push((key_without_ts, block_idx as u64));
+                        let key_without_ts = &entry_bytes[10..entry_bytes.len() - 16];
+                        let hash = safe_gxhash64(key_without_ts, seed);
+                        hashes.push((hash, block_idx as u64));
                     }
                 }
             }
@@ -891,7 +900,7 @@ impl Segment {
 
         // Batch rebuild bloom filter (single lock, optimized hashing)
         let mut key_index = self.key_index.write();
-        key_index.rebuild_bloom_from_keys(key_block_pairs.iter().map(|(k, b)| (k.as_slice(), *b)));
+        key_index.rebuild_from_hashes(hashes);
         drop(key_index);
 
         Ok(())

@@ -17,7 +17,7 @@ const MIN_HASH_LEN: usize = 16;
 /// Safely hash a byte slice with gxhash64, padding short inputs to avoid
 /// out-of-bounds SIMD reads on small heap allocations.
 #[inline]
-fn safe_gxhash64(key: &[u8], seed: i64) -> u64 {
+pub(crate) fn safe_gxhash64(key: &[u8], seed: i64) -> u64 {
     if key.len() >= MIN_HASH_LEN {
         gxhash64(key, seed)
     } else {
@@ -145,6 +145,36 @@ impl Index {
                 .block_offset_entries
                 .insert(idx, (hash, self.num_blocks)),
         }
+    }
+
+    /// The bloom filter's seed (callers hash keys inline to avoid cloning
+    /// every key during the deferred rebuild).
+    pub(crate) fn bloom_seed(&self) -> i64 {
+        self.bloom_filter_seed
+    }
+
+    /// Batch rebuild bloom filter from PRE-HASHED (hash, block_idx) pairs —
+    /// the zero-clone form of [`Self::rebuild_bloom_from_keys`]. The hashes
+    /// must come from [`Self::hash_key`].
+    pub fn rebuild_from_hashes(&mut self, mut hashes: Vec<(u64, u64)>) {
+        let hasher = SeedableHasher::new(self.bloom_filter_seed);
+        let size = if hashes.len() <= KEYBYTES2_MAX_KEYS {
+            FilterSize::KeyBytes2
+        } else {
+            FilterSize::KeyBytes3
+        };
+        let mut new_bloom = BloomFilterBuilder::hasher(hasher)
+            .with_bitmap()
+            .size(size)
+            .build();
+        for (hash, _) in &hashes {
+            new_bloom.insert(hash);
+        }
+        hashes.sort_unstable_by_key(|(h, _)| *h);
+        hashes.dedup_by_key(|(h, _)| *h);
+        self.block_offset_entries = hashes;
+        self.bloom_filter = new_bloom;
+        self.bloom_key_size = size;
     }
 
     /// Batch rebuild bloom filter from a collection of (key, block_idx) pairs.
