@@ -402,7 +402,13 @@ impl DbInner {
     ) -> Result<(), CesiumError> {
         self.stall_if_needed();
 
-        let mut _batch = Vec::with_capacity(ops.len());
+        // SmallVec: the dominant single-op put allocates nothing here — the
+        // batch shell lives on the stack and every remaining allocation in
+        // the put path is the persisted copy (key/value bytes + memtable
+        // entries), never transient scaffolding.
+        let mut _batch = smallvec::SmallVec::<[(KeyBytes, ValueBytes); 4]>::with_capacity(
+            ops.len().min(4),
+        );
         for b in ops.iter() {
             match b {
                 | PutNs(ns, k, v, ts) => {

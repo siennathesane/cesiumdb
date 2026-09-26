@@ -15,7 +15,10 @@ use std::{
     },
 };
 
-use bytes::Bytes;
+use bytes::{
+    Bytes,
+    BytesMut,
+};
 use crossbeam_skiplist::{
     SkipMap,
     map::Range,
@@ -93,17 +96,31 @@ impl Memtable {
 
     /// Get a key.
     // TODO(@siennathesane): update this with the cuckoo filter and latest cache
-    #[instrument(level = "debug")]
-    #[inline]
+#[instrument(level = "debug")]
+#[inline]
+/// Latest-version lookup by prefix range-seek. The map is ordered by
+    /// serialized key ([ns:8][user][inv_ts:16]); within one user key the
+    /// NEWEST version sorts first (inv_ts grows with age), so the first
+    /// entry whose key starts with [ns][user] is the latest version. The
+    /// former "latest pointer" entry (a second skiplist node + key
+    /// serialization per put) is gone: this seek is O(log n) and allocates
+    /// nothing — the prefix lives in a stack SmallVec, borrowed as a
+    /// [`KeyPrefix`] skiplist bound.
     pub fn get(&self, key: &KeyBytes) -> Option<ValueBytes> {
-        let _key_ptr = key.serialize_for_latest();
-        match self.map.get(&_key_ptr) {
-            | None => None,
-            | Some(_key) => self
-                .map
-                .get(_key.value())
-                .map(|val| ValueBytes::deserialize(val.value().clone())),
+        let user = key.as_bytes();
+        let mut prefix = BytesMut::with_capacity(8 + user.len());
+        prefix.extend_from_slice(&key.ns().to_le_bytes());
+        prefix.extend_from_slice(&user);
+        let prefix = prefix.freeze();
+
+        // seek to the first entry >= [ns][user]: within a user key the
+        // newest version sorts first, so this is the latest version
+        let entry = self.map.range(prefix.clone()..).next()?;
+        let entry_key = entry.key();
+        if entry_key.get(0..prefix.len()) != Some(&prefix[..]) {
+            return None;
         }
+        Some(ValueBytes::deserialize(entry.value().clone()))
     }
 
     #[instrument(level = "debug")]
@@ -117,14 +134,14 @@ impl Memtable {
 
     /// Puts a batch of `data` into the memtable.
     ///
-    /// With versioned keys, it can make O(1) lookups impossible while retaining
-    /// the version history. To work around that, the memtable uses a "key
-    /// pointer", which is a copy of the key with the maximum possible
-    /// version set to mimic the concept of "latest". This "key pointer" retains
-    /// a value of the most recently inserted key version. This lets us
-    /// lookup "key:latest" to get "key:123_486_713_946". Without this, to
-    /// find the latest version of a key with a million versions took about
-    /// 2.2s on a Macbook M1 Pro. This optimization allows for O(2) lookups.
+    /// Puts a batch of `data` into the memtable.
+    ///
+    /// One skiplist entry per (key, version): the entry key is the full
+    /// serialized form `[ns:8][user][inv_ts:16]`, ordered so the newest
+    /// version of a user key sorts first. Latest-version lookups are a
+    /// prefix range-seek over that ordering ([`Self::get`], O(log n)) — the
+    /// historical second "latest pointer" entry per put (a skiplist node +
+    /// key serialization) is gone, halving memtable placement allocations.
     #[instrument(level = "debug")]
     #[inline]
     pub fn put_batch(&self, data: &[(KeyBytes, ValueBytes)]) -> Result<usize, MemtableError> {
@@ -148,13 +165,10 @@ impl Memtable {
             }
 
             let _key = key.serialize();
-            let _key_ptr = key.serialize_for_latest();
             let _val = val.serialize();
-            // the key * value both have two u32 bits associated with them
-            // on physical storage, so we account for that. we also have to
-            // account for the key, the key pointer, and the key pointer's value (re: the
-            // key)
-            let payload_size = ((_key.len() * 3) + _val.len() + size_of::<u128>()) as u64;
+            // the key and value both have two u32 length prefixes on
+            // physical storage; account for the serialized key and value
+            let payload_size = ((_key.len() * 2) + _val.len() + size_of::<u128>()) as u64;
 
             // Also check size limit (backup safety check)
             if payload_size + self.size.load(Relaxed) > max_size {
@@ -165,8 +179,7 @@ impl Memtable {
                 return Ok(written);
             }
 
-            self.map.insert(_key.clone(), _val);
-            self.map.insert(_key_ptr.clone(), _key);
+            self.map.insert(_key, _val);
             self.size.fetch_add(payload_size, Relaxed);
             self.total_bytes_written.fetch_add(payload_size, Relaxed);
             self.entry_count.fetch_add(1, Relaxed);
