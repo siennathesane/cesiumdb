@@ -963,10 +963,10 @@ impl Segment {
         )
     }
 
-    /// Point lookup. Checks bloom internally; touches at most one key block.
-    /// Uses the per-segment value block cache for hot keys.
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn get(&self, key_without_ts: &[u8]) -> Result<Option<Bytes>, SegmentError> {
+/// Point lookup. Checks bloom internally; touches at most one key block.
+/// Uses the per-segment value block cache for hot keys.
+#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
+pub fn get(&self, key_without_ts: &[u8]) -> Result<Option<Bytes>, SegmentError> {
         if !self.is_read_only() {
             return Err(SegmentError::ReadOnly);
         }
@@ -991,6 +991,11 @@ impl Segment {
         // exact flag-aware match from there — a linear scan over a full
         // 64KB block cost ~20us per point lookup and put reads ~3x behind
         // RocksDB (measured 2026-09-25).
+        //
+        // NB: this search assumes the block is globally sorted. A block whose
+        // entries are out of order (e.g. a compaction that wrote an entry at
+        // the wrong stream position) makes the search skip a present key and
+        // the point lookup reports a miss that scans still find.
         let entry_count = key_block.num_entries() as usize;
         let mut lo = 0usize;
         let mut hi = entry_count;
@@ -1037,7 +1042,10 @@ impl Segment {
                     {
                         break;
                     }
-                    actual_key_data.len() >= key_without_ts.len()
+                    // EXACT user-key match: the entry key is [user][inv16],
+                    // so a longer user key that merely starts with the query
+                    // (user [40] vs [40,221]) must NOT match
+                    actual_key_data.len() == key_without_ts.len() + 16
                         && &actual_key_data[..key_without_ts.len()] == key_without_ts
                 },
                 | EntryFlag::Start => {
@@ -1047,7 +1055,7 @@ impl Segment {
                                 continue;
                             }
                             let full_actual_key = &full_key_data[10..];
-                            full_actual_key.len() >= key_without_ts.len()
+                            full_actual_key.len() == key_without_ts.len() + 16
                                 && &full_actual_key[..key_without_ts.len()] == key_without_ts
                         },
                         | Err(_) => continue,
@@ -1218,6 +1226,20 @@ impl Segment {
             | None => Err(MissingKey),
         }
     }
+}
+
+/// Debug helper: renders a serialized key's user portion for order-gate
+/// traces (`[ns:8][user][inv:16]` → `ns=N:user`). Only used under
+/// DEBUG_ORDER_GATE.
+pub fn debug_key_head(key: &[u8]) -> String {
+    if key.len() < 24 {
+        return format!("short({key:02x?})");
+    }
+    let ns = u64::from_le_bytes(key[0..8].try_into().unwrap());
+    format!(
+        "ns={ns}:{}",
+        String::from_utf8_lossy(&key[8..key.len() - 16])
+    )
 }
 
 impl Drop for Segment {

@@ -55,15 +55,37 @@ impl SimdCapabilities {
 
 /// Fast SIMD-based memory comparison
 ///
-/// Returns Ordering::Equal if slices are equal, otherwise returns the
-/// ordering based on the first differing byte.
+/// Full byte-order semantics: content decides first, length breaks ties
+/// (a prefix sorts before its extension). It is NOT valid to order
+/// different-length slices by length alone — a 8-byte "test-key" must
+/// compare Greater than a 16-byte "filler-key-00336" even though it is
+/// shorter.
 #[inline]
 pub fn simd_memcmp(a: &[u8], b: &[u8]) -> Ordering {
-    // For small sizes, fallback to standard comparison
-    if a.len() != b.len() {
-        return a.len().cmp(&b.len());
-    }
+    let common = a.len().min(b.len());
 
+    let ord = if a.len() == b.len() {
+        simd_memcmp_eq(a, b)
+    } else if common >= 16 {
+        // SAFETY: both subslices are `common` bytes long
+        simd_memcmp_eq(&a[..common], &b[..common])
+    } else {
+        a[..common].cmp(&b[..common])
+    };
+
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    // Common prefix identical: the shorter slice sorts first
+    a.len().cmp(&b.len())
+}
+
+/// Compares two slices of EQUAL length with SIMD when beneficial.
+#[inline]
+fn simd_memcmp_eq(a: &[u8], b: &[u8]) -> Ordering {
+    debug_assert_eq!(a.len(), b.len());
+
+    // For small sizes, fallback to standard comparison
     if a.len() < 16 {
         return a.cmp(b);
     }
@@ -259,9 +281,34 @@ mod tests {
 
     #[test]
     fn test_simd_memcmp_different_lengths() {
+        // content decides across unequal lengths: 's' > 'l' even though
+        // "short" is the shorter slice. (The old length-only shortcut
+        // returned Less here and desynced every merged compaction.)
         let a = b"short";
         let b = b"longer string";
-        assert_eq!(simd_memcmp(a, b), Ordering::Less);
+        assert_eq!(simd_memcmp(a, b), Ordering::Greater);
+        assert_eq!(simd_memcmp(b, a), Ordering::Less);
+    }
+
+    #[test]
+    fn test_different_lengths_content_decides() {
+        // regression: unequal lengths where content and length disagree.
+        // The length-only shortcut ordered "test-key" (8B) before
+        // "filler-key-00336" (16B) and desynced every merged compaction.
+        let a = b"test-key";
+        let b = b"filler-key-00336";
+        assert_eq!(simd_memcmp(a, b), Ordering::Greater);
+        assert_eq!(simd_memcmp(b, a), Ordering::Less);
+
+        // prefix pairs: the prefix sorts before its extension
+        let prefix = b"user-key";
+        let extended = b"user-key-with-suffix";
+        assert_eq!(simd_memcmp(prefix, extended), Ordering::Less);
+        assert_eq!(simd_memcmp(extended, prefix), Ordering::Greater);
+
+        // equal content, different lengths
+        assert_eq!(simd_memcmp(b"abc", b"abc"), Ordering::Equal);
+        assert_eq!(simd_memcmp(b"abc", b"abcd"), Ordering::Less);
     }
 
     #[test]
@@ -337,6 +384,9 @@ mod tests {
 
         let mut rng = rand::rng();
 
+        // Equal-length pairs: first-difference position swept across the
+        // SIMD chunk boundaries (inside first 16, straddling 16, inside
+        // second chunk, past 32)
         for _ in 0..100 {
             let len = rng.random_range(1..256);
             let mut a = vec![0u8; len];
@@ -354,6 +404,36 @@ mod tests {
                 "SIMD and scalar gave different results for slices of length {}",
                 len
             );
+        }
+
+        // Unequal-length pairs: independent lengths, content decides
+        for _ in 0..100 {
+            let len_a = rng.random_range(0..256);
+            let len_b = rng.random_range(0..256);
+            let mut a = vec![0u8; len_a];
+            let mut b = vec![0u8; len_b];
+            rng.fill(&mut a[..]);
+            rng.fill(&mut b[..]);
+
+            assert_eq!(
+                simd_memcmp(&a, &b),
+                a.cmp(&b),
+                "unequal lengths {len_a} vs {len_b}"
+            );
+        }
+
+        // Prefix pairs (worst case: every common byte equal, length decides)
+        for _ in 0..100 {
+            let base = rng.random_range(1..128);
+            let extra = rng.random_range(0..64);
+            let mut a = vec![0u8; base];
+            rng.fill(&mut a[..]);
+            let mut b = a.clone();
+            b.extend_from_slice(&vec![0u8; extra]);
+            b[base..].fill(0x7f);
+
+            assert_eq!(simd_memcmp(&a, &b), a.cmp(&b), "prefix case {base}+{extra}");
+            assert_eq!(simd_memcmp(&b, &a), b.cmp(&a), "reversed prefix case");
         }
     }
 }

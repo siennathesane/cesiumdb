@@ -18,18 +18,14 @@ use criterion::{
     BatchSize,
     BenchmarkId,
     Criterion,
-    black_box,
     criterion_group,
     criterion_main,
 };
-use mimalloc::MiMalloc;
 use rand::{
     Rng,
     rng,
 };
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 struct TestData {
     tables: Vec<Memtable>,
@@ -96,7 +92,7 @@ fn bench_full_scan(c: &mut Criterion) {
 
                             let merge_iter = MergeIterator::new(iters);
                             for item in merge_iter {
-                                black_box(item);
+                                std::hint::black_box(item);
                             }
                         },
                         BatchSize::SmallInput,
@@ -150,7 +146,7 @@ fn bench_range_scan(c: &mut Criterion) {
 
                             let merge_iter = MergeIterator::new(iters);
                             for item in merge_iter {
-                                black_box(item);
+                                std::hint::black_box(item);
                             }
                         },
                         BatchSize::SmallInput,
@@ -205,7 +201,7 @@ fn bench_latest_versions(c: &mut Criterion) {
 
                                 let mut merge_iter = MergeIterator::new(iters);
                                 if let Some(latest) = merge_iter.next() {
-                                    black_box(latest);
+                                    std::hint::black_box(latest);
                                 }
                             }
                         },

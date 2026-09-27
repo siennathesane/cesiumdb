@@ -11,7 +11,6 @@ use std::{
 };
 
 use bytes::{
-    BufMut,
     Bytes,
     BytesMut,
 };
@@ -77,6 +76,27 @@ impl Key<Bytes> {
         self.key.as_ref().len() + size_of::<u64>() + size_of::<u128>()
     }
 
+    /// Exact length of the serialized form:
+    /// `[ns:8 LE][user][inv_ts:16 BE]` (inv_ts = `u128::MAX - ts`, big-endian
+    /// so lexicographic byte order matches `(ns, user, ts desc)`).
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
+    pub fn serialized_len(&self) -> usize {
+        size_of::<u64>() + self.key.as_ref().len() + size_of::<u128>()
+    }
+
+    /// Writes the serialized form into `dst`, which must be exactly
+    /// [`Self::serialized_len`] bytes. The arena memtable serializes straight
+    /// into its node region with this — no intermediate buffer.
+    ///
+    /// IMPORTANT: big-endian inv_ts so lexicographic byte comparison gives
+    /// correct ordering.
+    pub fn write_serialized(&self, dst: &mut [u8]) {
+        let klen = self.key.as_ref().len();
+        dst[0..8].copy_from_slice(&self.ns.to_le_bytes());
+        dst[8..8 + klen].copy_from_slice(self.key.as_ref());
+        dst[8 + klen..8 + klen + 16].copy_from_slice(&(u128::MAX - self.ts).to_be_bytes());
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn is_empty(&self) -> bool {
         self.key.as_ref().is_empty()
@@ -112,38 +132,16 @@ impl Key<Bytes> {
         self.key.clone()
     }
 
-    #[instrument(level = "trace")]
-    #[inline]
-    pub fn serialize_for_latest(&self) -> Bytes {
-        // Directly serialize with u128::MAX as timestamp instead of wastefully
-        // serializing, copying the entire buffer, and modifying 16 bytes
-        let mut bytes =
-            BytesMut::with_capacity(size_of::<u64>() + self.key.as_ref().len() + size_of::<u128>());
-
-        bytes.put_u64_le(self.ns);
-        bytes.put_slice(self.key.as_ref());
-        // IMPORTANT: Use big-endian so lexicographic byte comparison gives correct
-        // ordering
-        bytes.put_u128(u128::MAX); // "latest" marker
-
-        bytes.freeze()
-    }
 }
 
 impl Serializer for Key<Bytes> {
     #[instrument(level = "trace")]
     #[inline]
     fn serialize(&self) -> Bytes {
-        let mut bytes =
-            BytesMut::with_capacity(size_of::<u64>() + self.key.as_ref().len() + size_of::<u128>());
-
-        // this is the serialized key
-        bytes.put_u64_le(self.ns);
-        bytes.put_slice(self.key.as_ref());
-        // IMPORTANT: Use big-endian so lexicographic byte comparison gives correct
-        // ordering
-        bytes.put_u128(u128::MAX - self.ts);
-
+        let len = self.serialized_len();
+        let mut bytes = BytesMut::with_capacity(len);
+        bytes.resize(len, 0);
+        self.write_serialized(&mut bytes);
         bytes.freeze()
     }
 }
@@ -234,6 +232,7 @@ mod simd_tests {
         use rand::Rng;
         let mut rng = rand::rng();
 
+        // equal-length keys
         for _ in 0..100 {
             let ns1 = rng.random();
             let ns2 = rng.random();
@@ -249,13 +248,32 @@ mod simd_tests {
             let key1 = KeyBytes::new(ns1, Bytes::from(key1_bytes), ts1);
             let key2 = KeyBytes::new(ns2, Bytes::from(key2_bytes), ts2);
 
-            let simd_result = key1.simd_cmp(&key2);
-            let ord_result = key1.cmp(&key2);
+            assert_eq!(
+                key1.simd_cmp(&key2),
+                key1.cmp(&key2),
+                "SIMD and Ord mismatch (equal lengths)"
+            );
+        }
+
+        // unequal-length user keys: the merge ordering path compares these
+        // constantly, and a length-only shortcut here desyncs compactions
+        for _ in 0..100 {
+            let ns = rng.random();
+            let ts = rng.random();
+            let len1 = rng.random_range(0..64);
+            let len2 = rng.random_range(0..64);
+            let mut key1_bytes = vec![0u8; len1];
+            let mut key2_bytes = vec![0u8; len2];
+            rng.fill(&mut key1_bytes[..]);
+            rng.fill(&mut key2_bytes[..]);
+
+            let key1 = KeyBytes::new(ns, Bytes::from(key1_bytes), ts);
+            let key2 = KeyBytes::new(ns, Bytes::from(key2_bytes), ts);
 
             assert_eq!(
-                simd_result, ord_result,
-                "SIMD and Ord mismatch for ns1={}, ns2={}, ts1={}, ts2={}",
-                ns1, ns2, ts1, ts2
+                key1.simd_cmp(&key2),
+                key1.cmp(&key2),
+                "SIMD and Ord mismatch (lengths {len1} vs {len2})"
             );
         }
     }
@@ -330,6 +348,22 @@ impl ValueBytes {
         }
     }
 
+    /// Exact length of the serialized form:
+    /// `[ns:8 LE][tombstone:1][value]`.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
+    pub fn serialized_len(&self) -> usize {
+        size_of::<u64>() + 1 + self.value.as_ref().len()
+    }
+
+    /// Writes the serialized form into `dst`, which must be exactly
+    /// [`Self::serialized_len`] bytes. The arena memtable serializes straight
+    /// into its node region with this — no intermediate buffer.
+    pub fn write_serialized(&self, dst: &mut [u8]) {
+        dst[0..8].copy_from_slice(&self.ns.to_le_bytes());
+        dst[8] = if self.tombstone { 1 } else { 0 };
+        dst[9..].copy_from_slice(self.value.as_ref());
+    }
+
     #[instrument(level = "trace")]
     pub fn deserialize(bytes: Bytes) -> Self {
         let mut ns_arr = [0u8; 8];
@@ -348,12 +382,11 @@ impl ValueBytes {
     #[inline]
     pub fn serialize(&self) -> Bytes {
         // namespace + tombstone flag + payload
-        let len = size_of::<u64>() + size_of::<u8>() + self.value.as_ref().len();
+        let len = self.serialized_len();
 
         let mut buf = BytesMut::with_capacity(len);
-        buf.put_u64_le(self.ns);
-        buf.put_u8(if self.tombstone { 1 } else { 0 });
-        buf.put_slice(self.value.as_ref());
+        buf.resize(len, 0);
+        self.write_serialized(&mut buf);
 
         buf.freeze()
     }
@@ -437,16 +470,24 @@ mod tests {
 
         let de_key = KeyBytes::deserialize(memory_serialized.clone());
         assert_eq!(key, de_key);
+    }
 
-        let mut latest_key = de_key.clone();
-        latest_key.set_ts(1234456773567);
-        let latest_serialized = latest_key.serialize_for_latest();
+    #[test]
+    fn test_write_serialized_matches_serialize() {
+        let key = KeyBytes::new(7, Bytes::from("some-user-key"), 123_456_789);
+        let mut buf = vec![0u8; key.serialized_len()];
+        key.write_serialized(&mut buf);
+        assert_eq!(buf.as_slice(), &key.serialize()[..]);
 
-        assert_eq!(
-            memory_serialized.clone(),
-            latest_serialized.clone(),
-            "latest & original key must be the same"
-        );
+        let val = ValueBytes::new(9, Bytes::from("some-value"));
+        let mut vbuf = vec![0u8; val.serialized_len()];
+        val.write_serialized(&mut vbuf);
+        assert_eq!(vbuf.as_slice(), &val.serialize()[..]);
+
+        let tomb = ValueBytes::new_tombstone(3);
+        let mut tbuf = vec![0u8; tomb.serialized_len()];
+        tomb.write_serialized(&mut tbuf);
+        assert_eq!(tbuf.as_slice(), &tomb.serialize()[..]);
     }
 
     #[test]

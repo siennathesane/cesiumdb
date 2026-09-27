@@ -30,16 +30,12 @@ use criterion::{
     BenchmarkId,
     Criterion,
     Throughput,
-    black_box,
     criterion_group,
     criterion_main,
 };
-use mimalloc::MiMalloc;
 use rand::Rng;
 use tempfile::TempDir;
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 /// Test data generator for compaction benchmarks
 struct CompactionTestData {
@@ -168,7 +164,7 @@ fn bench_full_compaction_throughput(c: &mut Criterion) {
 
                             let output_dir = output_path.join("output");
                             let result = compact(iterators, output_dir, 999);
-                            black_box(result);
+                            std::hint::black_box(result);
                         },
                         BatchSize::LargeInput,
                     )
@@ -222,7 +218,7 @@ fn bench_compaction_with_overlap(c: &mut Criterion) {
 
                         let output_dir = output_path.join("output");
                         let result = compact(iterators, output_dir, 999);
-                        black_box(result);
+                        std::hint::black_box(result);
                     },
                     BatchSize::LargeInput,
                 )
@@ -279,7 +275,7 @@ fn bench_compaction_with_tombstones(c: &mut Criterion) {
 
                         let output_dir = output_path.join("output");
                         let result = compact(iterators, output_dir, 999);
-                        black_box(result);
+                        std::hint::black_box(result);
                     },
                     BatchSize::LargeInput,
                 )
@@ -318,7 +314,7 @@ fn bench_adaptive_executor(c: &mut Criterion) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let completed = engine.jobs_completed();
-                black_box(completed);
+                std::hint::black_box(completed);
                 engine.shutdown();
             },
             BatchSize::SmallInput,
@@ -347,12 +343,12 @@ fn bench_queue_operations(c: &mut Criterion) {
             // Dequeue all
             let mut count = 0;
             while let Some(job) = queue.dequeue() {
-                black_box(&job);
+                std::hint::black_box(&job);
                 queue.mark_completed(job);
                 count += 1;
             }
 
-            black_box(count);
+            std::hint::black_box(count);
         })
     });
 

@@ -363,18 +363,21 @@ impl SegmentReader {
             | Bound::Included(key) | Bound::Excluded(key) => {
                 // Strip timestamp (last 16 bytes) before index lookup
                 // Index hashes [ns:8][user_key] to map all versions to same block
-                debug_assert!(
-                    key.len() >= 24,
-                    "Scan key too short: {} bytes. Keys must be serialized",
-                    key.len()
-                );
-                let key_without_ts = &key[..key.len() - 16];
-                // Use the index to find the block that would contain this key
-                match self.key_index.read().get_block(key_without_ts) {
-                    | Some(block_offset) => block_offset as usize,
-                    | None => 0, // Start from the beginning if not found
+                // A bound shorter than a serialized key ([ns:8][user][inv:16],
+                // min 24 bytes) — e.g. a degenerate empty segment range — has
+                // no meaningful index probe; start from the beginning and let
+                // the range filter decide.
+                if key.len() >= 24 {
+                    let key_without_ts = &key[..key.len() - 16];
+                    // Use the index to find the block that would contain this key
+                    match self.key_index.read().get_block(key_without_ts) {
+                        | Some(block_offset) => block_offset as usize,
+                        | None => 0, // Start from the beginning if not found
+                    }
+                } else {
+                    0
                 }
-            },
+            }
             | Bound::Unbounded => 0, // Start from the beginning
         };
         SegmentScanIterator::new(self, (lower_bound, upper_bound), start_block)
@@ -393,15 +396,18 @@ impl SegmentReader {
     ) -> RawSegmentScanIterator {
         let start_block = match lower_bound {
             | Bound::Included(key) | Bound::Excluded(key) => {
-                debug_assert!(
-                    key.len() >= 24,
-                    "Scan key too short: {} bytes. Keys must be serialized",
-                    key.len()
-                );
-                let key_without_ts = &key[..key.len() - 16];
-                match self.key_index.read().get_block(key_without_ts) {
-                    | Some(block_offset) => block_offset as usize,
-                    | None => 0,
+                // A bound shorter than a serialized key (min 24 bytes) has no
+                // meaningful index probe — e.g. a degenerate empty segment
+                // range reaching the compaction hull. Start from block 0 and
+                // let the range filter decide; never panic or underflow.
+                if key.len() >= 24 {
+                    let key_without_ts = &key[..key.len() - 16];
+                    match self.key_index.read().get_block(key_without_ts) {
+                        | Some(block_offset) => block_offset as usize,
+                        | None => 0,
+                    }
+                } else {
+                    0
                 }
             },
             | Bound::Unbounded => 0,

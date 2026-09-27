@@ -18,14 +18,11 @@ use criterion::{
     criterion_group,
     criterion_main,
 };
-use mimalloc::MiMalloc;
 use rand::{
     Rng,
     rngs::ThreadRng,
 };
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 static KB: usize = 1024;
 // Test fewer sizes to reduce memory pressure

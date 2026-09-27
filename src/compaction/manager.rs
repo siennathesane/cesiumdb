@@ -225,17 +225,28 @@ impl CompactionManager {
                 let level = ((l0_len.saturating_sub(trigger as u64)).min(span) * 8
                     / span.max(1))
                 .min(8);
-                let delay_us = level * level * 30;
-                slowdown_us.store(delay_us, Ordering::Relaxed);
+                // Graded throttle ladder: exponential, so mid-backlog
+                // throttling stays in the tens of microseconds and only a
+                // backlog pushing toward the stop rail costs milliseconds —
+                // writers pace themselves instead of eating hard-rail
+                // stalls (process-tier fills at 176K+ ingest showed 112ms
+                // P99.99 with a 2ms-capped ladder; the rail tail is the
+                // compaction stall this smooths away).
+                const LADDER_US: [u64; 9] = [0, 50, 125, 300, 600, 1200, 2500, 5000, 10000];
+                slowdown_us.store(LADDER_US[level as usize], Ordering::Relaxed);
 
-                // AIMD width: widen while backlog persists, narrow when the
-                // L0 has fully drained below trigger
+                // Worker width tracks backlog demand: one worker per L0 file
+                // above the trigger, ramping to the pool cap (n-1 procs) in
+                // a single tick; drained backlog shrinks multiplicatively
+                // so the pool winds down gently instead of thrashing.
                 let desired = engine.desired_workers();
-                let active = engine.active_workers();
-                if l0_len > trigger as u64 && active >= desired {
-                    engine.set_desired_workers(desired + 1);
-                } else if l0_len <= trigger as u64 && active + 1 < desired {
-                    engine.set_desired_workers(desired - 1);
+                if l0_len > trigger as u64 {
+                    let demand = (l0_len - trigger as u64) as usize + 1;
+                    if desired < demand {
+                        engine.set_desired_workers(demand);
+                    }
+                } else if desired > 1 {
+                    engine.set_desired_workers((desired / 2).max(1));
                 }
             }
 
@@ -301,7 +312,10 @@ impl CompactionManager {
         engine: &CompactionEngine,
         version_manager: &Arc<VersionManager>,
     ) -> usize {
-        use crate::compaction::session::partition_hull;
+        use crate::compaction::session::{
+            partition_hull,
+            MAX_INLINE_SLICES,
+        };
 
         let version = version_manager.current();
 
@@ -332,7 +346,21 @@ impl CompactionManager {
             })
             .unwrap_or_default();
 
-        let slices = partition_hull(&l0_ranges, &l1_ranges);
+        let mut slices = partition_hull(&l0_ranges, &l1_ranges);
+        // A degenerate hull — one slice spanning the whole range, typical on
+        // a fresh fill where L1 has no interior edges — serializes the
+        // entire backlog merge onto a single worker while production runs
+        // multi-threaded. That imbalance is the compaction drain stall.
+        // Range-split it so the drain uses the pool: random keys make equal
+        // key-range splits approximately equal in entries.
+        if slices.len() == 1 && l0_ranges.len() > 1 {
+            let k = engine.desired_workers().clamp(2, MAX_INLINE_SLICES);
+            if let Some(split) =
+                crate::compaction::session::split_slice_uniform(&slices[0], k, &l1_ranges)
+            {
+                slices = split;
+            }
+        }
         eprintln!(
             "DIAG l0_slices: l0_ranges={} l1_ranges={} slices={} acquired=ok",
             l0_ranges.len(),

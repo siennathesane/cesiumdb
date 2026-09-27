@@ -543,6 +543,18 @@ impl DbStorageState {
                     // Generate unique Segment ID
                     let segment_id = version_manager.next_segment_id();
 
+                    // An empty memtable must not become a segment: an empty
+                    // flush registers a degenerate ["",""] key range that
+                    // poisons compaction hull planning (slices inherit a
+                    // sub-serialized bound) and point-lookup pruning. Drop it.
+                    if memtable_to_flush.size() == 0 {
+                        let mut frozen = frozen_memtables.lock();
+                        if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable_to_flush) {
+                            frozen.remove(0);
+                        }
+                        continue;
+                    }
+
                     // Build path: base_path/segments/<id>/
                     let segment_path = base_path.join("segments").join(segment_id.to_string());
 

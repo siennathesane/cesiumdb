@@ -24,12 +24,17 @@ use crate::{
 };
 
 /// Result of a parallel read operation
+///
+/// One result is delivered per submitted task: `block` is `None` when the
+/// read was skipped (out-of-bounds index or I/O error), so a consumer
+/// draining N submitted tasks can never block waiting for a completion
+/// that will never arrive.
 pub struct ReadResult {
     /// Block index that was read
     pub block_index: usize,
 
-    /// The deserialized block
-    pub block: crate::block::ReadOnlyBlock,
+    /// The deserialized block, or None if the read was skipped
+    pub block: Option<crate::block::ReadOnlyBlock>,
 
     /// Type of block (Key or Value)
     pub block_type: BlockType,
@@ -173,23 +178,36 @@ impl ParallelReader {
                 | BlockType::Value => task.reader.visible_val_blocks,
             };
             if task.block_index >= max_blocks {
-                // Skip invalid reads
+                // out-of-bounds: still complete the task so the consumer
+                // never blocks on a result that will never arrive
+                let _ = result_tx.send(ReadResult {
+                    block_index: task.block_index,
+                    block: None,
+                    block_type: task.block_type,
+                });
                 continue;
             }
 
             // Read the block data directly to Bytes (zero-copy for read-only maps)
-            let bytes = handle.read_bytes(offset..offset + BLOCK_SIZE).ok();
-
-            if bytes.is_none() {
-                continue;
-            }
+            let bytes = match handle.read_bytes(offset..offset + BLOCK_SIZE) {
+                | Ok(bytes) => bytes,
+                | Err(_) => {
+                    // I/O error: complete the task as skipped
+                    let _ = result_tx.send(ReadResult {
+                        block_index: task.block_index,
+                        block: None,
+                        block_type: task.block_type,
+                    });
+                    continue;
+                },
+            };
 
             // Deserialize into a block
-            let block = crate::block::ReadOnlyBlock::deserialize(bytes.unwrap());
+            let block = crate::block::ReadOnlyBlock::deserialize(bytes);
 
             let result = ReadResult {
                 block_index: task.block_index,
-                block,
+                block: Some(block),
                 block_type: task.block_type,
             };
 
@@ -362,6 +380,13 @@ mod tests {
         }
 
         assert_eq!(results.len(), 10);
+        // the segment was created empty: every task must COMPLETE, and
+        // every completion must be a skipped read (None block) — a missing
+        // completion here is what used to hang this test forever
+        assert!(
+            results.iter().all(|r| r.block.is_none()),
+            "reads against an empty segment must complete as skipped"
+        );
 
         parallel_reader.shutdown();
     }

@@ -325,6 +325,12 @@ where
     let mut write_time = std::time::Duration::ZERO;
     let loop_start = Instant::now();
 
+    // Order gate: catch the merge emitting a key smaller than the previous
+    // emission — inputs must be individually sorted for the heap to work.
+    let debug_order = std::env::var("DEBUG_ORDER_GATE").is_ok();
+    let mut merge_prev: Option<Bytes> = None;
+    let mut merge_pos: u64 = 0;
+
     macro_rules! finish_segment {
         ($seg:expr, $seg_id:expr, $output_path:expr) => {{
             if let Err(e) = $seg.close() {
@@ -351,6 +357,21 @@ where
         };
 
         let current_dedup = entry.dedup_key();
+
+        if debug_order {
+            let raw = entry.raw_key();
+            if let Some(prev) = &merge_prev
+                && raw.as_ref() < prev.as_ref()
+            {
+                eprintln!(
+                    "MERGE_INV seg_id={seg_id} pos={merge_pos} prev={} cur={}",
+                    crate::segment::debug_key_head(prev.as_ref()),
+                    crate::segment::debug_key_head(raw.as_ref())
+                );
+            }
+            merge_prev = Some(raw.clone());
+            merge_pos += 1;
+        }
 
         // Check if this is a new logical key
         let is_new_key = match &last_dedup_key {
@@ -415,7 +436,15 @@ where
 
     let loop_time = loop_start.elapsed();
 
-    finish_segment!(seg, seg_id, &output_path);
+    // An empty output (every entry deduped away, all tombstones, or no
+    // input at all) must not be installed: its degenerate ["",""] range
+    // poisons hull planning and point-lookup pruning downstream.
+    if min_key.is_none() {
+        drop(seg);
+        let _ = fs::remove_dir_all(&output_path);
+    } else {
+        finish_segment!(seg, seg_id, &output_path);
+    }
 
     let total_time = start_time.elapsed();
 
@@ -507,7 +536,25 @@ pub fn flush_memtable(
     use std::collections::Bound;
     let iter = memtable.scan(Bound::Unbounded, Bound::Unbounded);
 
+    // Order gate: the segment builder assumes ascending serialized keys.
+    let debug_order = std::env::var("DEBUG_ORDER_GATE").is_ok();
+    let mut flush_prev: Option<Bytes> = None;
+
     for (key, value) in iter {
+        let ser = key.serialize();
+        if debug_order
+            && let Some(prev) = &flush_prev
+            && ser.as_ref() < prev.as_ref()
+        {
+            eprintln!(
+                "FLUSH_INV memtable={} prev={} cur={}",
+                memtable.id(),
+                crate::segment::debug_key_head(prev.as_ref()),
+                crate::segment::debug_key_head(ser.as_ref())
+            );
+        }
+        flush_prev = Some(ser);
+
         let same_logical_key = match &last_key {
             | Some(prev) => prev.ns() == key.ns() && prev.as_bytes() == key.as_bytes(),
             | None => false,
@@ -687,9 +734,7 @@ mod tests {
 
         for i in 0..n {
             let user = format!("user{:017}", i);
-            // ts must be > 0: ts=0 collides with the memtable's
-            // latest-pointer marker (serialize_for_latest) and the data
-            // entry would be shadowed — production HLC never emits 0
+            // ts must be > 0 — production HLC never emits 0
             let key = KeyBytes::new(DEFAULT_NS, Bytes::from(user), 1000 + i as u128);
             let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
             mem.put(key, val).unwrap();
@@ -976,9 +1021,7 @@ mod scan_regress {
         let n = 100u64;
         for i in 0..n {
             let user = format!("user{:017}", i);
-            // ts must be > 0: ts=0 collides with the memtable's
-            // latest-pointer marker (serialize_for_latest) and the data
-            // entry would be shadowed — production HLC never emits 0
+            // ts must be > 0 — production HLC never emits 0
             let key = KeyBytes::new(DEFAULT_NS, Bytes::from(user), 1000 + i as u128);
             let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
             mem.put(key, val).unwrap();

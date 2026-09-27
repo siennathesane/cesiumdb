@@ -15,7 +15,10 @@ use std::{
         },
     },
     thread,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use bytes::Bytes;
@@ -330,8 +333,18 @@ impl DbInner {
 
     /// Block until the compaction manager indicates writes may proceed.
     /// Stall telemetry enters/exits here: the L0-stop gate is one of the two
-    /// distinct stall sources (the other is frozen-memtable capacity).
+    /// distinct stall sources (the other is frozen-memtable capacity). The
+    /// gate is checked BEFORE entering the telemetry scope — a pass-through
+    /// check is not a stall, and counting it as one buried the real signal
+    /// under one event per operation.
     fn stall_if_needed(&self) {
+        let should_stall = {
+            let guard = self.state.lock();
+            guard.should_stall_writes()
+        };
+        if !should_stall {
+            return;
+        }
         let guard = self.stalls.enter(crate::compaction::stall::StallSource::L0Stop);
         loop {
             let should_stall = {
@@ -339,11 +352,34 @@ impl DbInner {
                 guard.should_stall_writes()
             };
             if !should_stall {
-                    break;
+                break;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
         drop(guard);
+    }
+
+    /// Graded writer throttle (M3): the compaction coordinator publishes a
+    /// slowdown in microseconds that ramps with L0 backlog from the trigger
+    /// toward the stop rail. Consuming it HERE — before the hard gate —
+    /// shapes the write tail: many writes delayed tens-to-hundreds of
+    /// microseconds instead of a few writers stalled for tens of
+    /// milliseconds at the rail.
+    fn apply_write_slowdown(&self) {
+        let us = self.slowdown_us.load(Ordering::Relaxed);
+        if us == 0 {
+            return;
+        }
+        if us < 400 {
+            // microsecond-scale waits spin: sleep granularity on this
+            // platform is coarser than the graded levels themselves
+            let deadline = Instant::now() + Duration::from_micros(us);
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        } else {
+            thread::sleep(Duration::from_micros(us));
+        }
     }
 
     /// Helper: write the remaining portion of a batch, swapping memtables as
@@ -400,6 +436,7 @@ impl DbInner {
         &self,
         ops: &[Batch<K, V>],
     ) -> Result<(), CesiumError> {
+        self.apply_write_slowdown();
         self.stall_if_needed();
 
         // SmallVec: the dominant single-op put allocates nothing here — the
@@ -547,6 +584,13 @@ impl DbInner {
         if limit == 0 {
             return;
         }
+        let frozen = {
+            let guard = self.state.lock();
+            guard.frozen_count()
+        };
+        if frozen < limit as usize {
+            return;
+        }
         let guard = self.stalls.enter(crate::compaction::stall::StallSource::Frozen);
         loop {
             let frozen = {
@@ -571,6 +615,10 @@ impl DbInner {
             l0_segments_checked: self.l0_reads.load(Ordering::Relaxed),
             ln_segments_checked: self.ln_reads.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn stall_snapshot(&self) -> crate::compaction::StallSnapshot {
+        self.stalls.snapshot()
     }
 
     pub(crate) fn frozen_memtable_count(&self) -> usize {

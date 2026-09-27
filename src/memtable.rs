@@ -4,7 +4,6 @@
 
 use std::{
     collections::Bound,
-    mem::transmute,
     sync::{
         Arc,
         atomic::{
@@ -15,17 +14,16 @@ use std::{
     },
 };
 
-use bytes::{
-    Bytes,
-    BytesMut,
-};
-use crossbeam_skiplist::{
-    SkipMap,
-    map::Range,
-};
+use bytes::Bytes;
+use smallvec::SmallVec;
 use tracing::instrument;
 
 use crate::{
+    arena_map::{
+        ArenaFull,
+        ArenaMap,
+        ArenaMapIterator,
+    },
     errs::{
         MemtableError,
         MemtableError::{
@@ -38,20 +36,15 @@ use crate::{
         ValueBytes,
         map_key_bound,
     },
-    utils::{
-        Deserializer,
-        Serializer,
-    },
 };
 
 // Default shard size: 64MB per shard for Scylla-style sharding
 // With 8-10 cores, this gives ~512-640MB total memtable memory
 pub const DEFAULT_MEMTABLE_SIZE_IN_BYTES: u64 = 64 * 1024 * 1024; // 64MiB per shard
 
-#[derive(Debug)]
 pub struct Memtable {
     id: u64,
-    map: Arc<SkipMap<Bytes, Bytes>>,
+    map: Arc<ArenaMap>,
     size: AtomicU64,
     max_size: AtomicU64,
     entry_count: AtomicU64,
@@ -63,19 +56,29 @@ pub struct Memtable {
     // that checking a cache is actually _slower_, so no caches for the memtables
 }
 
+impl std::fmt::Debug for Memtable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Memtable")
+            .field("id", &self.id)
+            .field("size", &self.size.load(Relaxed))
+            .field("entry_count", &self.entry_count.load(Relaxed))
+            .field("frozen", &self.frozen.load(Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Memtable {
     pub fn new(id: u64, max_size: u64) -> Self {
         let frozen = Arc::new(AtomicBool::new(false));
 
         // Conservative initial estimate: assume 1.5KB average, swap at 50%
         // This will be dynamically adjusted based on actual observed entry sizes
-        // Swapping at 50% keeps SkipMap depth under ~14 levels for optimal CAS
-        // performance
+        // Swapping at 50% of the arena budget keeps flush latency predictable
         let initial_max_entries = ((max_size as f64 / 1536.0) * 0.5) as u64;
 
         Memtable {
             id,
-            map: Arc::new(SkipMap::new()),
+            map: Arc::new(ArenaMap::with_budget(max_size)),
             size: AtomicU64::new(0),
             max_size: AtomicU64::new(max_size),
             entry_count: AtomicU64::new(0),
@@ -96,31 +99,23 @@ impl Memtable {
 
     /// Get a key.
     // TODO(@siennathesane): update this with the cuckoo filter and latest cache
-#[instrument(level = "debug")]
-#[inline]
-/// Latest-version lookup by prefix range-seek. The map is ordered by
-    /// serialized key ([ns:8][user][inv_ts:16]); within one user key the
-    /// NEWEST version sorts first (inv_ts grows with age), so the first
-    /// entry whose key starts with [ns][user] is the latest version. The
-    /// former "latest pointer" entry (a second skiplist node + key
-    /// serialization per put) is gone: this seek is O(log n) and allocates
-    /// nothing — the prefix lives in a stack SmallVec, borrowed as a
-    /// [`KeyPrefix`] skiplist bound.
+    #[instrument(level = "debug")]
+    #[inline]
+    /// Latest-version lookup by prefix seek into the arena map. The map is
+    /// ordered by serialized key ([ns:8][user][inv_ts:16]); within one user
+    /// key the NEWEST version sorts first (inv_ts grows with age), so the
+    /// first entry whose key starts with [ns][user] is the latest version.
+    /// The former "latest pointer" entry (a second skiplist node + key
+    /// serialization per put) is gone: this seek is O(log n) and the prefix
+    /// lives in a stack SmallVec — the only allocation on this path is the
+    /// one `Bytes` owner pinning the arena chunk for the returned value.
     pub fn get(&self, key: &KeyBytes) -> Option<ValueBytes> {
         let user = key.as_bytes();
-        let mut prefix = BytesMut::with_capacity(8 + user.len());
+        let mut prefix = SmallVec::<[u8; 64]>::with_capacity(8 + user.len());
         prefix.extend_from_slice(&key.ns().to_le_bytes());
         prefix.extend_from_slice(&user);
-        let prefix = prefix.freeze();
 
-        // seek to the first entry >= [ns][user]: within a user key the
-        // newest version sorts first, so this is the latest version
-        let entry = self.map.range(prefix.clone()..).next()?;
-        let entry_key = entry.key();
-        if entry_key.get(0..prefix.len()) != Some(&prefix[..]) {
-            return None;
-        }
-        Some(ValueBytes::deserialize(entry.value().clone()))
+        self.map.latest(&prefix).map(ValueBytes::deserialize)
     }
 
     #[instrument(level = "debug")]
@@ -134,14 +129,13 @@ impl Memtable {
 
     /// Puts a batch of `data` into the memtable.
     ///
-    /// Puts a batch of `data` into the memtable.
-    ///
-    /// One skiplist entry per (key, version): the entry key is the full
-    /// serialized form `[ns:8][user][inv_ts:16]`, ordered so the newest
-    /// version of a user key sorts first. Latest-version lookups are a
-    /// prefix range-seek over that ordering ([`Self::get`], O(log n)) — the
-    /// historical second "latest pointer" entry per put (a skiplist node +
-    /// key serialization) is gone, halving memtable placement allocations.
+    /// One arena node per (key, version): the node key is the full
+    /// serialized form `[ns:8][user][inv_ts:16]`, written in place (no
+    /// intermediate buffers), ordered so the newest version of a user key
+    /// sorts first. Latest-version lookups are a prefix seek over that
+    /// ordering ([`Self::get`], O(log n)) — the historical second "latest
+    /// pointer" entry per put (a skiplist node + key serialization) is gone,
+    /// halving memtable placement allocations.
     #[instrument(level = "debug")]
     #[inline]
     pub fn put_batch(&self, data: &[(KeyBytes, ValueBytes)]) -> Result<usize, MemtableError> {
@@ -154,24 +148,20 @@ impl Memtable {
         let max_entries = self.max_entries.load(Relaxed);
         let max_size = self.max_size.load(Relaxed);
         for (key, val) in data.iter() {
-            // Check entry count FIRST to prevent SkipMap depth degradation
+            // Check entry count FIRST: swapping at half the budget keeps
+            // flush latency predictable
             let current_entries = self.entry_count.load(Relaxed);
             if current_entries >= max_entries {
-                // Memtable is at optimal depth threshold - force swap
                 if written == 0 {
                     return Err(DataExceedsMaximum);
                 }
                 return Ok(written);
             }
 
-            let _key = key.serialize();
-            let _val = val.serialize();
-            // the key and value both have two u32 length prefixes on
-            // physical storage; account for the serialized key and value
-            let payload_size = ((_key.len() * 2) + _val.len() + size_of::<u128>()) as u64;
-
-            // Also check size limit (backup safety check)
-            if payload_size + self.size.load(Relaxed) > max_size {
+            // pre-check the size cap with a cheap upper bound on the node
+            // footprint; the arena returns the exact bytes after the put
+            let payload_bound = (key.raw_len() + val.serialized_len() + 64) as u64;
+            if payload_bound + self.size.load(Relaxed) > max_size {
                 // Return how many we wrote successfully
                 if written == 0 {
                     return Err(DataExceedsMaximum);
@@ -179,7 +169,15 @@ impl Memtable {
                 return Ok(written);
             }
 
-            self.map.insert(_key, _val);
+            let payload_size = match self.map.put(key, val) {
+                | Ok(bytes) => bytes,
+                | Err(ArenaFull) => {
+                    if written == 0 {
+                        return Err(DataExceedsMaximum);
+                    }
+                    return Ok(written);
+                },
+            };
             self.size.fetch_add(payload_size, Relaxed);
             self.total_bytes_written.fetch_add(payload_size, Relaxed);
             self.entry_count.fetch_add(1, Relaxed);
@@ -206,21 +204,10 @@ impl Memtable {
     #[instrument(level = "debug")]
     #[inline]
     pub fn scan(&self, lower: Bound<KeyBytes>, upper: Bound<KeyBytes>) -> MemtableIterator {
-        let (_lower, _upper) = (map_key_bound(lower), map_key_bound(upper));
+        let (lower, upper) = (map_key_bound(lower), map_key_bound(upper));
 
-        // clone the Arc to keep the SkipMap alive for the lifetime of the iterator
-        let map_clone = self.map.clone();
-        let ranger = map_clone.range((_lower, _upper));
-
-        // SAFETY: we're transmuting the lifetime from tied-to-map_clone to 'static.
-        // this is sound because:
-        // 1. the iterator struct holds map_clone, keeping the SkipMap alive
-        // 2. rust's drop order guarantees inner (Range) drops before _map (Arc)
-        // 3. therefore, the SkipMap is guaranteed alive during Range's lifetime
-        // 4. the Range only borrows; returned values are owned (cloned Bytes)
-        let range = unsafe { transmute(ranger) };
-
-        MemtableIterator::new(map_clone, range)
+        // clone the Arc to keep the arena alive for the lifetime of the iterator
+        MemtableIterator::new(self.map.clone(), lower, upper)
     }
 
     pub fn freeze(&self) {
@@ -244,24 +231,23 @@ impl Drop for Memtable {
     }
 }
 
-#[derive(Debug)]
 pub struct MemtableIterator {
-    // IMPORTANT: Field order matters for drop order!
-    // `inner` must drop before `_map` to ensure Range is destroyed
-    // while SkipMap is still alive.
-    inner: Range<'static, Bytes, (Bound<Bytes>, Bound<Bytes>), Bytes, Bytes>,
-    _map: Arc<SkipMap<Bytes, Bytes>>,
+    inner: ArenaMapIterator,
+}
+
+impl std::fmt::Debug for MemtableIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemtableIterator").finish_non_exhaustive()
+    }
 }
 
 impl MemtableIterator {
-    #[instrument(level = "trace")]
-    fn new(
-        map: Arc<SkipMap<Bytes, Bytes>>,
-        inner: Range<'static, Bytes, (Bound<Bytes>, Bound<Bytes>), Bytes, Bytes>,
-    ) -> Self {
-        MemtableIterator { inner, _map: map }
+    #[instrument(level = "trace", skip(map))]
+    fn new(map: Arc<ArenaMap>, lower: Bound<Bytes>, upper: Bound<Bytes>) -> Self {
+        MemtableIterator {
+            inner: ArenaMapIterator::new(map, lower, upper),
+        }
     }
-
 }
 
 impl Iterator for MemtableIterator {
@@ -270,27 +256,12 @@ impl Iterator for MemtableIterator {
     #[instrument(level = "trace")]
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let entry = match self.inner.next() {
-                | Some(e) => e,
-                | None => return None,
-            };
-            let key = KeyBytes::deserialize(entry.key().clone());
-
-            // Skip "latest" pointer entries (these have ts=0 after inversion)
-            // These are internal bookkeeping entries that point to the actual key
-            if key.is_pointer_key() {
-                continue;
-            }
-
-            let value = ValueBytes::deserialize(entry.value().clone());
-            return Some((key, value));
-        }
+        self.inner.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        (0, Some(self.inner.remaining_capacity()))
     }
 }
 

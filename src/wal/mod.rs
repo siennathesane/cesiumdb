@@ -94,7 +94,6 @@ use std::{
 use parking_lot::{
     Condvar,
     Mutex,
-    MutexGuard,
 };
 pub use recovery::{
     RecoveryFile,
@@ -175,7 +174,12 @@ impl Default for WalOptions {
             sync_mode: WalSyncMode::Group,
             fsync_interval: Duration::from_millis(100),
             segment_size: 64 * 1024 * 1024,
-            buffer_bytes: 8 * 1024 * 1024,
+            // 64 MiB: pending-buffer headroom absorbs leader drain hiccups
+            // (segment rolls, writeback throttling) without parking
+            // writers. The old 8 MiB cap filled in ~30ms at fill load, and
+            // every overflow parked writers for up to a wake tick — the
+            // dominant process-tier write-tail source.
+            buffer_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -188,9 +192,10 @@ std::thread_local! {
         std::cell::RefCell::new(Vec::with_capacity(2 * 32 * 1024));
 }
 
-/// Per-leadership-thread scratch (compaction-engine style): staging and
+/// The wal-writer thread's scratch (compaction-engine style): staging and
 /// written-slot vectors are reused across groups — the group cycle performs
-/// zero heap allocations in steady state.
+/// zero heap allocations in steady state. Single instance now: only the
+/// wal-writer thread leads.
 struct LeaderScratch {
     staging: Vec<PendingRecord>,
     written_slots: Vec<Vec<u8>>,
@@ -336,12 +341,13 @@ struct Queue {
 /// `try_lock` on this mutex is the "may I lead?" test; the guard is dropped
 /// only inside a queue critical section that verified the queue is quiet
 /// (the normative quiet-release rule, module docs).
-struct LeaderIo {
-    /// the leader's local file state, carried across tenures
+/// The wal-writer thread's local file state — owned exclusively by the
+/// writer loop; foreground threads enqueue records and never touch a file.
+struct WriterState {
     active: Option<ActiveFile>,
     active_id: u64,
-    /// last durability fsync — the Group-mode per-group interval check and
-    /// the ticker thread share it across tenures
+    /// last durability fsync — the Group-mode per-batch interval check and
+    /// the idle-tail fsync live here
     last_fsync: Instant,
 }
 
@@ -397,8 +403,8 @@ pub struct WalShared {
     done_cv: Condvar,
     /// appenders park here on backpressure
     space_cv: Condvar,
-    /// leadership tenure (module docs): try_lock = "may I lead?"
-    leader_io: Mutex<LeaderIo>,
+    /// the wal-writer thread parks here when the pending queue is empty
+    staged_cv: Condvar,
     shutdown: AtomicBool,
     failed: AtomicBool,
     failure: Mutex<Option<WalError>>,
@@ -409,13 +415,13 @@ pub struct WalShared {
     /// HIGHWATER→unlink sequence so HIGHWATER is single-writer end to end
     /// (round-2 review, finding 2)
     gc_state: Mutex<u64>,
-    /// the generation the leader currently holds open; GC never unlinks a
-    /// generation ≥ this (the file may still be open for appends — a tag-N
-    /// straggler routed by P0 to the active file would otherwise be lost to
-    /// an unlink)
+    /// the generation the wal-writer thread currently holds open; GC never
+    /// unlinks a generation ≥ this (the file may still be open for appends
+    /// — a tag-N straggler routed by P0 to the active file would otherwise
+    /// be lost to an unlink)
     active_generation: AtomicU64,
-    /// ticker join handle, taken and joined by shutdown_and_join
-    ticker: Mutex<Option<JoinHandle<()>>>,
+    /// wal-writer join handle, taken and joined by shutdown_and_join
+    writer: Mutex<Option<JoinHandle<()>>>,
     /// LOCK file — held for the manager's lifetime
     _lock_file: File,
 }
@@ -688,34 +694,37 @@ impl WalManager {
             slot_pool: Mutex::new(Vec::new()),
             done_cv: Condvar::new(),
             space_cv: Condvar::new(),
-            leader_io: Mutex::new(LeaderIo {
-                active: resume_active,
-                active_id: active_memtable_id,
-                last_fsync: Instant::now(),
-            }),
+            staged_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
             metrics: WalMetrics::default(),
             gc_backlog: Mutex::new(Vec::new()),
             gc_state: Mutex::new(initial_gc_next),
-            ticker: Mutex::new(None),
+            writer: Mutex::new(None),
             _lock_file: lock.file,
             wal_dir,
         });
 
-        // Group-mode ticker: fsyncs the idle tail when no leader is active
-        // (the per-group time-check covers the bound under load; see
-        // module docs). Joined by shutdown_and_join.
+        // SM-W: the wal-writer thread owns every file write — foreground
+        // threads enqueue records and (per tier) wait on watermarks; they
+        // never touch a file syscall. Joined by shutdown_and_join. The
+        // recovered active generation (if any) seeds the writer's state.
         let shared_for_thread = Arc::clone(&shared);
         let handle = thread::Builder::new()
-            .name("wal-ticker".into())
-            .spawn(move || Self::ticker_loop(shared_for_thread))
+            .name("wal-writer".into())
+            .spawn(move || {
+                Self::writer_loop(
+                    shared_for_thread,
+                    resume_active,
+                    active_memtable_id,
+                )
+            })
             .map_err(|e| {
-                CesiumError::InitializationError(format!("cannot spawn wal ticker: {e}"))
+                CesiumError::InitializationError(format!("cannot spawn wal writer: {e}"))
             })?;
 
-        *shared.ticker.lock() = Some(handle);
+        *shared.writer.lock() = Some(handle);
 
         Ok(WalManager { shared })
     }
@@ -761,9 +770,14 @@ impl WalManager {
                     .metrics
                     .waiting_writers
                     .fetch_add(1, Ordering::Relaxed);
+                // 2ms wake tick: the timeout is a liveness backstop (the
+                // leader notifies space_cv on drain); a 100ms tick made
+                // every parked writer eat up to a full tick after the
+                // backlog had already drained — measured as the dominant
+                // process-tier P99.9/P99.99 write-tail component.
                 self.shared
                     .space_cv
-                    .wait_for(&mut q, Duration::from_millis(100));
+                    .wait_for(&mut q, Duration::from_millis(2));
                 self.shared
                     .metrics
                     .waiting_writers
@@ -788,23 +802,21 @@ impl WalManager {
             lsn
         };
 
-        // Off: `Ok` = queued. Lead when the tenure is free so the record
-        // still reaches the file promptly (and drains anything queued ahead
-        // of it); with a leader or ticker active, its group cycle writes it.
+        // All file writes belong to the wal-writer thread (SM-W): wake it,
+        // then wait for this record's tier watermark.
+        self.shared.staged_cv.notify_one();
+
+        // Off: `Ok` = queued — the record is in the pending queue and will
+        // reach the file on the wal-writer thread. Process-crash durability
+        // only, by contract.
         if mode == WalSyncMode::Off {
-            if let Some(tenure) = self.shared.leader_io.try_lock() {
-                self.run_leader_loop(tenure);
-            }
             return Ok(());
         }
 
-        // Group / PerCommit: lead when the tenure is free; otherwise wait
-        // for the mode's watermark. Waiting is a short lock-free spin first
-        // — most waits resolve within one group cycle, and every parked
-        // waiter costs BOTH sides a futex round trip (its own sleep and the
-        // wake at release). Parking on done_cv is the fallback; leadership
-        // is re-attempted after every wake so a stalled or ticker-held
-        // tenure can never strand a watermark advance.
+        // Group / PerCommit: wait for the mode's watermark. A short
+        // lock-free spin resolves most waits within one writer batch;
+        // parking on done_cv is the fallback with a 5ms liveness backstop.
+        // The wal-writer thread notifies on every watermark advance.
         loop {
             if self.shared.covers(lsn, mode) {
                 return Ok(());
@@ -813,49 +825,30 @@ impl WalManager {
                 return Err(CesiumError::WalError(WalError::StickyFailure));
             }
             if self.shared.shutdown.load(Ordering::Acquire) {
+                if self.shared.covers(lsn, mode) {
+                    return Ok(());
+                }
                 return Err(CesiumError::WalError(WalError::ShuttingDown));
             }
-            match self.shared.leader_io.try_lock() {
-                | Some(tenure) => self.run_leader_loop(tenure),
-                | None => {
-                    let deadline = Instant::now() + WATERMARK_SPIN;
-                    let mut iters = 0u32;
-                    while Instant::now() < deadline {
-                        std::hint::spin_loop();
-                        if self.shared.covers(lsn, mode) {
-                            return Ok(());
-                        }
-                        iters += 1;
-                        if iters >= 8 {
-                            iters = 0;
-                            // grab freed leadership promptly (throttled to
-                            // keep the tenure's cache line quiet)
-                            if let Some(tenure) = self.shared.leader_io.try_lock() {
-                                self.run_leader_loop(tenure);
-                                break;
-                            }
-                        }
-                    }
-                    if self.shared.covers(lsn, mode) {
-                        return Ok(());
-                    }
-                    let mut q = self.shared.queue.lock();
-                    self.shared
-                        .metrics
-                        .waiting_writers
-                        .fetch_add(1, Ordering::Relaxed);
-                    // publishes' covering events (tenure release, durable
-                    // advance, failure, shutdown) notify; the timeout is a
-                    // liveness backstop
-                    self.shared
-                        .done_cv
-                        .wait_for(&mut q, Duration::from_millis(50));
-                    self.shared
-                        .metrics
-                        .waiting_writers
-                        .fetch_sub(1, Ordering::Relaxed);
-                },
+            let deadline = Instant::now() + WATERMARK_SPIN;
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+                if self.shared.covers(lsn, mode) {
+                    return Ok(());
+                }
             }
+            let mut q = self.shared.queue.lock();
+            self.shared
+                .metrics
+                .waiting_writers
+                .fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .done_cv
+                .wait_for(&mut q, Duration::from_millis(5));
+            self.shared
+                .metrics
+                .waiting_writers
+                .fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -874,14 +867,14 @@ impl WalManager {
     /// Rotation request from `new_memtable`: one flag set under the queue
     /// lock, nothing else — this runs with the OUTER state mutex held, so
     /// it must never block on I/O or on leadership. The flag is consumed
-    /// from a leader's group snapshot (the quiet-release check sees it),
-    /// from `sync_tail`'s self-lead, or from the shutdown drain.
+    /// by the wal-writer thread at its next cycle.
     pub fn request_rotate(&self, next_memtable_id: u64) {
         let mut q = self.shared.queue.lock();
         q.rotate_to = Some(
             q.rotate_to
                 .map_or(next_memtable_id, |r| r.max(next_memtable_id)),
         );
+        self.shared.staged_cv.notify_one();
     }
 
     /// Durability barrier: forces an fsync of the tail and
@@ -891,66 +884,47 @@ impl WalManager {
         if self.shared.failed.load(Ordering::Acquire) {
             return Err(CesiumError::WalError(WalError::StickyFailure));
         }
-        let mut q = self.shared.queue.lock();
-        if q.closed {
-            // shutdown drain already fsynced everything written before it
-            return Ok(());
-        }
-        q.forced_fsync = true;
-        let target = q.next_lsn - 1;
-        match self.shared.leader_io.try_lock() {
-            | Some(tenure) => {
-                // no leader active: run the drain ourselves. The forced
-                // flag keeps the loop from releasing until the group that
-                // fsyncs `written` has run.
-                drop(q);
-                self.run_leader_loop(tenure);
-                if self.shared.failed.load(Ordering::Acquire) {
-                    return Err(CesiumError::WalError(WalError::StickyFailure));
-                }
-                if self.shared.durable_lsn.load(Ordering::Acquire) >= target ||
+        let target = {
+            let mut q = self.shared.queue.lock();
+            if q.closed {
+                // shutdown drain already fsynced everything written before it
+                return Ok(());
+            }
+            q.forced_fsync = true;
+            q.next_lsn - 1
+        };
+        self.shared.staged_cv.notify_one();
+        loop {
+            if self.shared.durable_lsn.load(Ordering::Acquire) >= target {
+                return Ok(());
+            }
+            if self.shared.failed.load(Ordering::Acquire) {
+                return Err(CesiumError::WalError(WalError::StickyFailure));
+            }
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                // the wal-writer's shutdown drain fsyncs everything written
+                // before shutdown was requested; if this target predates
+                // that, it is covered
+                if self.shared.durable_lsn.load(Ordering::Acquire) >= target &&
                     self.shared.queue.lock().closed
                 {
-                    Ok(())
-                } else {
-                    Err(CesiumError::WalError(WalError::StickyFailure))
+                    return Ok(());
                 }
-            },
-            | None => {
-                // a leader or ticker holds the tenure: it consumes
-                // forced_fsync at its next group boundary — the snapshot
-                // shares this lock, so the flag cannot be missed
-                loop {
-                    if self.shared.durable_lsn.load(Ordering::Acquire) >= target {
-                        return Ok(());
-                    }
-                    if self.shared.failed.load(Ordering::Acquire) {
-                        return Err(CesiumError::WalError(WalError::StickyFailure));
-                    }
-                    if self.shared.shutdown.load(Ordering::Acquire) {
-                        // the final drain fsyncs everything written before
-                        // shutdown was requested; if this target predates
-                        // that, it is covered
-                        if self.shared.durable_lsn.load(Ordering::Acquire) >= target &&
-                            self.shared.queue.lock().closed
-                        {
-                            return Ok(());
-                        }
-                        return Err(CesiumError::WalError(WalError::ShuttingDown));
-                    }
-                    self.shared
-                        .done_cv
-                        .wait_for(&mut q, Duration::from_millis(50));
-                }
-            },
+                return Err(CesiumError::WalError(WalError::ShuttingDown));
+            }
+            let mut q = self.shared.queue.lock();
+            self.shared
+                .done_cv
+                .wait_for(&mut q, Duration::from_millis(5));
         }
     }
 
-    /// Signals shutdown: followers and parkers wake; the final drain
-    /// (write pending + rotation + tail fsync + close) runs on the calling
-    /// thread of [`Self::shutdown_and_join`]. Idempotent.
+    /// Signals shutdown: the wal-writer thread performs its final drain
+    /// (write pending + rotation + tail fsync + close); followers and
+    /// parkers wake. Idempotent.
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.staged_cv.notify_one();
         self.shared.done_cv.notify_all();
         self.shared.space_cv.notify_all();
     }
@@ -960,46 +934,11 @@ impl WalManager {
     /// Joins exactly once; later calls are no-ops.
     pub fn shutdown_and_join(&self) {
         self.shutdown();
-        // final drain: wait out any active leader's tenure (it finishes its
-        // groups first), then run one last full group + rotation + tail
-        // fsync on this thread and mark the queue closed.
-        let mut tenure = self.shared.leader_io.lock();
-        if !self.shared.queue.lock().closed {
-            let mut staging: Vec<PendingRecord>;
-            let rotate_to: u64;
-            {
-                let mut q = self.shared.queue.lock();
-                staging = q.pending.drain(..).collect();
-                q.pending_bytes = 0;
-                rotate_to = q.rotate_to.take().unwrap_or(0);
-            }
-            self.shared.space_cv.notify_all();
-            let mut written_slots: Vec<Vec<u8>> = Vec::new();
-            Self::process_group(
-                &self.shared,
-                &mut tenure,
-                &mut staging,
-                &mut written_slots,
-                rotate_to,
-                true,
-                true,
-            );
-            self.shared
-                .slot_pool
-                .lock()
-                .extend(written_slots.drain(..));
-            // belt-and-braces tail fsync, then the file is closed — no
-            // appends can follow (shutdown fails fast at entry)
-            if let Some(af) = tenure.active.take() {
-                let _ = self.shared.io.sync_data(&af.file);
-            }
-            self.shared
-                .active_generation
-                .store(u64::MAX, Ordering::Release);
-            self.shared.queue.lock().closed = true;
-        }
-        drop(tenure);
-        let handle = self.shared.ticker.lock().take();
+        // the wal-writer thread performs the final drain (write pending +
+        // rotation + tail fsync + close) once it observes the shutdown
+        // flag; join it so the flock is released only after the tail is
+        // durable. Joins exactly once; later calls are no-ops.
+        let handle = self.shared.writer.lock().take();
         if let Some(handle) = handle {
             let _ = handle.join();
         }
@@ -1048,120 +987,180 @@ impl WalManager {
     /// critical section (the normative quiet-release rule, module docs):
     /// a record pushed after the check finds the tenure free and leads its
     /// own group — no lost record, no stranded queue.
-    fn run_leader_loop(&self, tenure: MutexGuard<'_, LeaderIo>) {
-        // Per-leadership-thread scratch: the staging vector moves records in
-        // and out without allocating (slots carry the payload buffers).
+    /// SM-W: the wal-writer thread. Owns every file write: drains the
+    /// pending queue, writes batches to the active generation, publishes
+    /// `written_lsn`, rotates at segment size or memtable generation, and
+    /// fsyncs per durability tier. Foreground threads enqueue records and
+    /// (per tier) wait on watermarks — they never touch a file syscall.
+    /// SM-W: the wal-writer thread. Owns every file write: drains the
+    /// pending queue, writes batches to the active generation, publishes
+    /// `written_lsn`, rotates at segment size or memtable generation, and
+    /// fsyncs per durability tier. Foreground threads enqueue records and
+    /// (per tier) wait on watermarks — they never touch a file syscall.
+    fn writer_loop(
+        shared: Arc<WalShared>,
+        resume_active: Option<ActiveFile>,
+        active_memtable_id: u64,
+    ) {
+        let mut state = WriterState {
+            active: resume_active,
+            active_id: active_memtable_id,
+            last_fsync: Instant::now(),
+        };
+        let mode = shared.opts.sync_mode;
+        let idle_tick = if mode == WalSyncMode::Group {
+            (shared.opts.fsync_interval / 2).max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(50)
+        };
+
+        // scratch vectors are reused across groups (zero heap allocations
+        // in steady state — the group cycle drains them back to the pool)
         LEADER_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            let scratch = &mut *scratch;
-            let staging = &mut scratch.staging;
-            let written_slots = &mut scratch.written_slots;
-            let mut tenure = tenure;
+            let scratch_ref: &mut LeaderScratch = &mut scratch;
+            let LeaderScratch {
+                staging,
+                written_slots,
+            } = scratch_ref;
+
             loop {
-                // one short lock: swap pending → staging, snapshot flags
-                let q_pending_len;
                 let rotate_to: u64;
-                let mut force_fsync = false;
+                let force_fsync;
+                let shutdown_now;
+                let drain_now: bool;
+                let do_exit;
                 {
-                    let mut q = self.shared.queue.lock();
-                    staging.extend(q.pending.drain(..));
-                    q_pending_len = q.pending.len();
-                    q.pending_bytes = 0;
-                    rotate_to = q.rotate_to.take().unwrap_or(0);
-                    if q.forced_fsync {
-                        force_fsync = true;
-                        q.forced_fsync = false;
+                    let mut q = shared.queue.lock();
+
+                    // SLEEPING edge: park until there is work (records,
+                    // rotation, forced fsync) or shutdown. The timeout is
+                    // the Group idle-tail fsync granularity / a liveness
+                    // backstop otherwise.
+                    // NB: the predicate reads the QUEUE (pending records,
+                    // rotation, forced fsync), never the scratch staging —
+                    // staging is drained to empty after every group and is
+                    // always true here; a queue-checking predicate is the
+                    // only thing that lets the writer wake for appends.
+                    // Group idle-tail fsync falls due ⇒ wake too
+                    while q.pending.is_empty()
+                        && !q.forced_fsync
+                        && !shared.shutdown.load(Ordering::Acquire)
+                        && !(mode == WalSyncMode::Group
+                            && state.active.is_some()
+                            && shared.written_lsn.load(Ordering::Acquire)
+                                > shared.durable_lsn.load(Ordering::Acquire)
+                            && state.last_fsync.elapsed()
+                                >= shared.opts.fsync_interval)
+                    {
+                        shared.staged_cv.wait_for(&mut q, idle_tick);
                     }
-                    if staging.is_empty() && rotate_to == 0 && !force_fsync {
-                        // release INSIDE the queue critical section
-                        self.shared.done_cv.notify_all();
-                        drop(staging);
-                        drop(written_slots);
-                        drop(tenure);
+
+                    staging.extend(q.pending.drain(..));
+                    q.pending_bytes = 0;
+                    force_fsync = std::mem::replace(&mut q.forced_fsync, false);
+                    shutdown_now = shared.shutdown.load(Ordering::Acquire);
+                    drain_now = shutdown_now && !q.closed;
+                    // Rotation-before-routing needs records in the same
+                    // group as the rotation: consuming `rotate_to` with an
+                    // empty queue would rotate to the next generation
+                    // EARLY, and a tag-straddling straggler arriving after
+                    // would land in the wrong generation's file (wrong
+                    // memtable on replay). The rotation rides with the
+                    // next record — or the shutdown drain.
+                    // Rotation-before-routing needs records in the SAME
+                    // group as the rotation: consume `rotate_to` only when
+                    // this group carries records (staging). Consuming it
+                    // with an empty group rotates EARLY, and a later
+                    // tag-straddling straggler would land in the wrong
+                    // generation's file (wrong memtable on replay).
+                    rotate_to = if !staging.is_empty()
+                        || (shutdown_now && !q.closed)
+                    {
+                        q.rotate_to.take().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if !staging.is_empty() {
+                        // the drain freed pending capacity
+                        shared.space_cv.notify_all();
+                    }
+
+                    // final close: everything drained and shutdown was
+                    // requested — tail fsync, mark the queue closed, wake
+                    // everyone, exit. Idempotent via `closed`.
+                    if shutdown_now && staging.is_empty() && rotate_to == 0 && !q.closed {
+                        if let Some(af) = state.active.take() {
+                            let _ = shared.io.sync_data(&af.file);
+                        }
+                        shared
+                            .active_generation
+                            .store(u64::MAX, Ordering::Release);
+                        q.closed = true;
+                        shared.done_cv.notify_all();
+                        shared.space_cv.notify_all();
+                        do_exit = true;
+                    } else if shutdown_now && q.closed && staging.is_empty() && rotate_to == 0 {
+                        do_exit = true;
+                    } else {
+                        do_exit = false;
+                    }
+                    if do_exit {
+                        drop(q);
                         return;
                     }
                 }
-                if !staging.is_empty() {
-                    // the drain freed pending capacity
-                    self.shared.space_cv.notify_all();
-                }
-                if std::env::var("CESIUMDB_TRACE").is_ok() {
-                    eprintln!(
-                        "DIAG leader iter: staging={} rotate={} force={} pending_len={}",
-                        staging.len(),
-                        rotate_to,
-                        force_fsync,
-                        q_pending_len
-                    );
+
+                // idle-tail fsync (Group): nothing to write but unsynced
+                // bytes remain — bound the power-loss window even when
+                // writes have stopped.
+                if staging.is_empty() && rotate_to == 0 && !force_fsync {
+                    if mode == WalSyncMode::Group
+                        && state.active.is_some()
+                        && shared.written_lsn.load(Ordering::Acquire)
+                            > shared.durable_lsn.load(Ordering::Acquire)
+                        && state.last_fsync.elapsed() >= shared.opts.fsync_interval
+                    {
+                        if Self::fsync_active(&shared, &mut state.active) {
+                            let w = shared.written_lsn.load(Ordering::Acquire);
+                            shared.durable_lsn.fetch_max(w, Ordering::Release);
+                            shared.done_cv.notify_all();
+                        }
+                        state.last_fsync = Instant::now();
+                    }
+                    continue;
                 }
 
                 Self::process_group(
-                    &self.shared,
-                    &mut tenure,
+                    &shared,
+                    &mut state,
                     staging,
                     written_slots,
                     rotate_to,
-                    force_fsync,
-                    false,
+                    force_fsync || drain_now || shutdown_now,
+                    drain_now || shutdown_now,
                 );
-
-                // Group-mode background fsync is a time-check on EVERY group
-                // (: a timeout-tick design would starve under
-                // load); the ticker thread covers the idle tail between groups.
-                if self.shared.opts.sync_mode == WalSyncMode::Group
-                    && tenure.last_fsync.elapsed() >= self.shared.opts.fsync_interval
-                {
-                    if Self::fsync_active(&self.shared, &mut tenure.active) {
-                        let w = self.shared.written_lsn.load(Ordering::Acquire);
-                        self.shared.durable_lsn.fetch_max(w, Ordering::Release);
-                        self.shared.done_cv.notify_all();
-                    }
-                    tenure.last_fsync = Instant::now();
-                }
-            }
-        });
-    }
-
-    /// Group-mode ticker: fsyncs the idle tail when no leader holds the
-    /// tenure (a DB that stopped writing must still meet the
-    /// `fsync_interval` power-loss bound). Under load the leader's per-group
-    /// time-check owns the bound; this thread only picks up the case the
-    /// old committer thread's empty loop covered. Exits on shutdown.
-    fn ticker_loop(shared: Arc<WalShared>) {
-        let half = (shared.opts.fsync_interval / 2).max(Duration::from_millis(1));
-        loop {
-            thread::sleep(half);
-            if shared.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            // Group only: PerCommit fsyncs are leader-inline (before the
-            // ack); Off fsyncs at rotation/shutdown only.
-            if shared.opts.sync_mode != WalSyncMode::Group
-                || shared.failed.load(Ordering::Acquire)
-            {
-                continue;
-            }
-            // try_lock is the "is a leader active?" test: if it fails, the
-            // leader's own interval check owns the bound
-            let Some(mut tenure) = shared.leader_io.try_lock() else {
-                continue;
-            };
-            let target = {
-                let written = shared.written_lsn.load(Ordering::Acquire);
-                let durable = shared.durable_lsn.load(Ordering::Acquire);
-                if shared.queue.lock().closed || durable >= written {
-                    continue;
-                }
-                written
-            };
-            // solo fsync of the tail; only the snapshot `target` is claimed,
-            // so bytes a leader writes concurrently stay unclaimed until
-            // their own fsync (`durable ≤ written` always holds)
-            if Self::fsync_active(&shared, &mut tenure.active) {
-                shared.durable_lsn.fetch_max(target, Ordering::Release);
+                // the wal-writer thread is the only watermark publisher, so
+                // it owns the waiter wake (waiters park on done_cv with a
+                // 5ms liveness backstop)
                 shared.done_cv.notify_all();
+
+                // Group: interval fsync after a group when the window
+                // elapsed (under load this is the per-group bound; the
+                // idle-tail check above covers between groups).
+                if mode == WalSyncMode::Group
+                    && state.last_fsync.elapsed() >= shared.opts.fsync_interval
+                    && shared.written_lsn.load(Ordering::Acquire)
+                        > shared.durable_lsn.load(Ordering::Acquire)
+                    && Self::fsync_active(&shared, &mut state.active)
+                {
+                    let w = shared.written_lsn.load(Ordering::Acquire);
+                    shared.durable_lsn.fetch_max(w, Ordering::Release);
+                    shared.done_cv.notify_all();
+                    state.last_fsync = Instant::now();
+                }
             }
-        }
+        })
     }
 
     fn fsync_active(shared: &Arc<WalShared>, active: &mut Option<ActiveFile>) -> bool {
@@ -1192,16 +1191,9 @@ impl WalManager {
         }
     }
 
-    /// One group: partition `staging` by tag, write old-tag records to the
-    /// active file, process rotations (rotation-before-routing), route the
-    /// rest, publish `written_lsn`, fsync per mode. All file I/O happens on
-    /// the calling (leader) thread WITHOUT the queue lock held, and every
-    /// payload buffer moves back to the slot pool before returning.
-    /// `final_drain` forces the fsync and rotation.
-    #[allow(clippy::too_many_arguments)]
     fn process_group(
         shared: &Arc<WalShared>,
-        tenure: &mut LeaderIo,
+        state: &mut WriterState,
         staging: &mut Vec<PendingRecord>,
         written_slots: &mut Vec<Vec<u8>>,
         rotate_to: u64,
@@ -1219,20 +1211,20 @@ impl WalManager {
         // stable sort by tag: per-target lsn order preserved, ascending
         // targets first — replaces the per-group BTreeMap
         staging.sort_by_key(|r| r.target);
-        let split = staging.partition_point(|r| r.target <= tenure.active_id);
+        let split = staging.partition_point(|r| r.target <= state.active_id);
 
         let mut write_error: Option<WalError> = None;
 
         // lazy creation for fresh DBs
-        if split > 0 && tenure.active.is_none() {
-            match Self::open_generation(shared, tenure.active_id, 0) {
-                | Ok(af) => tenure.active = Some(af),
+        if split > 0 && state.active.is_none() {
+            match Self::open_generation(shared, state.active_id, 0) {
+                | Ok(af) => state.active = Some(af),
                 | Err(e) => write_error = Some(e),
             }
         }
         if write_error.is_none() {
             for record in &mut staging[..split] {
-                let Some(af) = tenure.active.as_mut() else {
+                let Some(af) = state.active.as_mut() else {
                     write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
                     break;
                 };
@@ -1260,19 +1252,19 @@ impl WalManager {
             // secondary rotation at segment size: same generation, next
             // part — sorts after its parent on replay
             if write_error.is_none() &&
-                let Some(af) = tenure.active.as_ref() &&
+                let Some(af) = state.active.as_ref() &&
                 af.logical_len >= shared.opts.segment_size
             {
                 let next_part = af.part + 1;
                 let memtable_id = af.memtable_id;
-                if let Some(old) = tenure.active.take() {
+                if let Some(old) = state.active.take() {
                     if let Err(e) = shared.io.sync_data(&old.file) {
                         write_error = Some(WalError::Io(e));
                     }
                 }
                 if write_error.is_none() {
                     match Self::open_generation(shared, memtable_id, next_part) {
-                        | Ok(af) => tenure.active = Some(af),
+                        | Ok(af) => state.active = Some(af),
                         | Err(e) => write_error = Some(e),
                     }
                 }
@@ -1281,22 +1273,22 @@ impl WalManager {
 
         // rotation-before-routing: open active+1 ..= rotate_to so every
         // tag <= rotate_to names an open-or-closed file, never a pending one
-        if write_error.is_none() && rotate_to > tenure.active_id {
-            while tenure.active_id < rotate_to {
-                let next_gen = tenure.active_id + 1;
-                if let Some(old) = tenure.active.take() {
+        if write_error.is_none() && rotate_to > state.active_id {
+            while state.active_id < rotate_to {
+                let next_gen = state.active_id + 1;
+                if let Some(old) = state.active.take() {
                     if let Err(e) = shared.io.sync_data(&old.file) {
                         write_error = Some(WalError::Io(e));
                         // restore: the old file stays active; the rotation
                         // retries on the next group
-                        tenure.active = Some(old);
+                        state.active = Some(old);
                         break;
                     }
                 }
                 match Self::open_generation(shared, next_gen, 0) {
                     | Ok(new_af) => {
-                        tenure.active = Some(new_af);
-                        tenure.active_id = next_gen;
+                        state.active = Some(new_af);
+                        state.active_id = next_gen;
                         shared.active_generation.store(next_gen, Ordering::Release);
                     },
                     | Err(e) => {
@@ -1312,7 +1304,7 @@ impl WalManager {
         // rotation opened everything up to the snapshot's rotate_to
         if write_error.is_none() {
             for record in &mut staging[split..] {
-                let Some(af) = tenure.active.as_mut() else {
+                let Some(af) = state.active.as_mut() else {
                     write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
                     break;
                 };
@@ -1392,7 +1384,7 @@ impl WalManager {
         let need_fsync = force_fsync ||
             shared.opts.sync_mode == WalSyncMode::PerCommit ||
             (shared.opts.sync_mode == WalSyncMode::Off && final_drain);
-        if need_fsync && Self::fsync_active(shared, &mut tenure.active) {
+        if need_fsync && Self::fsync_active(shared, &mut state.active) {
             outcome.fsynced = true;
             // the fdatasync covers the WHOLE active file: every byte handed
             // to the OS so far is now durable — not just this group's
@@ -1424,8 +1416,16 @@ impl WalManager {
             let header = FileHeader::new(memtable_id, hlc_now());
             shared.io.write_all(&mut file, &header.encode())?;
             preallocate(&file, 8 * 1024 * 1024);
-            shared.io.sync_data(&file)?;
-            shared.io.fsync_dir(&shared.wal_dir)?;
+            // Durability of the new file's directory entry belongs to the
+            // durability tier: Off promises only process-crash survival
+            // (page cache), so paying a synchronous sync_data + fsync_dir
+            // here — on the writer thread mid-append — stalled every roll
+            // for tens of milliseconds. Group/PerCommit keep it: their ack
+            // contract is power-loss durability.
+            if shared.opts.sync_mode != WalSyncMode::Off {
+                shared.io.sync_data(&file)?;
+                shared.io.fsync_dir(&shared.wal_dir)?;
+            }
             logical_len = FILE_HEADER_SIZE as u64;
         } else {
             logical_len = on_disk_len;

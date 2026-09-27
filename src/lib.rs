@@ -24,13 +24,25 @@ compile_warn!("cesiumdb is not tested on windows");
 #[cfg(not(target_pointer_width = "64"))]
 compile_warn!("cesiumdb is not tested on 32-bit systems");
 
+// `count_allocs` swaps the mimalloc global allocator for a counting
+// allocator (src/count_alloc.rs) so regression gates can assert
+// allocation counts. Inert by default.
+#[cfg(feature = "count_allocs")]
+pub mod count_alloc;
+
+#[cfg(not(feature = "count_allocs"))]
+mod count_alloc {}
+
+#[cfg(not(feature = "count_allocs"))]
 use mimalloc::MiMalloc;
 
-// `count_allocs` disables the mimalloc global allocator so measurement
-// binaries can install a counting allocator (temporary profiling hook).
-#[cfg_attr(not(feature = "count_allocs"), global_allocator)]
-#[allow(dead_code)]
+#[cfg(not(feature = "count_allocs"))]
+#[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[cfg(feature = "count_allocs")]
+#[global_allocator]
+static COUNTING: crate::count_alloc::CountingAlloc = crate::count_alloc::CountingAlloc;
 
 #[allow(unused)]
 use std::sync::Arc;
@@ -65,6 +77,7 @@ macro_rules! bench_pub_mod {
 
 bench_pub_mod!(block);
 
+pub(crate) mod arena_map;
 mod block_alloc;
 mod bloom;
 
@@ -114,6 +127,7 @@ mod scan;
 pub use compaction::{
     CompactionStats,
     SchedulerConfig,
+    StallSnapshot,
 };
 pub(crate) use db_inner::DbInner;
 pub use db_options::{
@@ -342,6 +356,13 @@ impl Db {
     /// Returns read amplification statistics.
     pub fn read_amp_stats(&self) -> ReadAmpStats {
         self.inner.read_amp_stats()
+    }
+
+    /// Snapshot of write-stall telemetry: entry counts, cumulative stalled
+    /// time, and currently-blocked writers, split by gate (L0-stop rail vs
+    /// frozen-memtable capacity).
+    pub fn stall_stats(&self) -> StallSnapshot {
+        self.inner.stall_snapshot()
     }
 
     /// Returns the number of frozen memtables waiting to be flushed.

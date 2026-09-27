@@ -31,13 +31,10 @@ use criterion::{
     criterion_group,
     criterion_main,
 };
-use mimalloc::MiMalloc;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use rand::Rng;
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 use tempfile::{
     TempDir,
     tempdir,

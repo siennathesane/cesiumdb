@@ -256,22 +256,49 @@ impl Level {
         self.segments.push(segment);
         self.key_ranges.push(key_range);
 
-        // Sort key ranges if this is a leveled strategy
+        // For leveled strategies the run must be in key order — the point
+        // lookup binary search reads `key_ranges` sorted. Segments are
+        // sorted in lockstep: the two arrays are parallel, and any mismatch
+        // makes `remove_segment` pair a segment with the wrong range (a
+        // live segment loses its range and point lookups miss its keys
+        // while scans, which iterate segments, still see them).
         if !self.strategy.allows_overlaps() {
-            self.key_ranges.sort();
+            self.sort_run();
         }
+    }
+
+    /// Sorts `key_ranges` into key order and permutes `segments` in
+    /// lockstep, preserving the segment↔range pairing.
+    fn sort_run(&mut self) {
+        let mut paired: Vec<(Arc<Segment>, KeyRange)> = self
+            .segments
+            .iter()
+            .cloned()
+            .zip(self.key_ranges.drain(..))
+            .collect();
+        paired.sort_by(|a, b| a.1.cmp(&b.1));
+        self.segments = paired.iter().map(|(s, _)| Arc::clone(s)).collect();
+        self.key_ranges = paired.into_iter().map(|(_, r)| r).collect();
     }
 
     /// Removes a segment from this level by ID
     ///
     /// Returns the removed segment if found.
     pub fn remove_segment(&mut self, segment_id: u64) -> Option<Arc<Segment>> {
+        // Both arrays are paired by segment id, not by index: after a sort
+        // their orderings differ, so each is located independently.
         if let Some(idx) = self.segments.iter().position(|s| s.id() == segment_id) {
             let segment = self.segments.remove(idx);
-            self.key_ranges.remove(idx);
-
             self.stats.total_size -= segment.size_in_bytes();
             self.stats.num_segments -= 1;
+
+            if let Some(range_idx) = self
+                .key_ranges
+                .iter()
+                .position(|r| r.segment_id == segment_id)
+            {
+                self.key_ranges.remove(range_idx);
+            }
 
             Some(segment)
         } else {

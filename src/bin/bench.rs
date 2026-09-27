@@ -5,11 +5,17 @@
 //! --db=/tmp/cesiumdb_bench   cargo run --release --bin bench --
 //! --benchmarks=readwhilewriting --db=/tmp/cesiumdb_bench --duration=60
 //! --threads=8
+//!
+//! Workload semantics mirror RocksDB db_bench so `compare_bench.sh` can pair
+//! the two engines: same benchmark names, same output shape
+//! (`ops/sec`, `micros/op`, `MB/s`, percentiles, `(X of Y found)` on reads),
+//! and fixed-count runs report exact operation counts — duration-limited
+//! runs count every completed op rather than extrapolating.
 
 use std::{
     env,
     fs,
-    io::Write,
+    io::Write as _,
     ops::Bound,
     path::PathBuf,
     sync::{
@@ -43,6 +49,7 @@ use rand::{
 // CLI Arguments
 // ============================================================================
 
+#[derive(Clone)]
 struct Args {
     benchmarks: Vec<String>,
     db: String,
@@ -58,7 +65,6 @@ struct Args {
     report_file: Option<String>,
     memtable_size: u64,
     max_memtables: u64,
-    block_size: u64,
     target_segment_size: u64,
     target_file_size_multiplier: u64,
     l0_trigger: usize,
@@ -85,7 +91,6 @@ impl Default for Args {
             report_file: None,
             memtable_size: 64 * 1024 * 1024,
             max_memtables: 8,
-            block_size: 4096,
             target_segment_size: 64 * 1024 * 1024,
             target_file_size_multiplier: 1,
             l0_trigger: 8,
@@ -121,47 +126,53 @@ fn parse_args() -> Args {
             v.take().unwrap_or_else(|| next_arg(i))
         };
 
+        let parse = |v: String| -> u64 {
+            v.parse().unwrap_or_else(|_| {
+                eprintln!("Invalid numeric value: {v}");
+                std::process::exit(1);
+            })
+        };
+
         match key.as_str() {
             | "--benchmarks" => {
                 let v = get_val(&mut value, &mut i);
                 args.benchmarks = v.split(',').map(|s| s.to_string()).collect();
             },
             | "--db" => args.db = get_val(&mut value, &mut i),
-            | "--num" => args.num = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--key_size" => args.key_size = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--value_size" => args.value_size = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--threads" => args.threads = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--duration" => args.duration = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--writes" => args.writes = get_val(&mut value, &mut i).parse().unwrap(),
+            | "--num" => args.num = parse(get_val(&mut value, &mut i)),
+            | "--key_size" => args.key_size = parse(get_val(&mut value, &mut i)) as usize,
+            | "--value_size" => args.value_size = parse(get_val(&mut value, &mut i)) as usize,
+            | "--threads" => args.threads = parse(get_val(&mut value, &mut i)) as usize,
+            | "--duration" => args.duration = parse(get_val(&mut value, &mut i)),
+            | "--writes" => args.writes = parse(get_val(&mut value, &mut i)),
             | "--use_existing_db" => {
                 args.use_existing_db = get_val(&mut value, &mut i) == "1";
             },
             | "--sync" => args.sync = get_val(&mut value, &mut i) == "1",
-            | "--seed" => args.seed = get_val(&mut value, &mut i).parse().unwrap(),
+            | "--seed" => args.seed = parse(get_val(&mut value, &mut i)),
             | "--report_file" => args.report_file = Some(get_val(&mut value, &mut i)),
             | "--memtable_size" => {
-                args.memtable_size = get_val(&mut value, &mut i).parse().unwrap();
+                args.memtable_size = parse(get_val(&mut value, &mut i));
             },
             | "--max_memtables" => {
-                args.max_memtables = get_val(&mut value, &mut i).parse().unwrap();
+                args.max_memtables = parse(get_val(&mut value, &mut i));
             },
-            | "--block_size" => args.block_size = get_val(&mut value, &mut i).parse().unwrap(),
             | "--target_segment_size" => {
-                args.target_segment_size = get_val(&mut value, &mut i).parse().unwrap();
+                args.target_segment_size = parse(get_val(&mut value, &mut i));
             },
             | "--target_file_size_multiplier" => {
-                args.target_file_size_multiplier = get_val(&mut value, &mut i).parse().unwrap();
+                args.target_file_size_multiplier = parse(get_val(&mut value, &mut i));
             },
-            | "--l0_trigger" => args.l0_trigger = get_val(&mut value, &mut i).parse().unwrap(),
-            | "--l0_stop" => args.l0_stop = get_val(&mut value, &mut i).parse().unwrap(),
+            | "--l0_trigger" => args.l0_trigger = parse(get_val(&mut value, &mut i)) as usize,
+            | "--l0_stop" => args.l0_stop = parse(get_val(&mut value, &mut i)) as usize,
             | "--max_background_jobs" => {
-                args.max_background_jobs = get_val(&mut value, &mut i).parse().unwrap();
+                args.max_background_jobs = parse(get_val(&mut value, &mut i)) as usize;
             },
             | "--wal_mode" => {
                 args.wal_mode = get_val(&mut value, &mut i).to_lowercase();
             },
             | "--max_db_size_gb" => {
-                args.max_db_size_gb = get_val(&mut value, &mut i).parse().unwrap();
+                args.max_db_size_gb = parse(get_val(&mut value, &mut i));
             },
             | _ => {
                 eprintln!("Unknown argument: {}", raw);
@@ -197,15 +208,16 @@ fn generate_value(value_size: usize, seed: u64) -> Vec<u8> {
 // Benchmark Metrics
 // ============================================================================
 
+const MAX_LATENCY_SAMPLES: usize = 1_000_000;
+
 struct BenchmarkResult {
     name: String,
     ops: u64,
+    /// Gets that found a live value (read workloads only).
+    found: u64,
     seconds: f64,
     bytes: u64,
-    latencies: Vec<u64>, // microseconds
-    /// For mixed workloads (e.g. readwhilewriting), track read ops separately
-    /// so we can report reads/sec matching RocksDB semantics.
-    read_ops: u64,
+    latencies: Vec<u64>, // microseconds, sorted
 }
 
 impl BenchmarkResult {
@@ -221,22 +233,6 @@ impl BenchmarkResult {
         (self.seconds * 1_000_000.0) / self.ops.max(1) as f64
     }
 
-    fn p50(&self) -> f64 {
-        self.percentile(0.50)
-    }
-
-    fn p99(&self) -> f64 {
-        self.percentile(0.99)
-    }
-
-    fn p999(&self) -> f64 {
-        self.percentile(0.999)
-    }
-
-    fn p9999(&self) -> f64 {
-        self.percentile(0.9999)
-    }
-
     fn percentile(&self, p: f64) -> f64 {
         if self.latencies.is_empty() {
             return 0.0;
@@ -246,64 +242,218 @@ impl BenchmarkResult {
     }
 
     fn print(&self) {
-        // For readwhilewriting, report reads/sec to match standard benchmark semantics.
-        let (ops_label, ops_display, rate_label) = if self.read_ops > 0 {
+        // Read-dominant workloads report reads/sec, matching db_bench
+        // semantics; the trailing "(X of Y found)" only appears when hits
+        // were tracked.
+        let (ops_label, rate_label, found_suffix) = if self.found > 0 {
             (
-                self.read_ops,
-                format!(
-                    "{} reads + {} writes",
-                    self.read_ops,
-                    self.ops - self.read_ops
-                ),
+                self.found,
                 "reads/sec",
+                format!(
+                    " ({} of {} found)",
+                    self.found,
+                    self.found + (self.ops - self.found)
+                ),
             )
         } else {
-            (self.ops, format!("{}", self.ops), "ops/sec")
+            (self.ops, "ops/sec", String::new())
         };
         let ops_per_sec = ops_label as f64 / self.seconds.max(0.0001);
         println!(
-            "{:>14} : {:>10.3} micros/op {:>10.0} {} {:>10.3} seconds {:>15} operations; {:>10.1} MB/s",
+            "{:>14} : {:>10.3} micros/op {:>10.0} {} {:>10.3} seconds {:>15} operations; {:>10.1} MB/s{}",
             self.name,
             self.seconds * 1_000_000.0 / ops_label.max(1) as f64,
             ops_per_sec,
             rate_label,
             self.seconds,
-            ops_display,
-            self.mb_per_sec()
+            self.ops,
+            self.mb_per_sec(),
+            found_suffix
         );
         if !self.latencies.is_empty() {
             println!(
                 "               P50: {:.1} us  P99: {:.1} us  P99.9: {:.1} us  P99.99: {:.1} us",
-                self.p50(),
-                self.p99(),
-                self.p999(),
-                self.p9999()
+                self.percentile(0.50),
+                self.percentile(0.99),
+                self.percentile(0.999),
+                self.percentile(0.9999)
             );
         }
     }
 }
 
-fn sample_latency(latencies: &Mutex<Vec<u64>>, micros: u64, max_samples: usize) {
-    let mut vec = latencies.lock().unwrap();
-    if vec.len() < max_samples {
-        vec.push(micros);
-    } else {
-        // Reservoir sampling: replace random element with decreasing probability
-        let idx = (micros as usize) % vec.len();
-        if idx < max_samples {
-            vec[idx] = micros;
+/// Bounded latency reservoir shared across workers. When full, a new sample
+/// replaces a pseudo-random existing slot (deterministic stride — good
+/// enough for percentile shape at 1M samples).
+struct LatencyReservoir {
+    samples: Mutex<Vec<u64>>,
+}
+
+impl LatencyReservoir {
+    fn new() -> Self {
+        Self {
+            samples: Mutex::new(Vec::with_capacity(1_000_000)),
+        }
+    }
+
+    fn record_batch(&self, batch: &mut Vec<u64>) {
+        let mut vec = self.samples.lock().unwrap();
+        for &micros in batch.iter() {
+            if vec.len() < MAX_LATENCY_SAMPLES {
+                vec.push(micros);
+            } else {
+                let idx = (micros as usize) % vec.len();
+                vec[idx] = micros;
+            }
+        }
+        batch.clear();
+    }
+
+    fn sorted(self) -> Vec<u64> {
+        let mut vec = self.samples.into_inner().unwrap();
+        vec.sort_unstable();
+        vec
+    }
+}
+
+/// Per-worker latency accumulator; flushed to the shared reservoir in
+/// batches to avoid lock traffic on every op.
+struct LocalLatencies {
+    local: Vec<u64>,
+}
+
+impl LocalLatencies {
+    fn new() -> Self {
+        Self {
+            local: Vec::with_capacity(100_000),
+        }
+    }
+
+    fn push(&mut self, micros: u64) {
+        self.local.push(micros);
+    }
+
+    fn flush(&mut self, reservoir: &LatencyReservoir) {
+        if !self.local.is_empty() {
+            reservoir.record_batch(&mut self.local);
         }
     }
 }
 
-fn sort_latencies(latencies: &Mutex<Vec<u64>>) -> Vec<u64> {
-    let mut vec = latencies.lock().unwrap().clone();
-    vec.sort_unstable();
-    vec
+// ============================================================================
+// Shared Runner Plumbing
+// ============================================================================
+
+/// What one benchmark operation did — drives ops/found accounting.
+enum OpOutcome {
+    Write,
+    Read { hit: bool },
+}
+
+struct RunCounters {
+    ops: AtomicU64,
+    found: AtomicU64,
+    shutdown: AtomicBool,
+}
+
+impl RunCounters {
+    fn new() -> Self {
+        Self {
+            ops: AtomicU64::new(0),
+            found: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn record(&self, outcome: OpOutcome) {
+        self.ops.fetch_add(1, Ordering::Relaxed);
+        if let OpOutcome::Read { hit: true } = outcome {
+            self.found.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long the workload runs: a fixed op count split across threads, or a
+/// wall-clock deadline (exact op counting in both modes).
+enum Workload {
+    Count(u64),
+    For(Duration),
+}
+
+/// Spawns `threads` workers, each looping the closure until its workload is
+/// exhausted. The closure receives the worker's seeded RNG and returns the
+/// outcome of one operation.
+fn run_workers(
+    db: &Arc<Db>,
+    args: &Args,
+    workload: Workload,
+    mut op: impl FnMut(&Arc<Db>, &mut StdRng) -> OpOutcome + Send + Sync + Clone + 'static,
+) -> (u64, u64, f64, Vec<u64>) {
+    let threads = args.threads.max(1);
+    let counters = Arc::new(RunCounters::new());
+    let reservoir = Arc::new(LatencyReservoir::new());
+    let start = Instant::now();
+
+    let (count_per_thread, deadline) = match workload {
+        | Workload::Count(total) => (Some(total / threads as u64), None),
+        | Workload::For(d) => (None, Some(Instant::now() + d)),
+    };
+
+    let workers: Vec<_> = (0..threads)
+        .map(|tid| {
+            let db = db.clone();
+            let counters = counters.clone();
+            let reservoir = reservoir.clone();
+            let op = op.clone();
+            let seed = args.seed.wrapping_add(tid as u64);
+            thread::spawn(move || {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut op = op;
+                let mut lat = LocalLatencies::new();
+                let mut done = 0u64;
+                loop {
+                    if let Some(count) = count_per_thread
+                        && done >= count
+                    {
+                        break;
+                    }
+                    if let Some(deadline) = deadline
+                        && Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    if counters.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let op_start = Instant::now();
+                    let outcome = op(&db, &mut rng);
+                    lat.push(op_start.elapsed().as_micros() as u64);
+                    counters.record(outcome);
+                    done += 1;
+                    if lat.local.len() >= 100_000 {
+                        lat.flush(&reservoir);
+                    }
+                }
+                lat.flush(&reservoir);
+            })
+        })
+        .collect();
+
+    for w in workers {
+        let _ = w.join();
+    }
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let ops = counters.ops.load(Ordering::Relaxed);
+    let found = counters.found.load(Ordering::Relaxed);
+    let latencies = Arc::try_unwrap(reservoir)
+        .map(|r| r.sorted())
+        .unwrap_or_else(|_| Vec::new());
+    (ops, found, elapsed, latencies)
 }
 
 // ============================================================================
-// Benchmark Runners
+// Database Setup
 // ============================================================================
 
 fn open_db(args: &Args) -> Arc<Db> {
@@ -341,9 +491,12 @@ fn open_db(args: &Args) -> Arc<Db> {
         | other => panic!("unknown --wal_mode {other} (group|percommit|off|none)"),
     }
 
-    // Note: block_size isn't directly exposed on DbOptions yet.
     Db::open(opts).unwrap()
 }
+
+// ============================================================================
+// Benchmarks
+// ============================================================================
 
 fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
     let num = if args.writes > 0 {
@@ -351,7 +504,8 @@ fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
     } else {
         args.num
     };
-    let latencies = Arc::new(Mutex::new(Vec::with_capacity(1_000_000)));
+    let reservoir = LatencyReservoir::new();
+    let mut lat = LocalLatencies::new();
     let start = Instant::now();
 
     for i in 0..num {
@@ -362,333 +516,198 @@ fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         if args.sync {
             db.sync().unwrap();
         }
-        sample_latency(&latencies, op_start.elapsed().as_micros() as u64, 1_000_000);
+        lat.push(op_start.elapsed().as_micros() as u64);
+        if lat.local.len() >= 100_000 {
+            lat.flush(&reservoir);
+        }
     }
+    lat.flush(&reservoir);
 
     let elapsed = start.elapsed().as_secs_f64();
     BenchmarkResult {
         name: "fillseq".to_string(),
         ops: num,
+        found: 0,
         seconds: elapsed,
         bytes: num * args.value_size as u64,
-        latencies: sort_latencies(&latencies),
-        read_ops: 0,
+        latencies: reservoir.sorted(),
     }
 }
 
-fn run_fillrandom(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
-    let num = if args.writes > 0 {
-        args.writes
+/// Random writes. With `--use_existing_db` this is `overwrite` semantics
+/// (keys already exist); on a fresh DB it is `fillrandom`.
+fn run_fillrandom(db: &Arc<Db>, args: &Args, name: &str) -> BenchmarkResult {
+    let workload = if args.duration > 0 {
+        Workload::For(Duration::from_secs(args.duration))
+    } else if args.writes > 0 {
+        Workload::Count(args.writes)
     } else {
-        args.num
+        Workload::Count(args.num)
     };
-    let threads = args.threads.max(1);
-    let ops_per_thread = num / threads as u64;
-    let latencies = Arc::new(Mutex::new(Vec::with_capacity(1_000_000)));
-    let start = Instant::now();
-    let shutdown = Arc::new(AtomicBool::new(false));
 
-    let workers: Vec<_> = (0..threads)
-        .map(|tid| {
-            let db = db.clone();
-            let shutdown = shutdown.clone();
-            let latencies = latencies.clone();
-            let key_size = args.key_size;
-            let value_size = args.value_size;
-            let seed = args.seed.wrapping_add(tid as u64);
-            thread::spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed);
-                let mut local = Vec::with_capacity(100_000);
-                for _ in 0..ops_per_thread {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = rng.random::<u64>() % num;
-                    let key = generate_key(key_size, idx);
-                    let value = generate_value(value_size, rng.random::<u64>());
-                    let op_start = Instant::now();
-                    db.put(&key, &value).unwrap();
-                    local.push(op_start.elapsed().as_micros() as u64);
-                    if local.len() >= 100_000 {
-                        sample_batch(&latencies, &mut local);
-                    }
-                }
-                if !local.is_empty() {
-                    sample_batch(&latencies, &mut local);
-                }
-            })
-        })
-        .collect();
-
-    if args.duration > 0 {
-        thread::sleep(Duration::from_secs(args.duration));
-        shutdown.store(true, Ordering::Relaxed);
-    }
-
-    for w in workers {
-        let _ = w.join();
-    }
-
-    let elapsed = start.elapsed().as_secs_f64();
-    let actual_ops = if args.duration > 0 {
-        // Approximate: we don't track exact ops when duration-limited in multi-thread
-        (elapsed * (ops_per_thread * threads as u64) as f64 / args.duration.max(1) as f64) as u64
-    } else {
-        num
-    };
+    let key_size = args.key_size;
+    let value_size = args.value_size;
+    let num = args.num;
+    let (ops, _found, elapsed, latencies) = run_workers(db, args, workload, move |db, rng| {
+        let idx = rng.random::<u64>() % num;
+        let key = generate_key(key_size, idx);
+        let value = generate_value(value_size, rng.random::<u64>());
+        db.put(&key, &value).unwrap();
+        OpOutcome::Write
+    });
 
     BenchmarkResult {
-        name: "fillrandom".to_string(),
-        ops: actual_ops,
+        name: name.to_string(),
+        ops,
+        found: 0,
         seconds: elapsed,
-        bytes: actual_ops * args.value_size as u64,
-        latencies: sort_latencies(&latencies),
-        read_ops: 0,
+        bytes: ops * args.value_size as u64,
+        latencies,
     }
-}
-
-fn sample_batch(latencies: &Mutex<Vec<u64>>, local: &mut Vec<u64>) {
-    let mut vec = latencies.lock().unwrap();
-    for &micros in local.iter() {
-        if vec.len() < 1_000_000 {
-            vec.push(micros);
-        } else {
-            let idx = (micros as usize) % vec.len();
-            if idx < 1_000_000 {
-                vec[idx] = micros;
-            }
-        }
-    }
-    local.clear();
-}
-
-fn run_overwrite(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
-    // Overwrite is the same as fillrandom but on existing keys
-    run_fillrandom(db, args)
 }
 
 fn run_readrandom(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
-    let num = args.num;
-    let threads = args.threads.max(1);
-    let ops_per_thread = num / threads as u64;
-    let found = Arc::new(AtomicU64::new(0));
-    let latencies = Arc::new(Mutex::new(Vec::with_capacity(1_000_000)));
-    let start = Instant::now();
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let workers: Vec<_> = (0..threads)
-        .map(|tid| {
-            let db = db.clone();
-            let shutdown = shutdown.clone();
-            let found = found.clone();
-            let latencies = latencies.clone();
-            let key_size = args.key_size;
-            let seed = args.seed.wrapping_add(tid as u64);
-            thread::spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed);
-                let mut local = Vec::with_capacity(100_000);
-                for _ in 0..ops_per_thread {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = rng.random::<u64>() % num;
-                    let key = generate_key(key_size, idx);
-                    let op_start = Instant::now();
-                    if let Ok(Some(_)) = db.get(&key) {
-                        found.fetch_add(1, Ordering::Relaxed);
-                    }
-                    local.push(op_start.elapsed().as_micros() as u64);
-                    if local.len() >= 100_000 {
-                        sample_batch(&latencies, &mut local);
-                    }
-                }
-                if !local.is_empty() {
-                    sample_batch(&latencies, &mut local);
-                }
-            })
-        })
-        .collect();
-
-    if args.duration > 0 {
-        thread::sleep(Duration::from_secs(args.duration));
-        shutdown.store(true, Ordering::Relaxed);
-    }
-
-    for w in workers {
-        let _ = w.join();
-    }
-
-    let elapsed = start.elapsed().as_secs_f64();
-    let actual_ops = if args.duration > 0 {
-        (elapsed * (ops_per_thread * threads as u64) as f64 / args.duration.max(1) as f64) as u64
+    let workload = if args.duration > 0 {
+        Workload::For(Duration::from_secs(args.duration))
     } else {
-        num
+        Workload::Count(args.num)
     };
+
+    let key_size = args.key_size;
+    let num = args.num;
+    let (ops, found, elapsed, latencies) = run_workers(db, args, workload, move |db, rng| {
+        let idx = rng.random::<u64>() % num;
+        let key = generate_key(key_size, idx);
+        let hit = matches!(db.get(&key), Ok(Some(_)));
+        OpOutcome::Read { hit }
+    });
 
     BenchmarkResult {
         name: "readrandom".to_string(),
-        ops: actual_ops,
+        ops,
+        found,
         seconds: elapsed,
-        bytes: actual_ops * args.value_size as u64,
-        latencies: sort_latencies(&latencies),
-        read_ops: 0,
+        bytes: ops * args.value_size as u64,
+        latencies,
     }
 }
 
+/// RocksDB db_bench semantics: 1 writer, N-1 readers, duration-driven
+/// (defaults to 30s when no --duration is given).
 fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
-    let num = args.num;
-    let threads = args.threads.max(2);
-    // Match RocksDB db_bench semantics: 1 writer, N-1 readers
-    let read_threads = threads - 1;
-    let write_threads = 1;
-    let duration = if args.duration > 0 { args.duration } else { 30 };
+    let duration = if args.duration > 0 {
+        Duration::from_secs(args.duration)
+    } else {
+        Duration::from_secs(30)
+    };
 
-    let read_ops = Arc::new(AtomicU64::new(0));
-    let write_ops = Arc::new(AtomicU64::new(0));
-    let found = Arc::new(AtomicU64::new(0));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let latencies = Arc::new(Mutex::new(Vec::with_capacity(1_000_000)));
+    // RocksDB db_bench semantics: 1 writer, N-1 readers
+    let read_threads = (args.threads.max(2) - 1).max(1);
 
     let start = Instant::now();
+    let read_counters = Arc::new(RunCounters::new());
+    let write_counters = Arc::new(RunCounters::new());
+    let reservoir = Arc::new(LatencyReservoir::new());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + duration;
 
-    // Spawn readers
+    let num = args.num;
+    let key_size = args.key_size;
+    let value_size = args.value_size;
+
     let mut workers = Vec::new();
+
+    // Readers (N-1)
     for tid in 0..read_threads {
         let db = db.clone();
+        let counters = read_counters.clone();
+        let reservoir = reservoir.clone();
         let shutdown = shutdown.clone();
-        let read_ops = read_ops.clone();
-        let found = found.clone();
-        let latencies = latencies.clone();
-        let key_size = args.key_size;
         let seed = args.seed.wrapping_add(tid as u64).wrapping_add(1_000_000);
         workers.push(thread::spawn(move || {
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut local = Vec::with_capacity(100_000);
-            while !shutdown.load(Ordering::Relaxed) {
+            let mut lat = LocalLatencies::new();
+            while Instant::now() < deadline && !shutdown.load(Ordering::Relaxed) {
                 let idx = rng.random::<u64>() % num;
                 let key = generate_key(key_size, idx);
                 let op_start = Instant::now();
-                if let Ok(Some(_)) = db.get(&key) {
-                    found.fetch_add(1, Ordering::Relaxed);
-                }
-                read_ops.fetch_add(1, Ordering::Relaxed);
-                local.push(op_start.elapsed().as_micros() as u64);
-                if local.len() >= 100_000 {
-                    sample_batch(&latencies, &mut local);
+                let hit = matches!(db.get(&key), Ok(Some(_)));
+                lat.push(op_start.elapsed().as_micros() as u64);
+                counters.record(OpOutcome::Read { hit });
+                if lat.local.len() >= 100_000 {
+                    lat.flush(&reservoir);
                 }
             }
-            if !local.is_empty() {
-                sample_batch(&latencies, &mut local);
-            }
+            lat.flush(&reservoir);
         }));
     }
 
-    // Spawn writers
-    for tid in 0..write_threads {
+    // Writer (1)
+    {
         let db = db.clone();
+        let counters = write_counters.clone();
         let shutdown = shutdown.clone();
-        let write_ops = write_ops.clone();
-        let key_size = args.key_size;
-        let value_size = args.value_size;
-        let seed = args.seed.wrapping_add(tid as u64).wrapping_add(2_000_000);
+        let seed = args.seed.wrapping_add(2_000_000);
         workers.push(thread::spawn(move || {
             let mut rng = StdRng::seed_from_u64(seed);
-            while !shutdown.load(Ordering::Relaxed) {
+            while Instant::now() < deadline && !shutdown.load(Ordering::Relaxed) {
                 let idx = rng.random::<u64>() % num;
                 let key = generate_key(key_size, idx);
                 let value = generate_value(value_size, rng.random::<u64>());
                 let _ = db.put(&key, &value);
-                write_ops.fetch_add(1, Ordering::Relaxed);
+                counters.record(OpOutcome::Write);
             }
         }));
     }
 
-    thread::sleep(Duration::from_secs(duration));
-    shutdown.store(true, Ordering::Relaxed);
-
     for w in workers {
         let _ = w.join();
     }
 
     let elapsed = start.elapsed().as_secs_f64();
-    let total_ops = read_ops.load(Ordering::Relaxed) + write_ops.load(Ordering::Relaxed);
+    let read_ops = read_counters.ops.load(Ordering::Relaxed);
+    let found = read_counters.found.load(Ordering::Relaxed);
+    let write_ops = write_counters.ops.load(Ordering::Relaxed);
 
     BenchmarkResult {
         name: "readwhilewriting".to_string(),
-        ops: total_ops,
+        ops: read_ops,
+        found,
         seconds: elapsed,
-        bytes: write_ops.load(Ordering::Relaxed) * args.value_size as u64,
-        latencies: sort_latencies(&latencies),
-        read_ops: read_ops.load(Ordering::Relaxed),
+        bytes: write_ops * args.value_size as u64,
+        latencies: Arc::try_unwrap(reservoir)
+            .map(|r| r.sorted())
+            .unwrap_or_else(|_| Vec::new()),
     }
 }
 
 fn run_seekrandom(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
-    let num = args.num;
-    let threads = args.threads.max(1);
-    let ops_per_thread = num / threads as u64;
-    let duration = args.duration;
-    let latencies = Arc::new(Mutex::new(Vec::with_capacity(1_000_000)));
-    let start = Instant::now();
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let workers: Vec<_> = (0..threads)
-        .map(|tid| {
-            let db = db.clone();
-            let shutdown = shutdown.clone();
-            let latencies = latencies.clone();
-            let key_size = args.key_size;
-            let seed = args.seed.wrapping_add(tid as u64);
-            thread::spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed);
-                let mut local = Vec::with_capacity(100_000);
-                for _ in 0..ops_per_thread {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = rng.random::<u64>() % num;
-                    let key = generate_key(key_size, idx);
-                    let op_start = Instant::now();
-                    let _count = db
-                        .scan(Bound::Included(&key), Bound::Unbounded)
-                        .unwrap()
-                        .take(10)
-                        .count();
-                    local.push(op_start.elapsed().as_micros() as u64);
-                    if local.len() >= 100_000 {
-                        sample_batch(&latencies, &mut local);
-                    }
-                }
-                if !local.is_empty() {
-                    sample_batch(&latencies, &mut local);
-                }
-            })
-        })
-        .collect();
-
-    if duration > 0 {
-        thread::sleep(Duration::from_secs(duration));
-        shutdown.store(true, Ordering::Relaxed);
-    }
-
-    for w in workers {
-        let _ = w.join();
-    }
-
-    let elapsed = start.elapsed().as_secs_f64();
-    let actual_ops = if duration > 0 {
-        (elapsed * (ops_per_thread * threads as u64) as f64 / duration.max(1) as f64) as u64
+    let workload = if args.duration > 0 {
+        Workload::For(Duration::from_secs(args.duration))
     } else {
-        num
+        Workload::Count(args.num)
     };
+
+    let key_size = args.key_size;
+    let num = args.num;
+    let (ops, _found, elapsed, latencies) = run_workers(db, args, workload, move |db, rng| {
+        let idx = rng.random::<u64>() % num;
+        let key = generate_key(key_size, idx);
+        let _count = db
+            .scan(Bound::Included(&key), Bound::Unbounded)
+            .unwrap()
+            .take(10)
+            .count();
+        OpOutcome::Read { hit: false }
+    });
 
     BenchmarkResult {
         name: "seekrandom".to_string(),
-        ops: actual_ops,
+        ops,
+        found: 0,
         seconds: elapsed,
-        bytes: actual_ops * args.value_size as u64,
-        latencies: sort_latencies(&latencies),
-        read_ops: 0,
+        bytes: ops * args.value_size as u64,
+        latencies,
     }
 }
 
@@ -713,7 +732,7 @@ fn run_stats(db: &Arc<Db>) {
     if let Some(m) = db.wal_metrics() {
         println!("\n=== WAL Metrics ===");
         println!(
-            "Appends: {}  Groups: {}  Fsycns: {}",
+            "Appends: {}  Groups: {}  Fsyncs: {}",
             m.appends, m.groups, m.fsyncs
         );
         println!(
@@ -749,6 +768,21 @@ fn run_stats(db: &Arc<Db>) {
             read_amp.ln_segments_checked as f64 / read_amp.total_gets as f64
         );
     }
+
+    let stalls = db.stall_stats();
+    println!("\n=== Write Stalls ===");
+    println!(
+        "L0-stop gate: {} events, {:.1} ms total, {} writers blocked",
+        stalls.l0_stop_events,
+        stalls.l0_stop_ns_total as f64 / 1_000_000.0,
+        stalls.l0_stop_writers
+    );
+    println!(
+        "Frozen-capacity gate: {} events, {:.1} ms total, {} writers blocked",
+        stalls.frozen_events,
+        stalls.frozen_ns_total as f64 / 1_000_000.0,
+        stalls.frozen_writers
+    );
     println!();
 }
 
@@ -768,14 +802,15 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
     };
     let start = Instant::now();
     loop {
-        if let Ok(stats) = db.compaction_stats() {
-            if stats.queued_jobs == 0 && stats.in_progress_jobs == 0 {
-                println!(
-                    "Compactions finished in {:.1}s",
-                    start.elapsed().as_secs_f64()
-                );
-                return;
-            }
+        if let Ok(stats) = db.compaction_stats()
+            && stats.queued_jobs == 0
+            && stats.in_progress_jobs == 0
+        {
+            println!(
+                "Compactions finished in {:.1}s",
+                start.elapsed().as_secs_f64()
+            );
+            return;
         }
         if start.elapsed().as_secs() >= timeout {
             println!("Timeout waiting for compactions");
@@ -788,8 +823,8 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
 fn run_benchmark(bench_name: &str, db: &Arc<Db>, args: &Args) -> Option<BenchmarkResult> {
     match bench_name {
         | "fillseq" => Some(run_fillseq(db, args)),
-        | "fillrandom" => Some(run_fillrandom(db, args)),
-        | "overwrite" => Some(run_overwrite(db, args)),
+        | "fillrandom" => Some(run_fillrandom(db, args, "fillrandom")),
+        | "overwrite" => Some(run_fillrandom(db, args, "overwrite")),
         | "readrandom" => Some(run_readrandom(db, args)),
         | "readwhilewriting" => Some(run_readwhilewriting(db, args)),
         | "seekrandom" => Some(run_seekrandom(db, args)),
@@ -831,21 +866,22 @@ fn write_report(report_file: &str, results: &[BenchmarkResult], args: &Args) {
     .unwrap();
     writeln!(
         file,
-        "# ops_sec\tmb_sec\tmicros_op\tp50\tp99\tp99.9\tp99.99\ttest"
+        "# ops_sec\tfound\tmb_sec\tmicros_op\tp50\tp99\tp99.9\tp99.99\ttest"
     )
     .unwrap();
 
     for r in results {
         writeln!(
             file,
-            "{:.0}\t{:.1}\t{:.3}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}",
+            "{:.0}\t{}\t{:.1}\t{:.3}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}",
             r.ops_per_sec(),
+            r.found,
             r.mb_per_sec(),
             r.micros_per_op(),
-            r.p50(),
-            r.p99(),
-            r.p999(),
-            r.p9999(),
+            r.percentile(0.50),
+            r.percentile(0.99),
+            r.percentile(0.999),
+            r.percentile(0.9999),
             r.name
         )
         .unwrap();
@@ -876,6 +912,7 @@ fn main() {
 
     println!("CesiumDB Benchmark");
     println!("DB: {}", args.db);
+    println!("WAL mode: {}", args.wal_mode);
     println!(
         "Keys: {}  Key size: {}  Value size: {}",
         args.num, args.key_size, args.value_size
@@ -899,8 +936,5 @@ fn main() {
         println!("Report written to: {}", report_file);
     }
 
-    // Clean up if not using existing DB
-    if !args.use_existing_db {
-        let _ = db.close();
-    }
+    let _ = db.close();
 }

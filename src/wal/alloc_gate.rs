@@ -13,15 +13,14 @@ mod alloc_tests {
     //! allocate per operation.
 
     use std::{
-        alloc::{
-            GlobalAlloc,
-            Layout,
-            System,
-        },
         sync::Arc,
         time::Duration,
     };
 
+    use crate::count_alloc::{
+        reset,
+        thread_count,
+    };
     use crate::wal::{
         WalManager,
         WalOptions,
@@ -40,40 +39,6 @@ mod alloc_tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
-
-    struct Counting;
-
-    thread_local! {
-        /// per-thread: the gate counts only ITS OWN thread's allocations,
-        /// immune to allocation noise from other concurrently running tests
-        static THREAD_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    fn thread_allocs() -> usize {
-        THREAD_ALLOCS.with(|c| c.get())
-    }
-
-    fn thread_reset() {
-        THREAD_ALLOCS.with(|c| c.set(0));
-    }
-
-
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            THREAD_ALLOCS.with(|c| c.set(c.get() + 1));
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            THREAD_ALLOCS.with(|c| c.set(c.get() + 1));
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    #[global_allocator]
-    static A: Counting = Counting;
 
     fn opts(mode: WalSyncMode) -> WalOptions {
         WalOptions {
@@ -126,7 +91,7 @@ mod alloc_tests {
             )
             .unwrap();
         }
-        thread_reset();
+        reset();
 
         // pre-build keys/values BEFORE counting so the census measures only
         // the append path
@@ -141,12 +106,12 @@ mod alloc_tests {
             )]);
         }
 
-        thread_reset();
+        reset();
         for ops in &batches {
             wal.append(0, ops).unwrap();
         }
 
-        let total = thread_allocs();
+        let total = thread_count();
         assert!(
             total <= n as usize / 20,
             "append path allocated {total} times across {n} ops ({:.3}/op)",

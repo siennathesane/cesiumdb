@@ -130,6 +130,13 @@ mod tests {
             wal.shutdown_and_join();
 
             let (files, stats) = wal_recover(&RealWalIo, &dir, 0).unwrap();
+            for f in &files {
+                eprintln!(
+                    "ROTDBG file id={} batches={}",
+                    f.memtable_id,
+                    f.batches.len()
+                );
+            }
             let gen0 = files
                 .iter()
                 .find(|f| f.memtable_id == 0)
@@ -380,7 +387,10 @@ mod tests {
             assert_eq!(o.sync_mode, WalSyncMode::Group);
             assert_eq!(o.fsync_interval, Duration::from_millis(100));
             assert_eq!(o.segment_size, 64 * 1024 * 1024);
-            assert_eq!(o.buffer_bytes, 8 * 1024 * 1024);
+            // raised from 8 MiB 2026-09-27: at fill load the old cap filled
+            // in ~30ms and every overflow parked writers for up to a 100ms
+            // wake tick — the dominant process-tier write-tail component
+            assert_eq!(o.buffer_bytes, 64 * 1024 * 1024);
         }
 
         #[test]
@@ -919,9 +929,16 @@ mod tests {
             for t in 0..4u64 {
                 let w = Arc::clone(&wal);
                 handles.push(std::thread::spawn(move || {
-                    for i in 0..200u64 {
-                        w.append(0, &[put(0, u128::from(t * 1000 + i), b"key", b"value")])
+                    // Sustained load: keep appending well past several fsync
+                    // intervals. A fixed small count finishes inside one
+                    // interval on a fast machine and observes zero fsyncs —
+                    // a correct measurement of an undersustained load.
+                    let deadline = std::time::Instant::now() + Duration::from_millis(120);
+                    let mut i = 0u64;
+                    while std::time::Instant::now() < deadline {
+                        w.append(0, &[put(0, u128::from(t * 1_000_000 + i), b"key", b"value")])
                             .unwrap();
+                        i += 1;
                     }
                 }));
             }
