@@ -8,9 +8,12 @@
 
 use std::{
     cmp::Ordering,
+    ops::Bound,
     sync::Arc,
 };
 
+use crate::keypair::{KeyBytes, ValueBytes};
+use crate::scan::OwnedSegmentIterator;
 use crate::segment::Segment;
 
 /// Compaction strategy for a level
@@ -353,6 +356,47 @@ impl Level {
         })
     }
 
+    /// [`Self::find_segment_for_key_binary`] returning the segment itself:
+    /// `key_ranges` and `segments` are permuted in lockstep
+    /// ([`Self::sort_key_ranges`]), so the range index is the segment index
+    /// and the point-read path needs no by-id re-scan.
+    pub fn find_segment_for_key(&self, key: &[u8]) -> Option<&Arc<Segment>> {
+        if self.key_ranges.is_empty() {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.key_ranges.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let start_prefix =
+                &self.key_ranges[mid].start[..self.key_ranges[mid].start.len().saturating_sub(16)];
+            if start_prefix <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let idx = lo.saturating_sub(1);
+        let range = self.key_ranges.get(idx)?;
+        let start_prefix = &range.start[..range.start.len().saturating_sub(16)];
+        let end_prefix = &range.end[..range.end.len().saturating_sub(16)];
+        if key >= start_prefix && key <= end_prefix {
+            // Fast path: index parity (sort_run keeps both arrays parallel).
+            // The arrays are paired by segment id, so verify and fall back to
+            // a by-id scan if a mutator ever let them drift.
+            if let Some(segment) = self.segments.get(idx) {
+                if segment.id() == range.segment_id {
+                    return Some(segment);
+                }
+            }
+            self.segments
+                .iter()
+                .find(|s| s.id() == range.segment_id)
+        } else {
+            None
+        }
+    }
+
     /// Finds all segments that overlap with the given key range
     pub fn find_overlapping_segments(&self, start: &[u8], end: &[u8]) -> Vec<u64> {
         let query_range = KeyRange::new(start.to_vec(), end.to_vec(), 0);
@@ -367,6 +411,140 @@ impl Level {
     /// Calculates the compaction score for this level
     pub fn score(&self) -> f64 {
         self.stats.score(self.max_size, &self.strategy)
+    }
+
+    /// Scans this level over `lower..upper`, opening only the segments the
+    /// scan can actually reach: it binary-searches the segment that can hold
+    /// `lower`, then chains segment iterators forward as the scan crosses
+    /// segment boundaries, constructing each segment's iterator lazily on
+    /// arrival. A short scan (a seek plus a few nexts) therefore touches one
+    /// segment instead of every segment in the level.
+    ///
+    /// Only valid for levels whose ranges are disjoint and sorted
+    /// (`!strategy.allows_overlaps()`); overlap-allowed levels must open
+    /// every segment.
+    pub fn scan(&self, lower: Bound<KeyBytes>, upper: Bound<KeyBytes>) -> LevelScanIterator {
+        let start = match &lower {
+            | Bound::Unbounded => 0,
+            | Bound::Included(key) | Bound::Excluded(key) => {
+                scan_start_index(&self.key_ranges, &user_prefix_probe(key))
+            },
+        }
+        .min(self.segments.len());
+        // Clone only the tail the scan can reach — a seek into a level's
+        // later segments must not refcount (or deep-clone the ranges of)
+        // every segment before it.
+        LevelScanIterator {
+            segments: self.segments[start..].to_vec().into_iter(),
+            ranges: self.key_ranges[start..].to_vec().into_iter(),
+            upper,
+            first_lower: lower,
+            at_first_segment: true,
+            current: None,
+        }
+    }
+}
+
+/// `[ns:8 LE][user_key]` — the form a level's range bounds compare against
+/// once their 16-byte inv_ts suffix is stripped.
+fn user_prefix_probe(key: &KeyBytes) -> smallvec::SmallVec<[u8; 64]> {
+    let mut probe = smallvec::SmallVec::with_capacity(8 + key.key().len());
+    probe.extend_from_slice(&key.ns().to_le_bytes());
+    probe.extend_from_slice(key.key().as_ref());
+    probe
+}
+
+/// First range index that can hold keys >= `probe`: the range containing it,
+/// or — when the probe falls in a gap between ranges — the first range
+/// entirely above it. Returns `ranges.len()` when the probe is past every
+/// range. A probe below the first range returns 0 (the segment iterator
+/// applies the bound).
+fn scan_start_index(ranges: &[KeyRange], probe: &[u8]) -> usize {
+    let mut lo = 0usize;
+    let mut hi = ranges.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let start_prefix = &ranges[mid].start[..ranges[mid].start.len().saturating_sub(16)];
+        if start_prefix <= probe {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > 0 {
+        let range = &ranges[lo - 1];
+        let start_prefix = &range.start[..range.start.len().saturating_sub(16)];
+        let end_prefix = &range.end[..range.end.len().saturating_sub(16)];
+        if probe >= start_prefix && probe <= end_prefix {
+            return lo - 1;
+        }
+    }
+    lo
+}
+
+/// Chained scan over one non-overlapping level; see [`Level::scan`].
+pub struct LevelScanIterator {
+    /// Segments from the start index on, in key order (ranges stays parallel).
+    segments: std::vec::IntoIter<Arc<Segment>>,
+    ranges: std::vec::IntoIter<KeyRange>,
+    upper: Bound<KeyBytes>,
+    /// Lower bound for the FIRST segment only; later segments start at their
+    /// own minimum — ranges are disjoint and sorted, so nothing already
+    /// emitted can recur.
+    first_lower: Bound<KeyBytes>,
+    at_first_segment: bool,
+    current: Option<OwnedSegmentIterator>,
+}
+
+impl Iterator for LevelScanIterator {
+    type Item = (KeyBytes, ValueBytes);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.current.as_mut().and_then(Iterator::next) {
+                return Some(item);
+            }
+            let (segment, range) = loop {
+                match (self.segments.next(), self.ranges.next()) {
+                    | (Some(segment), Some(range)) => {
+                        // A level whose next segment starts past `upper`
+                        // ends the scan — no point constructing its iterator.
+                        if self.starts_past_upper(&range) {
+                            return None;
+                        }
+                        break (segment, range);
+                    },
+                    | _ => return None,
+                }
+            };
+            let _ = range;
+            let lower = if self.at_first_segment {
+                self.at_first_segment = false;
+                self.first_lower.clone()
+            } else {
+                Bound::Unbounded
+            };
+            // A failed per-segment construction ends the level scan — the
+            // same semantics as a segment iterator stopping on a read error.
+            match segment.scan(lower, self.upper.clone()) {
+                | Ok(iter) => self.current = Some(iter),
+                | Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl LevelScanIterator {
+    /// True when the segment's range starts after the scan's upper bound.
+    fn starts_past_upper(&self, range: &KeyRange) -> bool {
+        match &self.upper {
+            | Bound::Unbounded => false,
+            | Bound::Included(key) | Bound::Excluded(key) => {
+                let probe = user_prefix_probe(key);
+                let start_prefix = &range.start[..range.start.len().saturating_sub(16)];
+                start_prefix > &probe[..]
+            },
+        }
     }
 }
 
@@ -542,6 +720,170 @@ impl VersionSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use bytes::Bytes;
+    use tempfile::tempdir;
+
+    use crate::compact::flush_memtable;
+    use crate::hlc::{
+        HLC,
+        HybridLogicalClock,
+    };
+    use crate::keypair::{DEFAULT_NS, ValueBytes};
+    use crate::memtable::Memtable;
+
+    /// Builds a leveled level with `segments_count` segments of
+    /// `keys_per_segment` keys each, with a 10-key gap between segments
+    /// (segment i covers `key-{i*20}` .. `key-{i*20+9}`). Returns the
+    /// tempdir guard holding the segment files and the level.
+    fn build_level(
+        segments_count: usize,
+        keys_per_segment: usize,
+    ) -> (tempfile::TempDir, Level) {
+        let dir = tempdir().unwrap();
+        let mut level = Level::new(
+            1,
+            CompactionStrategy::default_leveled(),
+            u64::MAX,
+            64 * 1024 * 1024,
+        );
+        let clock = HybridLogicalClock::new();
+        for seg in 0..segments_count {
+            let memtable = Arc::new(Memtable::new(seg as u64 + 1, 4 * 1024 * 1024));
+            for i in 0..keys_per_segment {
+                let name = format!("key-{:03}", seg * 20 + i);
+                memtable
+                    .put(
+                        KeyBytes::new(DEFAULT_NS, Bytes::from(name.clone()), clock.time()),
+                        ValueBytes::new(DEFAULT_NS, Bytes::from(format!("v-{name}"))),
+                    )
+                    .unwrap();
+            }
+            memtable.freeze();
+            let (segment, min_key, max_key) = flush_memtable(
+                memtable,
+                dir.path().join(format!("seg-{seg}")),
+                seg as u64 + 1,
+            )
+            .unwrap();
+            level.add_segment(
+                segment,
+                KeyRange::new(min_key, max_key, seg as u64 + 1),
+            );
+        }
+        (dir, level)
+    }
+
+    /// Collects the user keys (`key-NNN`) yielded by a level scan.
+    fn scan_keys(level: &Level, lower: Bound<&str>, upper: Bound<&str>) -> Vec<String> {
+        let to_kb = |s: &str, ts: u128| KeyBytes::new(DEFAULT_NS, Bytes::from(s.to_string()), ts);
+        let lower_b = match lower {
+            | Bound::Included(s) => Bound::Included(to_kb(s, u128::MAX)),
+            | Bound::Excluded(s) => Bound::Excluded(to_kb(s, u128::MAX)),
+            | Bound::Unbounded => Bound::Included(to_kb("", u128::MAX)),
+        };
+        let upper_b = match upper {
+            | Bound::Included(s) => Bound::Included(to_kb(s, 0)),
+            | Bound::Excluded(s) => Bound::Excluded(to_kb(s, u128::MAX)),
+            | Bound::Unbounded => Bound::Unbounded,
+        };
+        level
+            .scan(lower_b, upper_b)
+            .map(|(k, _)| String::from_utf8_lossy(k.key().as_ref()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn level_scan_walks_whole_level() {
+        let (_dir, level) = build_level(3, 10);
+        let keys = scan_keys(&level, Bound::Unbounded, Bound::Unbounded);
+        let expected: Vec<String> = (0..3)
+            .flat_map(|seg| (0..10).map(move |i| format!("key-{:03}", seg * 20 + i)))
+            .collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn level_scan_crosses_segment_boundary() {
+        let (_dir, level) = build_level(3, 10);
+        // key-025 is inside segment 2; the scan must continue into segment 3.
+        let keys = scan_keys(&level, Bound::Included("key-025"), Bound::Unbounded);
+        let expected: Vec<String> = (25..30)
+            .chain(40..50)
+            .map(|i| format!("key-{i:03}"))
+            .collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn level_scan_starts_in_gap_between_segments() {
+        let (_dir, level) = build_level(3, 10);
+        // key-015 sits in the gap between segment 1 ([000..009]) and
+        // segment 2 ([020..029]): the scan must start at segment 2, skipping
+        // segment 1 without opening it into the result.
+        let keys = scan_keys(&level, Bound::Included("key-015"), Bound::Included("key-025"));
+        let expected: Vec<String> = (20..=25).map(|i| format!("key-{i:03}")).collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn level_scan_lower_below_all_starts_at_first_segment() {
+        let (_dir, level) = build_level(3, 10);
+        let keys = scan_keys(&level, Bound::Included("key-004"), Bound::Included("key-006"));
+        assert_eq!(keys, vec!["key-004", "key-005", "key-006"]);
+    }
+
+    #[test]
+    fn level_scan_lower_above_all_is_empty() {
+        let (_dir, level) = build_level(3, 10);
+        let keys = scan_keys(&level, Bound::Included("key-099"), Bound::Unbounded);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn level_scan_upper_inside_segment_stops() {
+        let (_dir, level) = build_level(3, 10);
+        let keys = scan_keys(&level, Bound::Unbounded, Bound::Included("key-022"));
+        let expected: Vec<String> = (0..=9).chain(20..=22).map(|i| format!("key-{i:03}")).collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn level_scan_excluded_upper_omits_bound() {
+        let (_dir, level) = build_level(3, 10);
+        let keys = scan_keys(&level, Bound::Unbounded, Bound::Excluded("key-022"));
+        let expected: Vec<String> = (0..=9).chain(20..=21).map(|i| format!("key-{i:03}")).collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn level_scan_empty_level_is_empty() {
+        let (_dir, level) = build_level(0, 10);
+        let keys = scan_keys(&level, Bound::Unbounded, Bound::Unbounded);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn scan_start_index_finds_containing_gap_and_end() {
+        // Ranges [a..c], [m..p] in serialized form [ns:8][user][inv_ts:16]:
+        // probe inside a range, in the gap, below all, above all.
+        fn ser(user: u8) -> Vec<u8> {
+            let mut v = vec![0u8; 8]; // ns = 0 LE
+            v.push(user);
+            v.extend_from_slice(&[0u8; 16]);
+            v
+        }
+        let ranges = vec![
+            KeyRange::new(ser(b'a'), ser(b'c'), 1),
+            KeyRange::new(ser(b'm'), ser(b'p'), 2),
+        ];
+        assert_eq!(scan_start_index(&ranges, &ser(b'0')), 0); // below all
+        assert_eq!(scan_start_index(&ranges, &ser(b'a')), 0);
+        assert_eq!(scan_start_index(&ranges, &ser(b'b')), 0);
+        assert_eq!(scan_start_index(&ranges, &ser(b'k')), 1); // gap → next range
+        assert_eq!(scan_start_index(&ranges, &ser(b'n')), 1);
+        assert_eq!(scan_start_index(&ranges, &ser(b'r')), 2); // past all
+    }
 
     #[test]
     fn test_key_range_contains() {

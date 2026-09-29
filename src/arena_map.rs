@@ -433,6 +433,7 @@ impl ArenaMap {
         key.write_serialized(key_region);
         val.write_serialized(val_region);
 
+
         let node_key = self.key_slice(idx);
         let (mut preds, mut succs) = self.seek_preds(node_key);
         for level in 0..height {

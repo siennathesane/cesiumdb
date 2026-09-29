@@ -570,7 +570,7 @@ impl CompactionExecutor {
         &self,
         l0_segments: &[Arc<crate::segment::Segment>],
         l1_segments: &[Arc<crate::segment::Segment>],
-        _l1_level: u8,
+        output_level: u8,
         start: &[u8],
         end: &[u8],
         is_last: bool,
@@ -578,19 +578,20 @@ impl CompactionExecutor {
         output_target_size: u64,
     ) -> Result<SliceOutputs, ExecutorError> {
         let range = crate::levels::KeyRange::new(start.to_vec(), end.to_vec(), segment_id);
-        // construct directly: the slice range bounds the merge; total_size is
-        // not needed for slice execution
+        // construct directly: the slice range bounds the merge; total_size
+        // feeds the slice's bytes_read accounting — whole-segment size, same
+        // basis the plain path reports for a full compaction.
         let input = CompactionInput {
             level: 0,
             segments: l0_segments.to_vec(),
             key_range: range.clone(),
-            total_size: 0,
+            total_size: l0_segments.iter().map(|s| s.size_in_bytes()).sum(),
         };
         let next = CompactionInput {
-            level: 1,
+            level: output_level,
             segments: l1_segments.to_vec(),
             key_range: range.clone(),
-            total_size: 0,
+            total_size: l1_segments.iter().map(|s| s.size_in_bytes()).sum(),
         };
         let subjob = SubcompactionJob {
             parent_id: 0,
@@ -599,7 +600,7 @@ impl CompactionExecutor {
             key_range: range,
             input,
             next_level_input: Some(next),
-            output: CompactionOutput::new(1, output_target_size),
+            output: CompactionOutput::new(output_level, output_target_size),
         };
         let mut all_inputs = subjob.input.segments.clone();
         if let Some(ref next_level) = subjob.next_level_input {
@@ -883,6 +884,17 @@ impl CompactionExecutor {
                 }
             }
         });
+
+        // Engine-level I/O accounting, keyed by this job's levels. Both the
+        // plain execute path and session installs funnel through here, so
+        // this is the one place every installed compaction is counted.
+        crate::stats::record_compaction(
+            job.input.level,
+            job.output.level,
+            result.bytes_read,
+            result.bytes_written,
+        );
+
 
         // Mark input segments for deletion (merge compactions only)
         // Trivial moves reuse the same segments in a different level,

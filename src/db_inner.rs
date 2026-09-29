@@ -61,8 +61,9 @@ pub(crate) struct DbInner {
     /// Updated whenever `new_memtable()` is called under state lock.
     pub(crate) curr_memtable: RwLock<Arc<Memtable>>,
     /// Cached frozen-memtables Arc to avoid state lock on the read path.
-    /// Points to the same `Mutex<Vec<Arc<Memtable>>>` held by `DbStorageState`.
-    pub(crate) frozen_memtables: Arc<Mutex<Vec<Arc<Memtable>>>>,
+    /// Points to the same `RwLock<Vec<Arc<Memtable>>>` held by `DbStorageState`.
+    /// Readers take the shared side; only flusher push/drain takes write.
+    pub(crate) frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
     /// Version manager for checking L0 size without state lock
     pub(crate) version_manager: Arc<VersionManager>,
     /// Warm thread pool for parallel LSM reads across levels
@@ -89,13 +90,23 @@ const L0_PARALLEL_THRESHOLD: usize = 10;
 
 impl DbInner {
     pub(crate) fn get(&self, key: KeyBytes) -> Result<Option<ValueBytes>, CesiumError> {
+        self.get_borrowed(key.ns(), key.key().as_ref())
+    }
+
+    /// Point lookup with a borrowed user key: no owned `Bytes` is built for
+    /// the query itself (the returned value still carries its own bytes).
+    pub(crate) fn get_borrowed(
+        &self,
+        ns: u64,
+        user_key: &[u8],
+    ) -> Result<Option<ValueBytes>, CesiumError> {
         // Track that we did a get (for read amplification instrumentation)
         self.total_gets.fetch_add(1, Ordering::Relaxed);
 
         // 1. Check current memtable (hottest data) without state lock
         {
             let mtable = self.curr_memtable.read().clone();
-            if let Some(val) = mtable.get(&key) {
+            if let Some(val) = mtable.get_borrowed(ns, user_key) {
                 // Return None for tombstones
                 if val.is_tombstone() {
                     return Ok(None);
@@ -104,11 +115,13 @@ impl DbInner {
             }
         }
 
-        // 2. Check frozen memtables (newest to oldest) without state lock
+        // 2. Check frozen memtables (newest to oldest) without state lock.
+        // Shared read guard: point reads only iterate — the flusher's brief
+        // push/drain takes the write side.
         {
-            let frozen = self.frozen_memtables.lock();
+            let frozen = self.frozen_memtables.read();
             for memtable in frozen.iter().rev() {
-                if let Some(val) = memtable.get(&key) {
+                if let Some(val) = memtable.get_borrowed(ns, user_key) {
                     if val.is_tombstone() {
                         return Ok(None);
                     }
@@ -129,9 +142,9 @@ impl DbInner {
             // Prepare key without timestamp for bloom filter checks.
             // Use SmallVec to avoid heap allocation for typical key sizes.
             let mut key_for_bloom =
-                smallvec::SmallVec::<[u8; 64]>::with_capacity(8 + key.as_bytes().len());
-            key_for_bloom.extend_from_slice(&key.ns().to_le_bytes());
-            key_for_bloom.extend_from_slice(&key.as_bytes());
+                smallvec::SmallVec::<[u8; 64]>::with_capacity(8 + user_key.len());
+            key_for_bloom.extend_from_slice(&ns.to_le_bytes());
+            key_for_bloom.extend_from_slice(user_key);
 
             // Check L0 segments in reverse chronological order (newest first).
             // A bloom-miss probe is ~100ns, while dispatching into the read
@@ -199,21 +212,21 @@ impl DbInner {
                         }
                     }
                 } else {
-                    if let Some(segment_id) = level.find_segment_for_key_binary(&key_for_bloom) {
-                        if let Some(segment) = level.segments.iter().find(|s| s.id() == segment_id)
-                        {
-                            self.ln_reads.fetch_add(1, Ordering::Relaxed);
-                            match segment.get(&key_for_bloom) {
-                                | Ok(Some(val_bytes)) => {
-                                    let val = ValueBytes::deserialize(val_bytes);
-                                    if val.is_tombstone() {
-                                        return Ok(None);
-                                    }
-                                    return Ok(Some(val));
-                                },
-                                | Ok(None) => {},
-                                | Err(e) => return Err(CesiumError::SegmentError(e)),
-                            }
+                    // key_ranges and segments are permuted in lockstep, so
+                    // the range search lands on the segment directly — no
+                    // by-id re-scan of the level.
+                    if let Some(segment) = level.find_segment_for_key(&key_for_bloom) {
+                        self.ln_reads.fetch_add(1, Ordering::Relaxed);
+                        match segment.get(&key_for_bloom) {
+                            | Ok(Some(val_bytes)) => {
+                                let val = ValueBytes::deserialize(val_bytes);
+                                if val.is_tombstone() {
+                                    return Ok(None);
+                                }
+                                return Ok(Some(val));
+                            },
+                            | Ok(None) => {},
+                            | Err(e) => return Err(CesiumError::SegmentError(e)),
                         }
                     }
                 }
@@ -286,7 +299,7 @@ impl DbInner {
 
         // 2. Add frozen memtables without state lock
         {
-            let frozen = self.frozen_memtables.lock();
+            let frozen = self.frozen_memtables.read();
             for memtable in frozen.iter().rev() {
                 let iter = memtable.scan(lower_key.clone(), upper_key.clone());
                 iters.push(Box::new(iter) as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
@@ -308,13 +321,22 @@ impl DbInner {
                         as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
             }
 
-            // Add segments from L1-L7
+            // Add segments from L1-L7. Overlap-allowed levels must open every
+            // segment; leveled levels contribute one lazy chaining iterator
+            // that opens each segment only when the scan reaches it.
             for level in &version.levels {
-                for segment in &level.segments {
-                    let iter = match segment.scan(lower_key.clone(), upper_key.clone()) {
-                        | Ok(i) => i,
-                        | Err(e) => return Err(CesiumError::SegmentError(e)),
-                    };
+                if level.strategy.allows_overlaps() {
+                    for segment in &level.segments {
+                        let iter = match segment.scan(lower_key.clone(), upper_key.clone()) {
+                            | Ok(i) => i,
+                            | Err(e) => return Err(CesiumError::SegmentError(e)),
+                        };
+                        iters
+                            .push(Box::new(iter)
+                                as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
+                    }
+                } else {
+                    let iter = level.scan(lower_key.clone(), upper_key.clone());
                     iters
                         .push(Box::new(iter)
                             as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);

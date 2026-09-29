@@ -457,6 +457,7 @@ impl CompactionEngine {
     }
 
     fn worker_loop(shared: Arc<EngineShared>) {
+        crate::utils::become_background_thread();
         loop {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;

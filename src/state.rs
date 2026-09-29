@@ -50,6 +50,7 @@ use crate::{
         DEFAULT_MEMTABLE_SIZE_IN_BYTES,
         Memtable,
     },
+    sweeper::FlushSweeper,
     version::{
         VersionEdit,
         VersionManager,
@@ -113,7 +114,14 @@ impl DbStorageBuilder {
             wal_sync_mode: WalSyncMode::Group,
             wal_fsync_interval: Duration::from_millis(100),
             wal_segment_size: 64 * 1024 * 1024,
-            wal_buffer_bytes: 8 * 1024 * 1024,
+            // 256 MiB (was 8 MiB — an old default that the WalOptions
+            // default's 64 MiB raise never reached, because the DB path
+            // builds WAL options from these fields). At fill ingest the WAL
+            // produces ~47 MB/s; a flush/compaction I/O storm can stall the
+            // drain for seconds, and an 8 MiB cap overflowed in ~0.17 s,
+            // parking every writer for the drain — the dominant write tail.
+            // The pacing soft line sits at half this cap.
+            wal_buffer_bytes: 256 * 1024 * 1024,
         }
     }
 
@@ -211,7 +219,7 @@ pub const DEFAULT_NUM_LEVELS: usize = 7;
 // monotonically increasing
 pub struct DbStorageState {
     curr_memtable: RwLock<Arc<Memtable>>,
-    frozen_memtables: Arc<Mutex<Vec<Arc<Memtable>>>>,
+    frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
     /// Version manager for LSM-tree level coordination
     pub version_manager: Arc<VersionManager>,
     /// Compaction manager for background compaction
@@ -228,6 +236,9 @@ pub struct DbStorageState {
     shutdown: Arc<AtomicBool>,
     /// Background flusher thread handle
     flusher_thread: Option<thread::JoinHandle<()>>,
+    /// IO-X sweeper thread handle: owns segment-tree fsync + manifest sync +
+    /// WAL reclaim for every sealed flush (IO_LAYERING_DESIGN SM-S/SM-X)
+    sweeper_thread: Option<thread::JoinHandle<()>>,
     /// Notification channel to wake the flusher when new frozen memtables
     /// arrive
     flush_notify_tx: Option<Sender<()>>,
@@ -240,7 +251,7 @@ pub struct DbStorageState {
 
 impl DbStorageState {
     fn new(opts: DbStorageBuilder) -> Result<Self, CesiumError> {
-        let frozen_memtables = Arc::new(Mutex::new(vec![]));
+        let frozen_memtables = Arc::new(RwLock::new(vec![]));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (flush_tx, flush_rx) = bounded::<()>(1);
         let base_path = opts.base_path.map(Arc::new);
@@ -362,7 +373,7 @@ impl DbStorageState {
             // reject a full recovery mid-replay (the live memtable swaps
             // normally afterwards)
             let recovered_cap = opts.memtable_size.saturating_mul(2);
-            let mut frozen_guard = frozen_memtables.lock();
+            let mut frozen_guard = frozen_memtables.write();
             let mut live: Option<Arc<Memtable>> = None;
             let last_idx = files.len().saturating_sub(1);
             for (idx, file) in files.iter().enumerate() {
@@ -462,6 +473,7 @@ impl DbStorageState {
         };
 
         // Spawn background flusher thread if we have a base_path
+        let sweeper = Arc::new(FlushSweeper::new());
         let flusher_thread = if let Some(ref path) = base_path {
             let frozen_clone = Arc::clone(&frozen_memtables);
             let version_mgr_clone = Arc::clone(&version_manager);
@@ -471,9 +483,10 @@ impl DbStorageState {
             let path_clone = Arc::clone(path);
             let flush_rx = flush_rx.clone();
             let registry_clone = registry.clone();
-            let wal_clone = wal.clone();
+            let sweeper_clone = Arc::clone(&sweeper);
 
             Some(thread::spawn(move || {
+                crate::utils::become_background_thread();
                 Self::background_flusher(
                     frozen_clone,
                     version_mgr_clone,
@@ -483,9 +496,18 @@ impl DbStorageState {
                     path_clone,
                     flush_rx,
                     registry_clone,
-                    wal_clone,
+                    sweeper_clone,
                 );
             }))
+        } else {
+            None
+        };
+
+        // IO-X sweeper thread: drains sealed-flush jobs (tree fsync →
+        // manifest sync → WAL reclaim) off the flusher. Joins in
+        // shutdown()/Drop alongside the flusher.
+        let sweeper_thread = if base_path.is_some() {
+            Some(sweeper.spawn(manifest.clone(), wal.clone(), Arc::clone(&shutdown)))
         } else {
             None
         };
@@ -501,6 +523,7 @@ impl DbStorageState {
             base_path: base_path.clone(),
             shutdown,
             flusher_thread,
+            sweeper_thread,
             flush_notify_tx: if base_path.is_some() {
                 Some(flush_tx)
             } else {
@@ -513,7 +536,7 @@ impl DbStorageState {
 
     /// Background thread that flushes frozen memtables to disk
     fn background_flusher(
-        frozen_memtables: Arc<Mutex<Vec<Arc<Memtable>>>>,
+        frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
         version_manager: Arc<VersionManager>,
         compaction_manager: Option<Arc<Mutex<CompactionManager>>>,
         manifest: Option<Arc<Mutex<ManifestWriter>>>,
@@ -521,11 +544,11 @@ impl DbStorageState {
         base_path: Arc<PathBuf>,
         _flush_rx: Receiver<()>,
         registry: Option<Arc<SegmentRegistry>>,
-        wal: Option<Arc<WalManager>>,
+        sweeper: Arc<FlushSweeper>,
     ) {
         while !shutdown.load(Ordering::Relaxed) {
             // Check if we need to flush
-            let frozen_count = frozen_memtables.lock().len();
+            let frozen_count = frozen_memtables.read().len();
             let should_flush = frozen_count > 0;
 
             if should_flush {
@@ -533,7 +556,7 @@ impl DbStorageState {
                 // drain the queue faster when writers are outpacing the flusher.
                 loop {
                     let memtable_to_flush = {
-                        let frozen = frozen_memtables.lock();
+                        let frozen = frozen_memtables.read();
                         if frozen.is_empty() {
                             break;
                         }
@@ -548,7 +571,7 @@ impl DbStorageState {
                     // poisons compaction hull planning (slices inherit a
                     // sub-serialized bound) and point-lookup pruning. Drop it.
                     if memtable_to_flush.size() == 0 {
-                        let mut frozen = frozen_memtables.lock();
+                        let mut frozen = frozen_memtables.write();
                         if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable_to_flush) {
                             frozen.remove(0);
                         }
@@ -590,13 +613,11 @@ impl DbStorageState {
                                 // Acquire lock ONCE and hold it for all operations
                                 let mut manifest_guard = manifest_writer.lock();
                                 match manifest_guard.append_edit(&edit) {
-                                    | Ok(()) => {
-                                        // Sync manifest every 10 edits for durability
-                                        if manifest_guard.entry_count() % 10 == 0 {
-                                            let _ = manifest_guard.sync();
-                                        }
-                                        true
-                                    },
+                                    // Durability of this edit is the
+                                    // sweeper's job (manifest sync before the
+                                    // memtable's WAL generation is
+                                    // reclaimed); the flusher only buffers.
+                                    | Ok(()) => true,
                                     | Err(e) => {
                                         tracing::error!(error = ?e, "Failed to write to manifest; skipping version update for this flush");
                                         false
@@ -615,14 +636,14 @@ impl DbStorageState {
                                 version.add_to_l0(segment.clone(), key_range);
                             });
 
-                            // WAL GC: the flush is
-                            // durable — manifest edit recorded, segment
-                            // closed (msync'd). The GC helper performs the
-                            // segment/directory fsyncs and reclaims the
-                            // memtable's WAL files contiguously.
-                            if let Some(ref wal) = wal {
-                                wal.gc_after_flush(memtable_to_flush.id(), &segment_path);
-                            }
+                            // WAL GC moved behind the sweeper (SM-S): the
+                            // sealed segment is enqueued and the flusher
+                            // moves on; the sweeper fsyncs the segment tree,
+                            // syncs the manifest edit, and only then
+                            // reclaims the memtable's WAL generation — so
+                            // reclaim can never outpace the durability of
+                            // the data or its manifest reference.
+                            sweeper.enqueue(memtable_to_flush.id(), segment_path.clone());
 
                             // Register the segment with the registry for lifecycle tracking
                             if let Some(ref reg) = registry {
@@ -639,7 +660,7 @@ impl DbStorageState {
 
                             // Only remove if this memtable is still at the front
                             // (another thread may have already removed it)
-                            let mut frozen = frozen_memtables.lock();
+                            let mut frozen = frozen_memtables.write();
                             if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable_to_flush) {
                                 frozen.remove(0);
                             }
@@ -692,7 +713,7 @@ impl DbStorageState {
     /// iterate over them without holding the lock.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn frozen_memtables_for_scan(&self) -> Vec<Arc<Memtable>> {
-        self.frozen_memtables.lock().clone()
+        self.frozen_memtables.read().clone()
     }
 
     /// Searches frozen memtables for a key (newest to oldest).
@@ -703,7 +724,7 @@ impl DbStorageState {
         &self,
         key: &crate::keypair::KeyBytes,
     ) -> Option<crate::keypair::ValueBytes> {
-        let frozen = self.frozen_memtables.lock();
+        let frozen = self.frozen_memtables.read();
 
         // Search from newest (end) to oldest (front)
         for memtable in frozen.iter().rev() {
@@ -716,12 +737,12 @@ impl DbStorageState {
 
     /// Returns the number of frozen memtables
     pub fn frozen_count(&self) -> usize {
-        self.frozen_memtables.lock().len()
+        self.frozen_memtables.read().len()
     }
 
     /// Returns a clone of the frozen-memtables Arc so callers can access the
     /// queue without locking the outer `DbStorageState`.
-    pub fn frozen_memtables_arc(&self) -> Arc<Mutex<Vec<Arc<Memtable>>>> {
+    pub fn frozen_memtables_arc(&self) -> Arc<RwLock<Vec<Arc<Memtable>>>> {
         Arc::clone(&self.frozen_memtables)
     }
 
@@ -742,7 +763,7 @@ impl DbStorageState {
         // Freeze current memtable and add to frozen queue
         let frozen_memtable = self.curr_memtable.read().clone();
         frozen_memtable.freeze();
-        self.frozen_memtables.lock().push(frozen_memtable);
+        self.frozen_memtables.write().push(frozen_memtable);
 
         self.curr_memtable = new_table;
 
@@ -796,9 +817,15 @@ impl DbStorageState {
             wal.shutdown_and_join();
         }
 
-        // 3. Signal shutdown so the flusher stops, then join
+        // 3. Signal shutdown so the flusher stops, then join. The sweeper
+        // joins after it: it drains every enqueued job (tree fsync →
+        // manifest sync → WAL reclaim) before exiting, so nothing sealed
+        // is left un-attested.
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = self.flusher_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.sweeper_thread.take() {
             let _ = handle.join();
         }
 
@@ -847,7 +874,7 @@ impl DbStorageState {
 
         loop {
             let memtable = {
-                let frozen = self.frozen_memtables.lock();
+                let frozen = self.frozen_memtables.read();
                 if frozen.is_empty() {
                     break;
                 }
@@ -908,7 +935,7 @@ impl DbStorageState {
 
                     // Only remove if this memtable is still at the front
                     // (another thread may have already removed it)
-                    let mut frozen = self.frozen_memtables.lock();
+                    let mut frozen = self.frozen_memtables.write();
                     if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable) {
                         frozen.remove(0);
                     }
@@ -934,8 +961,12 @@ impl Drop for DbStorageState {
         // Signal shutdown to flusher
         self.shutdown.store(true, Ordering::Relaxed);
 
-        // Wait for flusher thread to exit
+        // Wait for flusher thread to exit, then the sweeper (it drains its
+        // queue before exiting — everything durable before exit)
         if let Some(handle) = self.flusher_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.sweeper_thread.take() {
             let _ = handle.join();
         }
 
@@ -961,7 +992,7 @@ mod tests {
     fn test_new_memtable() {
         let state = DbStorageBuilder::default().build().unwrap();
 
-        assert!(state.lock().frozen_memtables.lock().is_empty());
+        assert!(state.lock().frozen_memtables.read().is_empty());
 
         state.lock().new_memtable();
     }
@@ -980,7 +1011,7 @@ mod tests {
         assert_eq!(new_id, 1, "new memtable should have id 1");
 
         // frozen memtables should contain the old one
-        let frozen = state.lock().frozen_memtables.lock().clone();
+        let frozen = state.lock().frozen_memtables.read().clone();
         assert_eq!(frozen.len(), 1, "should have 1 frozen memtable");
         assert_eq!(frozen[0].id(), 0, "frozen memtable should have id 0");
     }
@@ -1002,7 +1033,7 @@ mod tests {
         }
 
         // verify all old memtables are frozen
-        let frozen = state.lock().frozen_memtables.lock().clone();
+        let frozen = state.lock().frozen_memtables.read().clone();
         assert_eq!(frozen.len(), NUM_SWAPS as usize);
 
         // verify frozen memtables have correct ids
@@ -1038,7 +1069,7 @@ mod tests {
         state.lock().new_memtable();
 
         // verify data is still accessible in frozen memtable
-        let frozen = state.lock().frozen_memtables.lock().clone();
+        let frozen = state.lock().frozen_memtables.read().clone();
         assert_eq!(frozen.len(), 1);
 
         let retrieved = frozen[0].get(&key);

@@ -691,6 +691,8 @@ pub fn flush_memtable(
         | Err(e) => return Err(e),
     };
 
+    crate::stats::record_flush(segment.size_in_bytes());
+
     // Return segment with min/max keys (empty vec if no keys)
     Ok((
         segment,

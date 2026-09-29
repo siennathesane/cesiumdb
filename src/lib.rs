@@ -110,6 +110,10 @@ bench_pub_mod!(segment_writer);
 pub(crate) mod simd;
 pub(crate) mod state;
 mod stats;
+pub use stats::{
+    IoStatsSnapshot,
+    io_stats_snapshot,
+};
 pub mod wal;
 bench_pub_mod!(utils);
 bench_pub_mod!(version);
@@ -121,6 +125,7 @@ pub mod telemetry;
 mod db_inner;
 mod db_options;
 mod scan;
+pub(crate) mod sweeper;
 
 // Re-export types that appear in public API signatures so consumers don't
 // need to reach into internal modules.
@@ -351,6 +356,14 @@ impl Db {
     /// - Current sequence number
     pub fn version_stats(&self) -> VersionStats {
         self.inner.version_stats()
+    }
+
+    /// Snapshot of cumulative engine I/O: flush bytes and per-level
+    /// compaction bytes read/written. Combined with the WAL byte counter
+    /// this yields write amplification: total bytes written to storage
+    /// per byte of user data.
+    pub fn io_stats(&self) -> crate::stats::IoStatsSnapshot {
+        crate::stats::io_stats_snapshot()
     }
 
     /// Returns read amplification statistics.

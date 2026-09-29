@@ -683,6 +683,25 @@ fn read_fragment(file: &[u8], offset: usize) -> Frag<'_> {
         // a header that doesn't fit is a torn tail
         return Frag::Bad;
     }
+    // Block-tail padding: the writer zero-pads whenever the next fragment
+    // cannot fit (block_rest <= header size), and such a pad can be SHORTER
+    // than a fragment header — reading header fields here would pick up the
+    // next real fragment's crc/len bytes and misread them as a huge len
+    // (measured: a 4-byte pad made every later record unreplayable). The
+    // writer never starts a fragment this close to a block end, so a
+    // position with block_rest <= header size is padding by construction:
+    // all zeros → skip to the block end, anything else → torn.
+    let rel = offset - FILE_HEADER_SIZE;
+    let block_rest = BLOCK_SIZE - (rel % BLOCK_SIZE);
+    if block_rest <= FRAGMENT_HEADER_SIZE {
+        let pad = &file[offset..(offset + block_rest).min(file.len())];
+        if pad.iter().all(|&b| b == 0) {
+            return Frag::Padding {
+                next_offset: offset + block_rest,
+            };
+        }
+        return Frag::Bad;
+    }
     let crc = u32::from_le_bytes(file[offset..offset + 4].try_into().expect("4 bytes"));
     let len =
         u16::from_le_bytes(file[offset + 4..offset + 6].try_into().expect("2 bytes")) as usize;
@@ -691,8 +710,6 @@ fn read_fragment(file: &[u8], offset: usize) -> Frag<'_> {
         // zero-padded block tail: legal padding is all zeros. Block
         // boundaries are relative to the end of the file header (the 48-byte
         // header shifts the grid, matching the writer).
-        let rel = offset - FILE_HEADER_SIZE;
-        let block_rest = BLOCK_SIZE - (rel % BLOCK_SIZE);
         let pad = &file[offset..(offset + block_rest).min(file.len())];
         if pad.iter().all(|&b| b == 0) {
             return Frag::Padding {

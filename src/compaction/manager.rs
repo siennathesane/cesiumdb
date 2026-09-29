@@ -176,6 +176,7 @@ impl CompactionManager {
 
         let slowdown_handle = Arc::clone(&self.slowdown_us);
         let handle = thread::spawn(move || {
+            crate::utils::become_background_thread();
             Self::coordinator_loop(
                 engine.runway_handle(),
                 scheduler,
@@ -327,14 +328,17 @@ impl CompactionManager {
             .cloned()
             .collect();
 
-        // L1 ranges for the segments the scheduler attached to this job
+        // Ranges for the segments the scheduler attached to this job at the
+        // target level. levels[] is indexed by level_num - 1: with base-level
+        // routing the target is not necessarily L1, so the index must come
+        // from the level number, not position 1.
         let l1_ranges: Vec<(u64, KeyRange)> = job
             .next_level_input
             .as_ref()
             .and_then(|next| {
                 version
                     .levels
-                    .get(next.level as usize)
+                    .get(next.level as usize - 1)
                     .map(|l1| (next, l1))
             })
             .map(|(next, l1)| {

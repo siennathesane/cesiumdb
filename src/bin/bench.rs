@@ -242,27 +242,22 @@ impl BenchmarkResult {
     }
 
     fn print(&self) {
-        // Read-dominant workloads report reads/sec, matching db_bench
-        // semantics; the trailing "(X of Y found)" only appears when hits
-        // were tracked.
-        let (ops_label, rate_label, found_suffix) = if self.found > 0 {
-            (
-                self.found,
-                "reads/sec",
-                format!(
-                    " ({} of {} found)",
-                    self.found,
-                    self.found + (self.ops - self.found)
-                ),
-            )
+        // db_bench semantics: the rate is AGGREGATE ops/sec across all
+        // threads (for RWW: reads across all reader threads, writer excluded);
+        // found/sec is NOT the rate — a low-hit-rate workload would otherwise
+        // underreport reads by the miss ratio. "(X of Y found)" only appears
+        // when hits were tracked.
+        let rate_label = if self.found > 0 { "reads/sec" } else { "ops/sec" };
+        let found_suffix = if self.found > 0 {
+            format!(" ({} of {} found)", self.found, self.ops)
         } else {
-            (self.ops, "ops/sec", String::new())
+            String::new()
         };
-        let ops_per_sec = ops_label as f64 / self.seconds.max(0.0001);
+        let ops_per_sec = self.ops_per_sec();
         println!(
             "{:>14} : {:>10.3} micros/op {:>10.0} {} {:>10.3} seconds {:>15} operations; {:>10.1} MB/s{}",
             self.name,
-            self.seconds * 1_000_000.0 / ops_label.max(1) as f64,
+            self.micros_per_op(),
             ops_per_sec,
             rate_label,
             self.seconds,
@@ -499,38 +494,66 @@ fn open_db(args: &Args) -> Arc<Db> {
 // ============================================================================
 
 fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
+    // RocksDB db_bench semantics: fillseq runs on all --threads threads, each
+    // pulling the next sequential key index from one shared generator, for
+    // `--writes`-or-num TOTAL ops. A shared AtomicU64 reproduces that handoff
+    // deterministically (db_bench's shared counter is a data race).
     let num = if args.writes > 0 {
         args.writes
     } else {
         args.num
     };
-    let reservoir = LatencyReservoir::new();
-    let mut lat = LocalLatencies::new();
+    let reservoir = Arc::new(LatencyReservoir::new());
+    let next = Arc::new(AtomicU64::new(0));
+    let ops = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
 
-    for i in 0..num {
-        let key = generate_key(args.key_size, i);
-        let value = generate_value(args.value_size, i);
-        let op_start = Instant::now();
-        db.put(&key, &value).unwrap();
-        if args.sync {
-            db.sync().unwrap();
+    let key_size = args.key_size;
+    let value_size = args.value_size;
+    let sync = args.sync;
+    std::thread::scope(|s| {
+        for _tid in 0..args.threads.max(1) {
+            let db = db.clone();
+            let reservoir = reservoir.clone();
+            let next = next.clone();
+            let ops = ops.clone();
+            s.spawn(move || {
+                let mut lat = LocalLatencies::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= num {
+                        break;
+                    }
+                    let key = generate_key(key_size, i);
+                    let value = generate_value(value_size, i);
+                    let op_start = Instant::now();
+                    if db.put(&key, &value).is_ok() {
+                        ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if sync {
+                        let _ = db.sync();
+                    }
+                    lat.push(op_start.elapsed().as_micros() as u64);
+                    if lat.local.len() >= 100_000 {
+                        lat.flush(&reservoir);
+                    }
+                }
+                lat.flush(&reservoir);
+            });
         }
-        lat.push(op_start.elapsed().as_micros() as u64);
-        if lat.local.len() >= 100_000 {
-            lat.flush(&reservoir);
-        }
-    }
-    lat.flush(&reservoir);
+    });
 
     let elapsed = start.elapsed().as_secs_f64();
+    let done = ops.load(Ordering::Relaxed);
     BenchmarkResult {
         name: "fillseq".to_string(),
-        ops: num,
+        ops: done,
         found: 0,
         seconds: elapsed,
-        bytes: num * args.value_size as u64,
-        latencies: reservoir.sorted(),
+        bytes: done * args.value_size as u64,
+        latencies: Arc::try_unwrap(reservoir)
+            .map(|r| r.sorted())
+            .unwrap_or_else(|_| Vec::new()),
     }
 }
 
@@ -601,8 +624,10 @@ fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         Duration::from_secs(30)
     };
 
-    // RocksDB db_bench semantics: 1 writer, N-1 readers
-    let read_threads = (args.threads.max(2) - 1).max(1);
+    // RocksDB db_bench semantics: "1 writer, N threads doing random reads" —
+    // all --threads threads read, plus one background writer (N readers + 1
+    // writer total, NOT N-1).
+    let read_threads = args.threads.max(1);
 
     let start = Instant::now();
     let read_counters = Arc::new(RunCounters::new());
@@ -711,7 +736,7 @@ fn run_seekrandom(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
     }
 }
 
-fn run_stats(db: &Arc<Db>) {
+fn run_stats(db: &Arc<Db>, user_bytes: u64) {
     println!("\n=== DB Statistics ===");
     let vstats = db.version_stats();
     println!("Version sequence: {}", vstats.sequence);
@@ -727,6 +752,38 @@ fn run_stats(db: &Arc<Db>) {
     if let Ok(stats) = db.compaction_stats() {
         println!("\n=== Compaction Statistics ===");
         println!("{}", stats);
+    }
+
+    let wal_bytes = db.wal_metrics().map(|m| m.bytes_written).unwrap_or(0);
+
+    let io = db.io_stats();
+    let compact_written = io.compact_bytes_written();
+    let compact_read = io.compact_bytes_read();
+    let total_written = wal_bytes + io.flush_bytes_written + compact_written;
+    if user_bytes > 0 {
+        println!("\n=== Write Amplification ===");
+        println!("user_bytes: {}", user_bytes);
+        println!("wal_bytes: {}", wal_bytes);
+        println!(
+            "flush_bytes: {} (flushes: {})",
+            io.flush_bytes_written, io.flush_count
+        );
+        println!("compact_read_bytes: {}", compact_read);
+        println!("compact_write_bytes: {}", compact_written);
+        println!("total_write_bytes: {}", total_written);
+        println!(
+            "write_amp: {:.3} x",
+            total_written as f64 / user_bytes as f64
+        );
+        let levels: Vec<String> = io
+            .compact_by_level
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, (_, w))| *w > 0)
+            .map(|(lvl, (r, w))| format!("L{lvl}:r{r}/w{w}"))
+            .collect();
+        println!("compact_write_by_level: {}", levels.join(" "));
     }
 
     if let Some(m) = db.wal_metrics() {
@@ -801,16 +858,29 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
         300
     };
     let start = Instant::now();
+    // Settle contract = RocksDB's WaitForCompact ("probably done"): the
+    // background queue is empty. Must hold across two polls — a single
+    // empty snapshot races the coordinator's 100ms idle tick and exits
+    // while work is still being admitted. Waiting for a deeper drain than
+    // an empty queue would bill this run for compaction work that
+    // RocksDB's counter window defers, skewing the write-amp comparison.
+    let mut consecutive_idle = 0u32;
     loop {
-        if let Ok(stats) = db.compaction_stats()
-            && stats.queued_jobs == 0
-            && stats.in_progress_jobs == 0
-        {
-            println!(
-                "Compactions finished in {:.1}s",
-                start.elapsed().as_secs_f64()
-            );
-            return;
+        let idle = db
+            .compaction_stats()
+            .map(|stats| stats.queued_jobs == 0 && stats.in_progress_jobs == 0)
+            .unwrap_or(true);
+        if idle {
+            consecutive_idle += 1;
+            if consecutive_idle >= 2 {
+                println!(
+                    "Compactions finished in {:.1}s",
+                    start.elapsed().as_secs_f64()
+                );
+                return;
+            }
+        } else {
+            consecutive_idle = 0;
         }
         if start.elapsed().as_secs() >= timeout {
             println!("Timeout waiting for compactions");
@@ -820,7 +890,7 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
     }
 }
 
-fn run_benchmark(bench_name: &str, db: &Arc<Db>, args: &Args) -> Option<BenchmarkResult> {
+fn run_benchmark(bench_name: &str, db: &Arc<Db>, args: &Args, user_bytes: u64) -> Option<BenchmarkResult> {
     match bench_name {
         | "fillseq" => Some(run_fillseq(db, args)),
         | "fillrandom" => Some(run_fillrandom(db, args, "fillrandom")),
@@ -829,7 +899,7 @@ fn run_benchmark(bench_name: &str, db: &Arc<Db>, args: &Args) -> Option<Benchmar
         | "readwhilewriting" => Some(run_readwhilewriting(db, args)),
         | "seekrandom" => Some(run_seekrandom(db, args)),
         | "stats" => {
-            run_stats(db);
+            run_stats(db, user_bytes);
             None
         },
         | "flush" => {
@@ -923,9 +993,17 @@ fn main() {
     );
     println!();
 
-    let mut results = Vec::new();
+    let mut results: Vec<BenchmarkResult> = Vec::new();
     for bench_name in &args.benchmarks {
-        if let Some(result) = run_benchmark(bench_name, &db, &args) {
+        // User bytes for write-amplification accounting: only write
+        // benchmarks contribute (each op writes one key+value record);
+        // read benchmarks report their read volume separately.
+        let user_bytes: u64 = results
+            .iter()
+            .filter(|r| matches!(r.name.as_str(), "fillseq" | "fillrandom" | "overwrite"))
+            .map(|r| r.ops * (args.key_size + args.value_size) as u64)
+            .sum();
+        if let Some(result) = run_benchmark(bench_name, &db, &args, user_bytes) {
             result.print();
             results.push(result);
         }

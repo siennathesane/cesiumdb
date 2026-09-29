@@ -293,50 +293,58 @@ impl CompactionScheduler {
 
         let input = CompactionInput::with_key_range(0, l0_segments, &l0_key_ranges);
 
-        // Find overlapping L1 segments only when L1 uses leveled compaction.
-        // Tiered levels allow overlapping files, so L0 compaction should just
-        // merge L0 segments and place the output in L1 without rewriting L1.
-        let next_level_input = if !version.levels.is_empty() {
-            let l1 = &version.levels[0];
+        // Route into the base level (dynamic-level-bytes behavior): the
+        // deepest level whose capacity still fits the live dataset. On a
+        // fill, the levels between L0 and that base are empty — cascading
+        // L0→L1→L2→… rewrites every byte once per empty hop for nothing
+        // (measured: +16% write amp vs RocksDB, whose L0 merges landed
+        // straight in the bottom level with L1-L5 untouched). When the base
+        // later outgrows its capacity, the ordinary score-driven
+        // Ln→Ln+1 cascade takes over from there.
+        let output_level = self.base_level(version);
+        let target_level = &version.levels[output_level as usize - 1];
 
-            match l1.strategy {
-                | CompactionStrategy::Leveled { .. } => {
-                    // Leveled: include overlapping L1 segments
-                    let overlapping = l1
-                        .segments
-                        .iter()
-                        .filter(|seg| {
-                            if let Some(range) =
-                                l1.key_ranges.iter().find(|r| r.segment_id == seg.id())
-                            {
-                                input.key_range.overlaps(range)
-                            } else {
-                                false
-                            }
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
+        // Include overlapping base-level segments only when the level uses
+        // leveled compaction. Tiered levels allow overlapping files, so the
+        // merge should just take the L0 segments without rewriting them.
+        let next_level_input = match target_level.strategy {
+            | CompactionStrategy::Leveled { .. } => {
+                let overlapping = target_level
+                    .segments
+                    .iter()
+                    .filter(|seg| {
+                        if let Some(range) = target_level
+                            .key_ranges
+                            .iter()
+                            .find(|r| r.segment_id == seg.id())
+                        {
+                            input.key_range.overlaps(range)
+                        } else {
+                            false
+                        }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
 
-                    if overlapping.is_empty() {
-                        None
-                    } else {
-                        Some(CompactionInput::with_key_range(
-                            1,
-                            overlapping,
-                            &l1.key_ranges,
-                        ))
-                    }
-                },
-                | _ => {
-                    // Tiered / Universal: do not rewrite L1
+                if overlapping.is_empty() {
                     None
-                },
-            }
-        } else {
-            None
+                } else {
+                    Some(CompactionInput::with_key_range(
+                        output_level,
+                        overlapping,
+                        &target_level.key_ranges,
+                    ))
+                }
+            },
+            | _ => None,
         };
 
-        let output = CompactionOutput::new(1, self.config.target_segment_size_for_level(1));
+        // Output segments roll at the plain target size, not the multiplied
+        // per-level size: rocks keeps bottom-level files at the base size
+        // (13 × 60MB at the bottom for a 2GB fill), and small disjoint
+        // outputs are what keep the base level partitionable for later
+        // sessions' hull splitting.
+        let output = CompactionOutput::new(output_level, self.config.target_segment_size);
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
 
@@ -354,6 +362,34 @@ impl CompactionScheduler {
             output,
             allocated_ids,
         ))
+    }
+
+    /// Deepest level whose capacity fits the live dataset (L0 included).
+    ///
+    /// Returns the bottom level when nothing fits — the ordinary cascade
+    /// owns overflow from there. Known limit: when the base grows past its
+    /// capacity mid-run, the Ln→Ln+1 drain competes with L0 sessions for
+    /// the base level's segments under the INV1 gate; datasets that outgrow
+    /// their base need the range-lane ordering from the V2 design.
+    fn base_level(&self, version: &VersionSet) -> u8 {
+        let total = version
+            .l0
+            .iter()
+            .map(|s| s.size_in_bytes())
+            .sum::<u64>()
+            + version
+                .levels
+                .iter()
+                .map(|l| l.total_size())
+                .sum::<u64>();
+
+        version
+            .levels
+            .iter()
+            .rev()
+            .find(|l| l.max_size >= total)
+            .map(|l| l.level_num)
+            .unwrap_or_else(|| version.levels.last().map(|l| l.level_num).unwrap_or(1))
     }
 
     /// Creates a level compaction job

@@ -28,11 +28,22 @@ pub struct SegmentScanIterator {
     current_key_index: usize,
     lower_bound: Bound<Bytes>,
     upper_bound: Bound<Bytes>,
+    /// Skips the leading entries of the first block once: without this, a
+    /// seek into a full block linearly scans (and heap-copies) every entry
+    /// before the bound — the dominant cost of point-seek workloads over
+    /// L0 fan-in.
+    positioned: bool,
 }
 impl Iterator for SegmentScanIterator {
     type Item = Result<(KeyBytes, ValueBytes), SegmentError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        use crate::segment::KEY_DATA_OFFSET;
+
+        if !self.positioned {
+            self.positioned = true;
+            self.position_at_lower();
+        }
         // Keep trying until we find a valid entry or exhaust all blocks
         loop {
             // If we don't have a current block or have reached the end of the current
@@ -53,6 +64,14 @@ impl Iterator for SegmentScanIterator {
                 | Some((flag, data)) => {
                     // Increment the index for the next iteration
                     self.current_key_index += 1;
+                    if flag == EntryFlag::Complete &&
+                        data.len() > KEY_DATA_OFFSET &&
+                        self.is_past_upper(&data[KEY_DATA_OFFSET..])
+                    {
+                        // Entries are globally sorted, so nothing later in
+                        // this segment can fall inside the range either.
+                        return None;
+                    }
                     // Process the entry based on the flag
                     let key_bytes = match flag {
                         | EntryFlag::Complete => Bytes::copy_from_slice(data),
@@ -69,7 +88,6 @@ impl Iterator for SegmentScanIterator {
                     // Keys are stored as:
                     // [val_block:8][val_entry:2][ns:8][user_key][inverted_ts:16]
                     // But bounds/deserialize expect: [ns:8][user_key][inverted_ts:16]
-                    use crate::segment::KEY_DATA_OFFSET;
                     let key_data = key_bytes.slice(KEY_DATA_OFFSET..);
                     // Check if the key is within our range (using stripped key_data)
                     if !self.is_in_range(&key_data) {
@@ -117,6 +135,63 @@ impl SegmentScanIterator {
             current_key_index: 0,
             lower_bound,
             upper_bound,
+            positioned: false,
+        }
+    }
+
+    /// Binary-searches the first block for the first entry at or after the
+    /// lower bound, comparing raw stored slices — no per-entry allocation.
+    /// On any load failure the main loop's normal block-walk takes over
+    /// (correctness never depends on having positioned).
+    fn position_at_lower(&mut self) {
+        if matches!(self.lower_bound, Bound::Unbounded) {
+            return;
+        }
+        match self.load_next_block() {
+            | Ok(true) => {},
+            | Ok(false) => return, // no blocks at all
+            | Err(_) => return,    // main loop reports/retries block loads
+        }
+        let block = self.current_key_block.as_ref().unwrap();
+        let mut lo = 0usize;
+        let mut hi = block.num_entries() as usize;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            // A Start entry stores only a key fragment: ordering by fragment
+            // can misjudge the full key, so treat it as a candidate and stop
+            // the search conservatively — forward scanning re-checks it.
+            let below = match block.get(mid) {
+                | Some((EntryFlag::Start, _)) => false,
+                | Some((_, data)) if data.len() > crate::segment::KEY_DATA_OFFSET => {
+                    self.entry_below_lower(&data[crate::segment::KEY_DATA_OFFSET..])
+                },
+                | _ => false,
+            };
+            if below {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.current_key_index = lo;
+    }
+
+    /// True when the entry's stored key (already stripped of its value
+    /// location) still sorts before the lower bound.
+    fn entry_below_lower(&self, entry_key: &[u8]) -> bool {
+        match &self.lower_bound {
+            | Bound::Included(lower) => entry_key < lower.as_ref(),
+            | Bound::Excluded(lower) => entry_key <= lower.as_ref(),
+            | Bound::Unbounded => false,
+        }
+    }
+
+    /// True when the entry's stored key sorts after the upper bound.
+    fn is_past_upper(&self, entry_key: &[u8]) -> bool {
+        match &self.upper_bound {
+            | Bound::Included(upper) => entry_key > upper.as_ref(),
+            | Bound::Excluded(upper) => entry_key >= upper.as_ref(),
+            | Bound::Unbounded => false,
         }
     }
 
@@ -449,6 +524,176 @@ mod tests {
         }
     }
     //----------- Tests for SegmentScanIterator -----------//
+
+    /// Serialized bound/entry key form: `[ns:8 LE=0][user][inv_ts:16=0]`.
+    fn ser_key(user: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + user.len() + 16);
+        v.extend_from_slice(&[0u8; 8]);
+        v.extend_from_slice(user);
+        v.extend_from_slice(&[0u8; 16]);
+        v
+    }
+
+    /// Builds a reader whose SINGLE key block holds every key in
+    /// production entry format `[loc:10][ns:8][user][inv_ts:16]`, so bound
+    /// positioning within a block is exercised. Value reads resolve to one
+    /// shared value entry (tests assert on keys, not values).
+    fn create_multi_entry_block_reader(
+        users: &[&[u8]],
+    ) -> (SegmentReader, tempfile::TempDir) {
+        let dir = tempdir().expect("failed to create temp dir");
+        let key_path = dir.path().join("pos-key-segment");
+        let key_map = Arc::new(
+            Map::new(key_path, (2 * BLOCK_SIZE) as u64).expect("failed to create key map"),
+        );
+        let val_path = dir.path().join("pos-val-segment");
+        let val_map = Arc::new(
+            Map::new(val_path, (2 * BLOCK_SIZE) as u64).expect("failed to create val map"),
+        );
+
+        let mut key_block = Block::new();
+        for user in users {
+            let mut entry = vec![0u8; 10]; // value location placeholder
+            entry.extend_from_slice(&ser_key(user));
+            key_block
+                .add_entry(&entry, EntryFlag::Complete)
+                .expect("failed to add key entry");
+        }
+        let mut val_block = Block::new();
+        val_block
+            .add_entry(&[0u8; 9], EntryFlag::Complete)
+            .expect("failed to add value entry");
+
+        key_map
+            .write_to_range(0..BLOCK_SIZE, |slice| unsafe {
+                key_block.finalize(slice.as_mut_ptr());
+            })
+            .expect("failed to write key block");
+        val_map
+            .write_to_range(0..BLOCK_SIZE, |slice| unsafe {
+                val_block.finalize(slice.as_mut_ptr());
+            })
+            .expect("failed to write val block");
+
+        let mut key_index = Index::new(1, 0x5EED);
+        key_index.inc_block_count(1);
+        key_index.insert_item(&ser_key(users[0])[..8 + users[0].len()]);
+        let reader = SegmentReader::new(
+            key_map,
+            val_map,
+            Arc::new(parking_lot::RwLock::new(key_index)),
+        )
+        .expect("failed to create segment reader");
+        (reader, dir)
+    }
+
+    /// Collects the user keys yielded by a scan over the multi-entry reader.
+    fn scan_user_keys(
+        reader: SegmentReader,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Vec<String> {
+        reader
+            .scan(lower, upper)
+            .filter_map(|r| r.ok())
+            .map(|(k, _)| {
+                String::from_utf8_lossy(&k.as_bytes()[..]).into_owned()
+            })
+            .collect()
+    }
+
+    fn keys_1_to(n: usize) -> Vec<Vec<u8>> {
+        (1..=n).map(|i| format!("key_{i:03}").into_bytes()).collect()
+    }
+
+    #[test]
+    fn scan_positions_at_included_lower_bound_inside_block() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        let got = scan_user_keys(
+            reader,
+            Bound::Included(&ser_key(b"key_030")),
+            Bound::Unbounded,
+        );
+        let expected: Vec<String> =
+            (30..=60).map(|i| format!("key_{i:03}")).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn scan_positions_at_excluded_lower_bound_inside_block() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        let got = scan_user_keys(
+            reader,
+            Bound::Excluded(&ser_key(b"key_030")),
+            Bound::Unbounded,
+        );
+        let expected: Vec<String> =
+            (31..=60).map(|i| format!("key_{i:03}")).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn scan_stops_at_upper_bound_inside_block() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        let got = scan_user_keys(
+            reader,
+            Bound::Unbounded,
+            Bound::Included(&ser_key(b"key_010")),
+        );
+        let expected: Vec<String> =
+            (1..=10).map(|i| format!("key_{i:03}")).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn scan_lower_below_all_yields_everything() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        let got = scan_user_keys(
+            reader,
+            Bound::Included(&ser_key(b"aaa")),
+            Bound::Unbounded,
+        );
+        assert_eq!(got.len(), 60);
+        assert_eq!(got[0], "key_001");
+    }
+
+    #[test]
+    fn scan_lower_above_all_is_empty() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        let got = scan_user_keys(
+            reader,
+            Bound::Included(&ser_key(b"zzz")),
+            Bound::Unbounded,
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn scan_lower_in_gap_starts_at_next_key() {
+        let keys = keys_1_to(60);
+        let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let (reader, _dir) = create_multi_entry_block_reader(&users);
+        // "key_0305" sorts between key_030 and key_031.
+        let got = scan_user_keys(
+            reader,
+            Bound::Included(&ser_key(b"key_0305")),
+            Bound::Unbounded,
+        );
+        let expected: Vec<String> =
+            (31..=60).map(|i| format!("key_{i:03}")).collect();
+        assert_eq!(got, expected);
+    }
+
     #[test]
     fn test_segment_scan_iterator_empty_range() {
         let seed = 42i64;

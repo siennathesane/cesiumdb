@@ -183,11 +183,11 @@ impl Map {
 
         {
             let file = self.file.lock();
-            // Sync file before truncating to ensure all writes are persisted
-            match file.sync_all() {
-                | Ok(_) => {},
-                | Err(e) => return Err(IoError(e)),
-            };
+            // Grow is metadata-only: set_len extends the inode synchronously
+            // and the page cache keeps dirty pages coherent across the remap.
+            // No fsync here — segment durability belongs to the flush
+            // sweeper's gate (and the tier contract), not to every grow on a
+            // build thread.
             match file.set_len(new_size) {
                 | Ok(_) => {},
                 | Err(e) => return Err(IoError(e)),
@@ -296,12 +296,8 @@ impl Map {
                     | Err(e) => return Err(IoError(e)),
                 };
 
-                // CRITICAL: Sync metadata to ensure mmap sees the new size
-                match file.sync_all() {
-                    | Ok(_) => {},
-                    | Err(e) => return Err(IoError(e)),
-                };
-
+                // set_len extends the inode synchronously; a subsequent mmap
+                // of the same fd sees the new size without a metadata sync.
                 let size_metadata = match file.metadata() {
                     | Ok(v) => v.len(),
                     | Err(e) => return Err(IoError(e)),

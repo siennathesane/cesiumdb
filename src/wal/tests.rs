@@ -389,8 +389,12 @@ mod tests {
             assert_eq!(o.segment_size, 64 * 1024 * 1024);
             // raised from 8 MiB 2026-09-27: at fill load the old cap filled
             // in ~30ms and every overflow parked writers for up to a 100ms
-            // wake tick — the dominant process-tier write-tail component
-            assert_eq!(o.buffer_bytes, 64 * 1024 * 1024);
+            // wake tick — the dominant process-tier write-tail component.
+            // Raised again to 256 MiB 2026-09-28: a flush/compaction I/O
+            // storm can stall the drain ~2 s ≈ 94 MB of WAL backlog at fill
+            // ingest; the cap must absorb a storm, and pacing (soft line at
+            // cap/2) throttles ingest long before the cap is reached.
+            assert_eq!(o.buffer_bytes, 256 * 1024 * 1024);
         }
 
         #[test]
@@ -1502,6 +1506,62 @@ mod sweep_fault_tests {
             let err = wal_recover(&*io, &dir, 1).unwrap_err();
             assert!(matches!(err, CesiumError::WalError(WalError::Io(_))));
             assert!(path.exists(), "failed sweep keeps the file on disk");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// Mirrors the fill-probe shape that surfaced the corruption: Off
+        /// mode, single-op batches, one memtable generation, tens of
+        /// thousands of records crossing many 32 KiB block boundaries.
+        /// Every appended op must replay byte-identical with no quarantine.
+        #[test]
+        fn off_mode_many_small_appends_replay_clean() {
+            use bytes::Bytes;
+            use super::recover as wal_recover;
+            fn put(ns: u64, ts: u128, key: &[u8], value: &[u8]) -> WalOp {
+                WalOp::Put {
+                    ns,
+                    ts,
+                    key: Bytes::copy_from_slice(key),
+                    value: Bytes::copy_from_slice(value),
+                }
+            }
+            let dir = temp_wal_dir("many_small_off");
+            let lock = WalManager::acquire_lock(&dir).unwrap();
+            let wal_opts = WalOptions {
+                sync_mode: WalSyncMode::Off,
+                fsync_interval: Duration::from_millis(20),
+                segment_size: 8 * 1024 * 1024,
+                buffer_bytes: 64 * 1024 * 1024,
+            };
+            let wal = WalManager::open(dir.clone(), wal_opts, lock, 0, None).unwrap();
+
+            let n: u64 = 20_000;
+            for i in 0..n {
+                let key = format!("key_{i:010}");
+                let value = format!("value_{i:010}");
+                wal.append(
+                    0,
+                    &[put(
+                        0,
+                        i as u128,
+                        key.as_bytes(),
+                        value.as_bytes(),
+                    )],
+                )
+                .unwrap();
+            }
+            wal.shutdown_and_join();
+
+            let high = WalManager::read_high_water(&dir);
+            let (files, stats) =
+                wal_recover(&*std::sync::Arc::new(crate::wal::RealWalIo), &dir, high)
+                    .unwrap();
+            let total: u64 = files
+                .iter()
+                .map(|f| f.batches.iter().map(|b| b.len() as u64).sum::<u64>())
+                .sum();
+assert_eq!(stats.quarantined_files, 0, "no torn tails");
+            assert_eq!(total, n, "every appended op replays");
             std::fs::remove_dir_all(&dir).unwrap();
         }
 

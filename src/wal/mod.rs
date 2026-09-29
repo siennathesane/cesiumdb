@@ -174,12 +174,14 @@ impl Default for WalOptions {
             sync_mode: WalSyncMode::Group,
             fsync_interval: Duration::from_millis(100),
             segment_size: 64 * 1024 * 1024,
-            // 64 MiB: pending-buffer headroom absorbs leader drain hiccups
-            // (segment rolls, writeback throttling) without parking
-            // writers. The old 8 MiB cap filled in ~30ms at fill load, and
-            // every overflow parked writers for up to a wake tick — the
-            // dominant process-tier write-tail source.
-            buffer_bytes: 64 * 1024 * 1024,
+            // 256 MiB: pending-buffer headroom must absorb a full flush/
+            // compaction I/O storm at fill ingest (~47 MB/s of WAL records;
+            // a 2 s drain collapse emits ~94 MB of backlog — the old 64 MiB
+            // cap overflowed during storms and parked every writer for the
+            // drain, the dominant write tail). Pacing (soft line at cap/2)
+            // throttles ingest into the zone long before the cap; the cap
+            // itself is the last-resort park.
+            buffer_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -220,6 +222,13 @@ std::thread_local! {
 /// (measured 2026-09-25); a futex park makes BOTH sides pay — the waiter's
 /// sleep and the leader's release-wake herd.
 const WATERMARK_SPIN: Duration = Duration::from_micros(10);
+
+/// Max pending bytes the wal-writer takes per lock hold (group chunk). A
+/// storm-deep queue drained in one hold moves hundreds of thousands of
+/// records under the queue mutex and stalls every appender behind it;
+/// bounded chunks keep the hold ~µs — the writer loop just comes back for
+/// the next chunk.
+const WAL_GROUP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Filesystem operations used by the WAL. Production uses [`RealWalIo`];
 /// tests inject faults to drive the I/O-error branches deterministically
@@ -604,6 +613,11 @@ impl WalManager {
         read_highwater(wal_dir)
     }
 
+    /// The filesystem-operation layer (fault-injectable in tests).
+    pub(crate) fn io(&self) -> &dyn WalIo {
+        self.shared.io.as_ref()
+    }
+
     /// Acquires the WAL directory lock.
     pub fn acquire_lock(wal_dir: &Path) -> Result<WalLock, CesiumError> {
         WalLock::acquire(wal_dir)
@@ -754,6 +768,30 @@ impl WalManager {
         self.shared.metrics.appends.fetch_add(1, Ordering::Relaxed);
 
         let mode = self.shared.opts.sync_mode;
+
+        // Pacing zone (write-tail fix): between the soft line (half the
+        // buffer) and the hard cap, ingest paces itself to the drain rate
+        // with ONE graded sleep per append, then proceeds. The old shape —
+        // run at full speed until the cap, then park EVERY writer until the
+        // wal-writer drains tens of MiB — produced 0.6–2 s all-writer
+        // stalls whenever a flush/compaction I/O storm slowed the drain
+        // (measured P99.99 ≈ 0.9 s; slowest single op 1.6 s, 100% inside
+        // this append). Self-regulating: backlog grows → zone deepens →
+        // pace lengthens → ingest drops to drain rate; backlog drains →
+        // pacing eases to zero. The sleep happens OUTSIDE the queue lock
+        // so the wal-writer never waits on a paced writer.
+        let cap = self.shared.opts.buffer_bytes;
+        if cap >= 2 {
+            let soft = cap / 2;
+            let pending = { self.shared.queue.lock().pending_bytes };
+            if pending > soft {
+                let zone = (cap - soft) as f64;
+                let fill = ((pending - soft) as f64 / zone).clamp(0.0, 1.0);
+                let pace_us = 50u64 << ((fill * 5.0) as u32).min(5);
+                thread::sleep(Duration::from_micros(pace_us));
+            }
+        }
+
         let lsn = {
             let mut q = self.shared.queue.lock();
             // backpressure: park while the pending buffer is over the cap
@@ -801,6 +839,7 @@ impl WalManager {
             });
             lsn
         };
+
 
         // All file writes belong to the wal-writer thread (SM-W): wake it,
         // then wait for this record's tier watermark.
@@ -978,6 +1017,27 @@ impl WalManager {
         self.shared.failed.load(Ordering::Acquire)
     }
 
+    /// Whether flushed segments must be fsync-attested before their
+    /// memtable's WAL generation may be reclaimed.
+    ///
+    /// Group/PerCommit: yes — the WAL tail is fsynced, so acked ops below
+    /// the reclaim line survive power loss ONLY through the attested
+    /// segment; reclaiming without the attest would silently downgrade
+    /// their durability.
+    ///
+    /// Off: no — the WAL itself is never fsynced in this tier, so acked
+    /// ops already carry no power-loss guarantee and the attest buys
+    /// nothing the contract promises. The attest is the largest
+    /// synchronous I/O burst in the engine (a whole segment forced through
+    /// the device in one go, 16×/fill), and during each burst the device
+    /// saturates and the wal-writer's own writes stall behind it — the
+    /// measured write tail. Skipping it here changes no guarantee either
+    /// way: process-crash survival comes from the page cache, power loss
+    /// was already lossy.
+    pub fn flush_attest_required(&self) -> bool {
+        self.shared.opts.sync_mode != WalSyncMode::Off
+    }
+
     // ------------------------------------------------------------------
     // leader / ticker
     // ------------------------------------------------------------------
@@ -1002,6 +1062,7 @@ impl WalManager {
         resume_active: Option<ActiveFile>,
         active_memtable_id: u64,
     ) {
+        crate::utils::become_background_thread();
         let mut state = WriterState {
             active: resume_active,
             active_id: active_memtable_id,
@@ -1056,8 +1117,22 @@ impl WalManager {
                         shared.staged_cv.wait_for(&mut q, idle_tick);
                     }
 
-                    staging.extend(q.pending.drain(..));
-                    q.pending_bytes = 0;
+                    // Chunked drain: take a bounded group (bytes) per lock
+                    // hold. Draining a storm-deep queue in one hold moved
+                    // 500K+ records under the mutex and stalled every
+                    // appender behind it for tens of ms (measured 20-28ms
+                    // residual tail); a bounded pop_front loop keeps the
+                    // hold ~µs and smooths the disk write pattern too. The
+                    // writer loop just comes back for the next chunk.
+                    let mut drained_bytes = 0usize;
+                    while !q.pending.is_empty()
+                        && drained_bytes < WAL_GROUP_CHUNK_BYTES
+                    {
+                        let rec = q.pending.pop_front().unwrap();
+                        drained_bytes += rec.payload.len();
+                        staging.push(rec);
+                    }
+                    q.pending_bytes -= drained_bytes;
                     force_fsync = std::mem::replace(&mut q.forced_fsync, false);
                     shutdown_now = shared.shutdown.load(Ordering::Acquire);
                     drain_now = shutdown_now && !q.closed;
@@ -1140,6 +1215,15 @@ impl WalManager {
                     force_fsync || drain_now || shutdown_now,
                     drain_now || shutdown_now,
                 );
+                Self::process_group(
+                    &shared,
+                    &mut state,
+                    staging,
+                    written_slots,
+                    rotate_to,
+                    force_fsync || drain_now || shutdown_now,
+                    drain_now || shutdown_now,
+                );
                 // the wal-writer thread is the only watermark publisher, so
                 // it owns the waiter wake (waiters park on done_cv with a
                 // 5ms liveness backstop)
@@ -1212,6 +1296,7 @@ impl WalManager {
         // targets first — replaces the per-group BTreeMap
         staging.sort_by_key(|r| r.target);
         let split = staging.partition_point(|r| r.target <= state.active_id);
+
 
         let mut write_error: Option<WalError> = None;
 
@@ -1458,7 +1543,7 @@ struct GroupOutcome {
 /// directories (closing the dirent-durability gap that
 /// the flush path leaves open). `wal_dir`'s parent is the base; `segments/`
 /// sits beside the wal dir.
-fn fsync_segment_tree(segment_dir: &Path, io: &dyn WalIo) -> io::Result<()> {
+pub(crate) fn fsync_segment_tree(segment_dir: &Path, io: &dyn WalIo) -> io::Result<()> {
     // segment files
     for name in io.read_dir_names(segment_dir)? {
         let p = segment_dir.join(&name);

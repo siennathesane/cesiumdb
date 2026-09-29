@@ -71,14 +71,23 @@ impl Memtable {
     pub fn new(id: u64, max_size: u64) -> Self {
         let frozen = Arc::new(AtomicBool::new(false));
 
-        // Conservative initial estimate: assume 1.5KB average, swap at 50%
-        // This will be dynamically adjusted based on actual observed entry sizes
-        // Swapping at 50% of the arena budget keeps flush latency predictable
-        let initial_max_entries = ((max_size as f64 / 1536.0) * 0.5) as u64;
+        // Conservative initial estimate: assume 1.5KB average entry footprint.
+        // Dynamically re-derived from the observed average every 8192 entries.
+        // The budget is spent in full: halving the entry cap here made
+        // memtables freeze at ~50% occupancy (61MB logical per 128MB budget,
+        // measured) — flush volume ran 1.3× RocksDB's for the same workload,
+        // and flush bytes are write amplification.
+        let initial_max_entries = (max_size as f64 / 1536.0) as u64;
 
         Memtable {
             id,
-            map: Arc::new(ArenaMap::with_budget(max_size)),
+            // The arena holds node footprints (header + tower + serialized
+            // bytes), which overshoot logical payload; grant headroom above
+            // the logical budget so the memtable's own size accounting — not
+            // ArenaFull exhaustion — stays the authoritative swap trigger.
+            map: Arc::new(ArenaMap::with_budget(
+                max_size.saturating_add(max_size / 4),
+            )),
             size: AtomicU64::new(0),
             max_size: AtomicU64::new(max_size),
             entry_count: AtomicU64::new(0),
@@ -110,10 +119,16 @@ impl Memtable {
     /// lives in a stack SmallVec — the only allocation on this path is the
     /// one `Bytes` owner pinning the arena chunk for the returned value.
     pub fn get(&self, key: &KeyBytes) -> Option<ValueBytes> {
-        let user = key.as_bytes();
+        self.get_borrowed(key.ns(), key.key().as_ref())
+    }
+
+    /// Borrowed latest-version lookup: identical probe to [`Self::get`] but
+    /// takes the namespace and user key by reference, so a point read from
+    /// the API layer needs no owned `Bytes` for the query key.
+    pub fn get_borrowed(&self, ns: u64, user: &[u8]) -> Option<ValueBytes> {
         let mut prefix = SmallVec::<[u8; 64]>::with_capacity(8 + user.len());
-        prefix.extend_from_slice(&key.ns().to_le_bytes());
-        prefix.extend_from_slice(&user);
+        prefix.extend_from_slice(&ns.to_le_bytes());
+        prefix.extend_from_slice(user);
 
         self.map.latest(&prefix).map(ValueBytes::deserialize)
     }
@@ -188,8 +203,11 @@ impl Memtable {
                 let total_bytes = self.total_bytes_written.load(Relaxed);
                 let avg_entry_size = total_bytes / current_entries;
 
-                // Recalculate: 50% of max_size divided by actual average entry size
-                let new_max_entries = ((max_size as f64 * 0.5) / avg_entry_size as f64) as u64;
+                // Spend the full budget: the observed average is the arena
+                // node footprint, so this keeps the swap at ~max_size worth
+                // of node bytes (~the same logical volume RocksDB flushes
+                // for the same configured write buffer).
+                let new_max_entries = (max_size as f64 / avg_entry_size as f64) as u64;
                 self.max_entries.store(new_max_entries, Relaxed);
             }
 

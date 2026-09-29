@@ -6,3 +6,6 @@ post.md
 lcov.info
 /.idea
 *.log
+/.envrc
+/sweep_results.txt
+/sweep_logs/
