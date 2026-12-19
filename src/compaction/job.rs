@@ -198,7 +198,7 @@ pub struct SessionSlice {
     pub is_last: bool,
     /// per-slice allocated-id recorder: `(segment_id, bytes_written)` pairs,
     /// `(id, 0)` at allocation, bytes patched at roll close / Err / cancel
-    pub allocated: crate::compaction::recorder::RollRecorder,
+    pub(crate) allocated: crate::compaction::recorder::RollRecorder,
     /// set by abort/reaper before the session leaves the table; the slice
     /// short-circuits at its next roll boundary
     pub cancel: crate::compaction::recorder::CancelFlag,

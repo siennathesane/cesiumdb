@@ -223,7 +223,9 @@ impl CompactionExecutor {
         // device failure surfaces as an error rather than a silent loss.
         for segment in &job.input.segments {
             let source_dir = if job.input.level == 0 {
-                self.base_path.join("segments").join(segment.id().to_string())
+                self.base_path
+                    .join("segments")
+                    .join(segment.id().to_string())
             } else {
                 self.base_path
                     .join(format!("L{}", job.input.level))
@@ -231,7 +233,9 @@ impl CompactionExecutor {
                     .join(segment.id().to_string())
             };
             let dest_dir = if job.output.level == 0 {
-                self.base_path.join("segments").join(segment.id().to_string())
+                self.base_path
+                    .join("segments")
+                    .join(segment.id().to_string())
             } else {
                 self.base_path
                     .join(format!("L{}", job.output.level))
@@ -287,7 +291,7 @@ impl CompactionExecutor {
     /// at allocation (§13's one timing rule). `cancel` is polled before each
     /// roll creation; a cancelled slice stops with `Cancelled` (R7-7).
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_slice(
+    pub(crate) fn execute_slice(
         &self,
         // the SOURCE-level segments (L0 for an L0 session, Ln for a level
         // merge — R10-5: reads book at the level they were read FROM)
@@ -428,12 +432,12 @@ impl CompactionExecutor {
     /// Installs compaction result into the version set — the ONE install
     /// funnel (U5, §15): under the INSTALL mutex, in order
     ///
-    /// 1. empty-output parity (§15.4): degenerate `["",""]` outputs are
-    ///    never installed;
+    /// 1. empty-output parity (§15.4): degenerate `["",""]` outputs are never
+    ///    installed;
     /// 2. validity (§15.5): every install runs `inputs_still_valid`;
     /// 3. disjointness (§15.1/INV8): outputs pairwise disjoint AND disjoint
-    ///    from the target level's surviving ranges — checked PRE-append
-    ///    against a version that cannot move;
+    ///    from the target level's surviving ranges — checked PRE-append against
+    ///    a version that cannot move;
     /// 4. manifest burst (§15.3): removes + adds via `commit_burst` (removes
     ///    fail the install exactly like adds — R1-9), one sync, truncating
     ///    containment on failure;
@@ -647,8 +651,18 @@ impl CompactionExecutor {
             .unwrap_or(job.input.level);
         debug_assert_eq!(source_read_level, job.input.level);
         let _ = source_read_level;
-        crate::stats::record_compaction(job.input.level, job.output.level, result.bytes_read_source, 0);
-        crate::stats::record_compaction(base_read_level, job.output.level, result.bytes_read_base, 0);
+        crate::stats::record_compaction(
+            job.input.level,
+            job.output.level,
+            result.bytes_read_source,
+            0,
+        );
+        crate::stats::record_compaction(
+            base_read_level,
+            job.output.level,
+            result.bytes_read_base,
+            0,
+        );
         crate::stats::record_compaction(job.input.level, job.output.level, 0, result.bytes_written);
 
         // Mark input segments for deletion (merge compactions only)
@@ -693,10 +707,10 @@ impl CompactionExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bytes::Bytes;
     use tempfile::TempDir;
 
+    use super::*;
     use crate::{
         compact::flush_memtable,
         compaction::job::CompactionOutput,
@@ -715,12 +729,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let vm = Arc::new(VersionManager::new(7));
         let registry = Arc::new(SegmentRegistry::new(temp_dir.path().to_path_buf()));
-        let executor = CompactionExecutor::new(
-            vm,
-            temp_dir.path().to_path_buf(),
-            None,
-            registry,
-        );
+        let executor = CompactionExecutor::new(vm, temp_dir.path().to_path_buf(), None, registry);
 
         let input = crate::compaction::job::CompactionInput {
             level: 1,
@@ -840,22 +849,27 @@ mod tests {
         assert!(!result.outputs.is_empty());
         let outputs = result.outputs.clone();
         executor
-            .install_session_outputs(&job, &outputs, result.bytes_read, result.bytes_read_source, result.bytes_read_base, result.bytes_written)
+            .install_session_outputs(
+                &job,
+                &outputs,
+                result.bytes_read,
+                result.bytes_read_source,
+                result.bytes_read_base,
+                result.bytes_written,
+            )
             .unwrap();
 
         // output directory exists at L1
         let output_path = base_path.join("L1").join("segments").join("5");
-        assert!(output_path.exists(), "output segment directory should exist");
+        assert!(
+            output_path.exists(),
+            "output segment directory should exist"
+        );
 
         // version moved: L0 empty, L1 has the output
         let version = version_manager.current();
         assert_eq!(version.l0.len(), 0);
-        assert!(
-            version.levels[0]
-                .segments
-                .iter()
-                .any(|s| s.id() == 5)
-        );
+        assert!(version.levels[0].segments.iter().any(|s| s.id() == 5));
 
         // inputs marked; once refs drop, GC deletes them
         drop(job);

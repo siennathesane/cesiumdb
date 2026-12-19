@@ -10,28 +10,31 @@
 //! - `ParallelCompactionManager` (constructed, never executed anything)
 //!
 //! Invariants carried by this module:
-//! - INV1 (input exclusion, design §3.5): `try_acquire` is the ONLY path
-//!   that marks segments in-flight — one mutex-held check-then-act,
-//!   replacing the three historical racing entry points. The historical
-//!   `queue.is_empty() ⇒ in_flight.clear()` sledgehammer is gone: releases
-//!   happen only via `release`, so a spurious empty queue can never let a
-//!   second job acquire live inputs.
+//! - INV1 (input exclusion, design §3.5): `try_acquire` is the ONLY path that
+//!   marks segments in-flight — one mutex-held check-then-act, replacing the
+//!   three historical racing entry points. The historical `queue.is_empty() ⇒
+//!   in_flight.clear()` sledgehammer is gone: releases happen only via
+//!   `release`, so a spurious empty queue can never let a second job acquire
+//!   live inputs.
 //! - Generation gate: at most one uncommitted L0 generation (§3.3 — the
 //!   inter-generation serialization invariant, preserved verbatim).
-//! - Width: workers above the AIMD target park; every work item is one
-//!   queue item, so total thread fan-out equals pool width by construction.
+//! - Width: workers above the AIMD target park; every work item is one queue
+//!   item, so total thread fan-out equals pool width by construction.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap,
+        HashSet,
+    },
     path::PathBuf,
     sync::{
+        Arc,
         atomic::{
             AtomicBool,
             AtomicU64,
             AtomicUsize,
             Ordering,
         },
-        Arc,
     },
     thread,
     time::Duration,
@@ -44,13 +47,13 @@ use parking_lot::{
 
 use crate::{
     compaction::{
+        CompactionJob,
+        CompactionJobType,
         executor::{
             CompactionExecutor,
             ExecutorError,
         },
         registry::SegmentRegistry,
-        CompactionJob,
-        CompactionJobType,
     },
     levels::KeyRange,
     version::VersionManager,
@@ -102,7 +105,7 @@ pub struct SessionState {
     pub install_job: CompactionJob,
     /// one recorder Arc per slice, shared with the slice jobs (R7-6: the
     /// reaper can fold recorders of slices that never completed)
-    pub recorders: Vec<crate::compaction::recorder::RollRecorder>,
+    pub(crate) recorders: Vec<crate::compaction::recorder::RollRecorder>,
     /// set before abort/reaper mutates anything; executing slices observe
     /// their clone and stop producing rolls
     pub cancel: crate::compaction::recorder::CancelFlag,
@@ -165,7 +168,7 @@ impl std::fmt::Debug for SliceOutcome {
 /// per-slice recorder/cancel clones that go into the slice jobs.
 pub struct SessionHandles {
     pub session_id: u64,
-    pub recorders: Vec<crate::compaction::recorder::RollRecorder>,
+    pub(crate) recorders: Vec<crate::compaction::recorder::RollRecorder>,
     pub cancel: crate::compaction::recorder::CancelFlag,
 }
 
@@ -440,8 +443,11 @@ impl EngineShared {
                 self.registry.mark_for_deletion(*id);
             }
             // Shadow booking (R6-4, corrected per R10-1 — see abort_session).
-            let mut shadow: u64 =
-                state.outputs.iter().map(|(s, _)| s.size_in_bytes()).sum::<u64>();
+            let mut shadow: u64 = state
+                .outputs
+                .iter()
+                .map(|(s, _)| s.size_in_bytes())
+                .sum::<u64>();
             for rec in &state.recorders {
                 if !rec.is_retired() {
                     shadow += rec.total_bytes();
@@ -484,8 +490,11 @@ impl EngineShared {
         // bytes are their OUTPUT file sizes; UNRETIRED recorders' bytes are
         // the never-finished slices' payloads. Retire as booked — a late
         // path seeing the flag knows the snapshot covered it (R10-3).
-        let mut shadow: u64 =
-            state.outputs.iter().map(|(s, _)| s.size_in_bytes()).sum::<u64>();
+        let mut shadow: u64 = state
+            .outputs
+            .iter()
+            .map(|(s, _)| s.size_in_bytes())
+            .sum::<u64>();
         for rec in &state.recorders {
             if !rec.is_retired() {
                 shadow += rec.total_bytes();
@@ -495,10 +504,7 @@ impl EngineShared {
         crate::stats::record_shadow(crate::stats::ShadowProducer::Session, shadow);
         // R10-4: the failed session's device READS book to the shadow-read
         // ledger — the read-side twin of R2-3.
-        crate::stats::record_shadow_read(
-            crate::stats::ShadowProducer::Session,
-            state.bytes_read,
-        );
+        crate::stats::record_shadow_read(crate::stats::ShadowProducer::Session, state.bytes_read);
         // R9-3: unregistered shadows are physically reclaimed NOW — the
         // mark alone zombifies (cleanup evicts ids absent from the map).
         self.delete_shadow_dirs(state.install_job.output.level, &marked);
@@ -514,7 +520,7 @@ impl EngineShared {
     /// session is already gone (late-Err after a sibling's abort — R5-3c)
     /// the marks STILL land, because the recorder travels with the slice
     /// job. Returns the ids marked from this slice's recorder.
-    pub fn fail_slice(
+    pub(crate) fn fail_slice(
         &self,
         session_id: u64,
         allocated: &crate::compaction::recorder::RollRecorder,
@@ -585,7 +591,10 @@ impl EngineShared {
             // R11-8: count only a reap that actually reaped.
             if self.abort_session(sid).is_some() {
                 self.sessions_reaped.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(session_id = sid, "TIER-1 REAPER: lost-slice session aborted");
+                tracing::error!(
+                    session_id = sid,
+                    "TIER-1 REAPER: lost-slice session aborted"
+                );
             }
         }
     }
@@ -681,7 +690,10 @@ impl CompactionEngine {
             admission_bounced: AtomicU64::new(0),
             admission_rolled_back: AtomicU64::new(0),
         });
-        CompactionEngine { shared, handles: Arc::new(Mutex::new(Vec::new())) }
+        CompactionEngine {
+            shared,
+            handles: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     pub fn start_workers(&self) {
@@ -788,7 +800,11 @@ impl CompactionEngine {
         self.shared.abort_session(session_id)
     }
 
-    pub fn fail_slice(
+    /// Test-only handle: production paths mark via `EngineShared::fail_slice`
+    /// inside `worker_pass`; the termination tests drive the late-Err twin
+    /// directly through this wrapper.
+    #[cfg(test)]
+    pub(crate) fn fail_slice(
         &self,
         session_id: u64,
         allocated: &crate::compaction::recorder::RollRecorder,
@@ -806,15 +822,17 @@ impl CompactionEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn sessions_table(
-        &self,
-    ) -> parking_lot::MutexGuard<'_, HashMap<u64, SessionState>> {
+    pub(crate) fn sessions_table(&self) -> parking_lot::MutexGuard<'_, HashMap<u64, SessionState>> {
         self.shared.sessions.lock()
     }
 
     #[cfg(test)]
     pub(crate) fn session_phase(&self, session_id: u64) -> Option<SessionPhase> {
-        self.shared.sessions.lock().get(&session_id).map(|s| s.phase)
+        self.shared
+            .sessions
+            .lock()
+            .get(&session_id)
+            .map(|s| s.phase)
     }
 
     pub fn admission_bounced(&self) -> u64 {
@@ -848,7 +866,6 @@ impl CompactionEngine {
     pub fn live_sessions(&self) -> usize {
         self.shared.sessions.lock().len()
     }
-
 
     pub fn runway_handle(&self) -> Arc<crate::compaction::runway::Runway> {
         Arc::clone(&self.shared.runway)
@@ -886,7 +903,9 @@ impl CompactionEngine {
 
     pub fn set_desired_workers(&self, target: usize) {
         let clamped = target.clamp(min_workers(), max_workers());
-        self.shared.desired_workers.store(clamped, Ordering::Release);
+        self.shared
+            .desired_workers
+            .store(clamped, Ordering::Release);
         self.shared.worker_cv.notify_all();
     }
 
@@ -933,14 +952,18 @@ impl CompactionEngine {
         let desired = shared.desired_workers.load(Ordering::Acquire);
         if active >= desired.max(1) && shared.runway.is_empty() {
             let mut park = shared.park.lock();
-            let _ = shared.worker_cv.wait_for(&mut park, Duration::from_millis(25));
+            let _ = shared
+                .worker_cv
+                .wait_for(&mut park, Duration::from_millis(25));
             drop(park);
             return;
         }
 
         let Some(job) = shared.runway.pop() else {
             let mut park = shared.park.lock();
-            let _ = shared.worker_cv.wait_for(&mut park, Duration::from_millis(25));
+            let _ = shared
+                .worker_cv
+                .wait_for(&mut park, Duration::from_millis(25));
             drop(park);
             return;
         };
@@ -996,19 +1019,12 @@ impl CompactionEngine {
             match result {
                 | Ok(outputs) => {
                     let (br, bw) = (0u64, 0u64);
-                    match shared.complete_slice(
-                        slice.session_id,
-                        outputs,
-                        br,
-                        0,
-                        0,
-                        bw,
-                    ) {
+                    match shared.complete_slice(slice.session_id, outputs, br, 0, 0, bw) {
                         | SliceOutcome::Pending => {},
                         | SliceOutcome::Commit(outs, install_job, tbr, tl0, tbase, tbw, sid) => {
                             // R9-2 twin for the trivial-move commit arm.
-                            let install = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
+                            let install =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     shared.executor.install_session_outputs(
                                         &install_job,
                                         &outs,
@@ -1017,14 +1033,13 @@ impl CompactionEngine {
                                         tbase,
                                         tbw,
                                     )
-                                }),
-                            )
-                            .unwrap_or_else(|_| {
-                                eprintln!(
-                                    "DIAG worker: trivial-move install panicked (sid={sid})"
-                                );
-                                Err(ExecutorError::Cancelled)
-                            });
+                                }))
+                                .unwrap_or_else(|_| {
+                                    eprintln!(
+                                        "DIAG worker: trivial-move install panicked (sid={sid})"
+                                    );
+                                    Err(ExecutorError::Cancelled)
+                                });
                             match install {
                                 | Ok(()) => {
                                     shared.jobs_completed.fetch_add(1, Ordering::Relaxed);
@@ -1046,9 +1061,7 @@ impl CompactionEngine {
                                             .join("segments")
                                             .join(seg.id().to_string());
                                         if dest.exists() {
-                                            shared
-                                                .registry
-                                                .register(Arc::clone(seg), dest);
+                                            shared.registry.register(Arc::clone(seg), dest);
                                         }
                                     }
                                     shared.finish_install(sid, Err(()));
@@ -1125,10 +1138,12 @@ impl CompactionEngine {
                 // Capture the output ids + sizes before the move into
                 // complete_slice: the Orphaned path marks and books exactly
                 // these.
-                let output_ids: Vec<u64> =
-                    slice_out.outputs.iter().map(|(s, _)| s.id()).collect();
-                let output_bytes: u64 =
-                    slice_out.outputs.iter().map(|(s, _)| s.size_in_bytes()).sum();
+                let output_ids: Vec<u64> = slice_out.outputs.iter().map(|(s, _)| s.id()).collect();
+                let output_bytes: u64 = slice_out
+                    .outputs
+                    .iter()
+                    .map(|(s, _)| s.size_in_bytes())
+                    .sum();
                 let output_ids_for_delete: Vec<u64> = output_ids.clone();
                 match shared.complete_slice(
                     slice.session_id,
@@ -1143,8 +1158,8 @@ impl CompactionEngine {
                         // R9-2: a panic inside the installer is contained
                         // HERE — mapped to Err so the abort path always runs
                         // and the Committing session never strands.
-                        let install = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| {
+                        let install =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 shared.executor.install_session_outputs(
                                     &install_job,
                                     &outputs,
@@ -1153,14 +1168,13 @@ impl CompactionEngine {
                                     tbase,
                                     tbw,
                                 )
-                            }),
-                        )
-                        .unwrap_or_else(|_| {
-                            eprintln!(
-                                "DIAG worker: install panicked (sid={sid}); aborting session"
-                            );
-                            Err(ExecutorError::Cancelled)
-                        });
+                            }))
+                            .unwrap_or_else(|_| {
+                                eprintln!(
+                                    "DIAG worker: install panicked (sid={sid}); aborting session"
+                                );
+                                Err(ExecutorError::Cancelled)
+                            });
                         match install {
                             | Ok(()) => {
                                 shared.jobs_completed.fetch_add(1, Ordering::Relaxed);
@@ -1178,9 +1192,7 @@ impl CompactionEngine {
                                 tracing::error!(error = ?e, "session install failed");
                                 // bench-visible twin (no tracing subscriber
                                 // in bench binaries)
-                                eprintln!(
-                                    "DIAG install failed (sid={sid}): {e:?}"
-                                );
+                                eprintln!("DIAG install failed (sid={sid}): {e:?}");
                                 // Install Err → Aborting: mark recorders ∪
                                 // outputs, remove, release.
                                 shared.finish_install(sid, Err(()));
@@ -1244,9 +1256,9 @@ impl Drop for ActiveGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bytes::Bytes;
 
+    use super::*;
     use crate::{
         compaction::job::CompactionOutput,
         keypair::{
@@ -1261,33 +1273,32 @@ mod tests {
     fn make_segment(dir: &std::path::Path, id: u64, keys: &[&str]) -> Arc<Segment> {
         let mem = Arc::new(Memtable::new(id, u64::MAX));
         for (i, k) in keys.iter().enumerate() {
-            let key = KeyBytes::new(DEFAULT_NS, Bytes::copy_from_slice(k.as_bytes()), 1000 + i as u128);
+            let key = KeyBytes::new(
+                DEFAULT_NS,
+                Bytes::copy_from_slice(k.as_bytes()),
+                1000 + i as u128,
+            );
             let val = ValueBytes::new(DEFAULT_NS, Bytes::copy_from_slice(k.as_bytes()));
             let _ = mem.put(key, val);
         }
         let path = dir.join(format!("segtest-{id}"));
-        let (seg, _lo, _hi) =
-            crate::compact::flush_memtable(mem, path, id).expect("flush fixture");
+        let (seg, _lo, _hi) = crate::compact::flush_memtable(mem, path, id).expect("flush fixture");
         seg
     }
 
     fn test_engine() -> (CompactionEngine, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         let vm = Arc::new(VersionManager::new(7));
-        let registry =
-            Arc::new(crate::compaction::registry::SegmentRegistry::new(dir.path().to_path_buf()));
+        let registry = Arc::new(crate::compaction::registry::SegmentRegistry::new(
+            dir.path().to_path_buf(),
+        ));
         let executor = Arc::new(CompactionExecutor::new(
             Arc::clone(&vm),
             dir.path().to_path_buf(),
             None,
             Arc::clone(&registry),
         ));
-        let engine = CompactionEngine::new(
-            executor,
-            vm,
-            registry,
-            dir.path().to_path_buf(),
-        );
+        let engine = CompactionEngine::new(executor, vm, registry, dir.path().to_path_buf());
         (engine, dir)
     }
 
@@ -1339,14 +1350,7 @@ mod tests {
         let sid = handles.session_id;
         let r1 = crate::levels::KeyRange::new(b"a".to_vec(), b"m".to_vec(), 100);
         assert!(matches!(
-            engine.complete_slice(
-                sid,
-                vec![(Arc::clone(&seg_a), r1)],
-                10,
-                10,
-                0,
-                5
-            ),
+            engine.complete_slice(sid, vec![(Arc::clone(&seg_a), r1)], 10, 10, 0, 5),
             SliceOutcome::Pending
         ));
         let r2 = crate::levels::KeyRange::new(b"m".to_vec(), b"z".to_vec(), 101);
@@ -1414,7 +1418,6 @@ mod tests {
     fn dummy_range() -> crate::levels::KeyRange {
         crate::levels::KeyRange::new(vec![], vec![], 0)
     }
-
 }
 
 #[cfg(test)]
@@ -1438,13 +1441,16 @@ mod worker_tests {
     fn flush_seg(dir: &std::path::Path, id: u64, keys: &[&str]) -> Arc<crate::segment::Segment> {
         let mem = Arc::new(Memtable::new(id, u64::MAX));
         for (i, k) in keys.iter().enumerate() {
-            let key = KeyBytes::new(DEFAULT_NS, Bytes::copy_from_slice(k.as_bytes()), 100 + i as u128);
+            let key = KeyBytes::new(
+                DEFAULT_NS,
+                Bytes::copy_from_slice(k.as_bytes()),
+                100 + i as u128,
+            );
             let val = ValueBytes::new(DEFAULT_NS, Bytes::copy_from_slice(k.as_bytes()));
             let _ = mem.put(key, val);
         }
-        let (seg, _lo, _hi) =
-            crate::compact::flush_memtable(mem, dir.join(format!("wt-{id}")), id)
-                .expect("flush fixture");
+        let (seg, _lo, _hi) = crate::compact::flush_memtable(mem, dir.join(format!("wt-{id}")), id)
+            .expect("flush fixture");
         seg
     }
 
@@ -1577,11 +1583,7 @@ mod session_worker_tests {
         v
     }
 
-    fn flush_seg(
-        dir: &std::path::Path,
-        id: u64,
-        keys: &[&str],
-    ) -> Arc<crate::segment::Segment> {
+    fn flush_seg(dir: &std::path::Path, id: u64, keys: &[&str]) -> Arc<crate::segment::Segment> {
         let mem = Arc::new(Memtable::new(id, u64::MAX));
         for (i, k) in keys.iter().enumerate() {
             let key = KeyBytes::new(
@@ -1592,9 +1594,8 @@ mod session_worker_tests {
             let val = ValueBytes::new(DEFAULT_NS, Bytes::copy_from_slice(k.as_bytes()));
             let _ = mem.put(key, val);
         }
-        let (seg, _lo, _hi) =
-            crate::compact::flush_memtable(mem, dir.join(format!("sw-{id}")), id)
-                .expect("flush fixture");
+        let (seg, _lo, _hi) = crate::compact::flush_memtable(mem, dir.join(format!("sw-{id}")), id)
+            .expect("flush fixture");
         seg
     }
 
@@ -1609,12 +1610,7 @@ mod session_worker_tests {
             None,
             Arc::clone(&registry),
         ));
-        CompactionEngine::new(
-            executor,
-            vm,
-            registry,
-            dir.to_path_buf(),
-        )
+        CompactionEngine::new(executor, vm, registry, dir.to_path_buf())
     }
 
     /// Two-slice L0 session end-to-end through the worker pool: slices run
@@ -1631,15 +1627,10 @@ mod session_worker_tests {
         let l1_a = vec![Arc::clone(&seg_l1a)];
         let l1_b = vec![Arc::clone(&seg_l1b)];
 
-        let input_ids: Vec<u64> = [
-            seg_l0a.id(),
-            seg_l0b.id(),
-            seg_l1a.id(),
-            seg_l1b.id(),
-        ]
-        .into_iter()
-        .collect();
-        let broad = |id: u64| crate::levels::KeyRange::new(vec![], vec![0xFF; 8], id);
+        let input_ids: Vec<u64> = [seg_l0a.id(), seg_l0b.id(), seg_l1a.id(), seg_l1b.id()]
+            .into_iter()
+            .collect();
+        let broad = |id: u64| crate::levels::KeyRange::new(vec![], vec![0xff; 8], id);
         let install_job = crate::compaction::CompactionJob::new(
             1,
             CompactionJobType::L0Compaction,
@@ -1661,11 +1652,11 @@ mod session_worker_tests {
         engine.shared.version_manager.update(|version| {
             version.add_to_l0(
                 Arc::clone(&seg_l0a),
-                crate::levels::KeyRange::new(vec![], vec![0xFF; 8], seg_l0a.id()),
+                crate::levels::KeyRange::new(vec![], vec![0xff; 8], seg_l0a.id()),
             );
             version.add_to_l0(
                 Arc::clone(&seg_l0b),
-                crate::levels::KeyRange::new(vec![], vec![0xFF; 8], seg_l0b.id()),
+                crate::levels::KeyRange::new(vec![], vec![0xff; 8], seg_l0b.id()),
             );
             // strictly disjoint L1 ranges — leveled levels hold disjoint
             // segments (KeyRange::overlaps is inclusive at both ends)
@@ -1676,7 +1667,7 @@ mod session_worker_tests {
             );
             version.levels[l1_idx].add_segment(
                 Arc::clone(&seg_l1b),
-                crate::levels::KeyRange::new(vec![b'm'; 1], vec![0xFF; 8], seg_l1b.id()),
+                crate::levels::KeyRange::new(vec![b'm'; 1], vec![0xff; 8], seg_l1b.id()),
             );
         });
         let sid = engine.open_session(2, input_ids, install_job);
@@ -1698,7 +1689,7 @@ mod session_worker_tests {
         .enumerate()
         {
             let out_id = 100 + i as u64;
-            let broad = |id: u64| crate::levels::KeyRange::new(vec![], vec![0xFF; 8], id);
+            let broad = |id: u64| crate::levels::KeyRange::new(vec![], vec![0xff; 8], id);
             let mut slice_job = crate::compaction::CompactionJob::new(
                 100 + i as u64,
                 CompactionJobType::L0Compaction,
@@ -1731,7 +1722,10 @@ mod session_worker_tests {
         while engine.jobs_completed() < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(engine.jobs_completed() >= 1, "session install must complete");
+        assert!(
+            engine.jobs_completed() >= 1,
+            "session install must complete"
+        );
         assert!(
             engine.shared.sessions.lock().is_empty(),
             "session table empty after commit"
