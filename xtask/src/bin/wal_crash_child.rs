@@ -10,24 +10,14 @@ use std::{
     env::args,
     fs::OpenOptions,
     io::Write,
-    os::unix::io::AsRawFd,
     path::PathBuf,
-    process::{
-        exit,
-        id,
-    },
+    process::exit,
 };
 
 use cesiumdb::{
     Db,
     DbOptions,
 };
-use libc::{
-    SIGKILL,
-    fsync,
-    kill,
-};
-
 fn main() {
     let mut argv = args().skip(1);
     let mut db = None;
@@ -65,18 +55,15 @@ fn main() {
                 // the ledger itself survives the kill)
                 writeln!(ledger, "{i}").expect("ledger write");
                 ledger.flush().expect("ledger flush");
-                unsafe {
-                    fsync(ledger.as_raw_fd());
-                }
+                ledger.sync_all().expect("ledger fsync");
             },
             | Err(e) => panic!("write failed before kill: {e}"),
         }
         if i == kill_at {
-            // true process death: no Drop, no flush, no cleanup
-            unsafe {
-                kill(id() as i32, SIGKILL);
-            }
-            unreachable!("SIGKILL");
+            // true process death: no Drop, no flush, no cleanup. abort! is
+            // the portable SIGKILL-equivalent: the process dies immediately,
+            // destructors never run.
+            std::process::abort();
         }
     }
 

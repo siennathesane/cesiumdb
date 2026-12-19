@@ -107,10 +107,11 @@ clock than the provided one, please submit an issue or PR so we can all benefit 
 A `db_bench`-style benchmark binary is included:
 
 ```bash
-cargo build --release --bin bench
+cargo build --release -p xtask --bin bench
 
 # 1M random writes, 400 B values, 8 threads
 ./target/release/bench --benchmarks=fillrandom,stats --num=1000000 --threads=8
+```
 
 # Realistic defaults (exponential level growth, larger memtables)
 ./benchmark.sh fillrandom

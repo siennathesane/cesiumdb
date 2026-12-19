@@ -58,6 +58,8 @@ mod alloc_gate;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -82,7 +84,6 @@ use std::{
         replace,
         take,
     },
-    os::unix::io::AsRawFd,
     path::{
         Path,
         PathBuf,
@@ -108,7 +109,7 @@ use std::{
 };
 
 use crc32c::crc32c;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use libc::{
     F_ALLOCATEALL,
     F_ALLOCATECONTIG,
@@ -118,6 +119,7 @@ use libc::{
     fstore_t,
     off_t,
 };
+#[cfg(unix)]
 use libc::{
     LOCK_EX,
     LOCK_NB,
@@ -515,20 +517,42 @@ impl WalLock {
                 )));
             },
         };
-        // SAFETY: plain flock on a valid fd; LOCK_NB makes contention a
-        // clean failure rather than a hang.
-        let r = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if r != 0 {
-            let e = Error::last_os_error();
-            error!(
-                path = %path.display(),
-                error = ?e,
-                "wal LOCK flock failed (held by another process?)"
-            );
-            return Err(CesiumError::InitializationError(format!(
-                "another process appears to hold the WAL lock {}: {e}",
-                path.display()
-            )));
+        #[cfg(unix)]
+        {
+            // SAFETY: plain flock on a valid fd; LOCK_NB makes contention a
+            // clean failure rather than a hang.
+            let r = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if r != 0 {
+                let e = Error::last_os_error();
+                error!(
+                    path = %path.display(),
+                    error = ?e,
+                    "wal LOCK flock failed (held by another process?)"
+                );
+                return Err(CesiumError::InitializationError(format!(
+                    "another process appears to hold the WAL lock {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows: std's cross-platform advisory lock (LockFileEx under
+            // the hood) — same try-semantics as the unix flock above.
+            match file.try_lock() {
+                | Ok(()) => {},
+                | Err(e) => {
+                    error!(
+                        path = %path.display(),
+                        error = ?e,
+                        "wal LOCK failed (held by another process?)"
+                    );
+                    return Err(CesiumError::InitializationError(format!(
+                        "another process appears to hold the WAL lock {}: {e}",
+                        path.display()
+                    )));
+                },
+            }
         }
         Ok(WalLock { file })
     }
@@ -575,7 +599,13 @@ fn preallocate(file: &File, target: u64) {
             let _ = libc::fallocate(file.as_raw_fd(), 0, 0, target as i64);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
+    {
+        // No portable Windows preallocation; appends still work and ENOSPC
+        // surfaces on write, same as the non-fatal fallback above.
+        let _ = (file, target);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let mut store = fstore_t {
             fst_flags: F_ALLOCATECONTIG,

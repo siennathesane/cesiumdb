@@ -10,8 +10,43 @@
 
 use std::{
     io::BufRead,
+    path::PathBuf,
     process::Command,
+    sync::OnceLock,
 };
+
+/// Absolute path to the crash-child binary. It lives in the `xtask`
+/// package now (not this package's `src/bin`), so `CARGO_BIN_EXE_*` no
+/// longer applies: resolve it once per process — `WAL_CRASH_CHILD`
+/// override, then the shared workspace target dir, building it on demand
+/// the first time it is needed.
+fn wal_crash_child_exe() -> &'static PathBuf {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        if let Some(overridden) = std::env::var_os("WAL_CRASH_CHILD") {
+            return PathBuf::from(overridden);
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let exe = manifest_dir
+            .join("target")
+            .join(profile)
+            .join("wal_crash_child");
+        if !exe.exists() {
+            let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "-q", "-p", "xtask", "--bin", "wal_crash_child"])
+                .status()
+                .expect("spawn cargo to build wal_crash_child");
+            assert!(status.success(), "building wal_crash_child failed");
+        }
+        assert!(exe.exists(), "wal_crash_child binary missing at {exe:?}");
+        exe
+    })
+}
 
 fn db_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -52,7 +87,7 @@ fn kill9_never_loses_acked_writes() {
         let db_dir_i = dir.join(format!("db{trial}"));
         let ledger_i = dir.join(format!("ledger{trial}.txt"));
 
-        let out = Command::new(env!("CARGO_BIN_EXE_wal_crash_child"))
+        let out = Command::new(wal_crash_child_exe())
             .arg("--db")
             .arg(&db_dir_i)
             .arg("--ledger")

@@ -102,7 +102,7 @@ esac
 function check_binaries() {
     if [ ! -x "$CESIUM_BENCH" ]; then
         echo "CesiumDB bench not found. Building..."
-        cargo build --release --bin bench
+        cargo build --release -p xtask --bin bench
     fi
 
     if [ ! -x "$ROCKS_BENCH" ]; then

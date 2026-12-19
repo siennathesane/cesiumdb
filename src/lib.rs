@@ -19,8 +19,6 @@
 // personal preference.
 #![allow(bindings_with_variant_name)]
 
-#[cfg(not(unix))]
-compile_warn!("cesiumdb is not tested on windows");
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("cesiumdb is not supported on 32-bit systems");
 

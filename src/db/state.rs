@@ -1175,6 +1175,7 @@ fn segment_dirs(base_path: &Path) -> Vec<PathBuf> {
 /// Block-truth size of a directory tree: Σ `st_blocks * 512` over its files
 /// (R6-14: quarantined dirs are not open Segments — `size_in_bytes` is
 /// unavailable, and `st_size` lies on sparse preallocations).
+#[cfg(unix)]
 fn dir_block_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = read_dir(dir) {
@@ -1184,6 +1185,25 @@ fn dir_block_bytes(dir: &Path) -> u64 {
                 total += dir_block_bytes(&p);
             } else if let Ok(m) = metadata(&p) {
                 total += m.blocks() * 512;
+            }
+        }
+    }
+    total
+}
+
+/// Windows fallback: no `st_blocks` — byte length is the best available
+/// census (preallocation is a no-op on this platform, so `st_size` does not
+/// lie the way sparse unix preallocations can).
+#[cfg(not(unix))]
+fn dir_block_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_block_bytes(&p);
+            } else if let Ok(m) = metadata(&p) {
+                total += m.len();
             }
         }
     }

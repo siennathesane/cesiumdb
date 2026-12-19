@@ -23,6 +23,8 @@ tasks:
                              (default: --deny; --fix swaps the mode;
                              everything else passes through to
                              cargo-cesium-lints; `--` forwards cargo args)
+  bench [args…]              run the db_bench-style benchmark binary
+                             (args pass through to `bench`)
 
 options:
   -h, --help                 print this message";
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
     }
     match argv.next().as_deref() {
         | Some("lint") => lint(argv.collect()),
+        | Some("bench") => bench(argv.collect()),
         | Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -53,6 +56,37 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("xtask crate always has a parent (the repo root)")
         .to_path_buf()
+}
+
+/// Runs the db_bench-style benchmark binary (formerly `src/bin/bench.rs`,
+/// now `xtask/src/bin/bench.rs`). Builds it first, then execs it with the
+/// caller's arguments. `--release` is the natural mode for benchmarks; the
+/// dev profile works too for smoke runs.
+fn bench(args: Vec<String>) -> ExitCode {
+    let root = repo_root();
+    let status = Command::new("cargo")
+        .args(["build", "-q", "--bin", "bench"])
+        .current_dir(&root)
+        .status();
+    let Ok(status) = status else {
+        eprintln!("error: could not spawn cargo build");
+        return ExitCode::FAILURE;
+    };
+    if !status.success() {
+        eprintln!("error: building bench failed");
+        return ExitCode::FAILURE;
+    }
+
+    // workspace members share the root target dir
+    let bin = root.join("target").join("debug").join("bench");
+    match Command::new(&bin).args(&args).current_dir(&root).status() {
+        | Ok(status) if status.success() => ExitCode::SUCCESS,
+        | Ok(_) => ExitCode::FAILURE,
+        | Err(error) => {
+            eprintln!("error: could not run {}: {error}", bin.display());
+            ExitCode::FAILURE
+        },
+    }
 }
 
 /// Builds the house-lints driver (its own workspace, rustc_private
