@@ -26,3 +26,5 @@ pre-commit:
       glob: "*.{rs}"
     - run: cargo xtask lint --deny
       glob: "*.{rs}"
+    - run: cargo nextest run
+      glob: "*.{rs}"
