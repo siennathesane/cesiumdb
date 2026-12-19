@@ -277,12 +277,6 @@ impl AtomicU128 {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn store(&self, value: u128, order: Ordering) {
-        self.hi.store((value >> 64) as u64, order);
-        self.lo.store(value as u64, order);
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn compare_exchange(
         &self,
         current: u128,
@@ -332,11 +326,6 @@ impl AtomicU128 {
             }
         }
     }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn fetch_sub(&self, val: u128, order: Ordering) -> u128 {
-        self.fetch_add(val.wrapping_neg(), order)
-    }
 }
 
 #[cfg(test)]
@@ -359,10 +348,7 @@ mod x86_atomic_tests {
 
     #[test]
     fn test_basic_operations() {
-        let atomic = AtomicU128::new(0);
-
-        // Test store and load
-        atomic.store(u128::MAX, Ordering::SeqCst);
+        let atomic = AtomicU128::new(u128::MAX);
         assert_eq!(atomic.load(Ordering::SeqCst), u128::MAX);
 
         // Test compare_exchange
@@ -375,7 +361,6 @@ mod x86_atomic_tests {
 
     #[test]
     fn test_edge_values() {
-        let atomic = AtomicU128::new(0);
         let test_values = [
             0u128,
             1u128,
@@ -389,7 +374,8 @@ mod x86_atomic_tests {
         ];
 
         for &value in &test_values {
-            atomic.store(value, Ordering::SeqCst);
+            // the hi/lo split must round-trip through new + load
+            let atomic = AtomicU128::new(value);
             assert_eq!(
                 atomic.load(Ordering::SeqCst),
                 value,
@@ -403,13 +389,9 @@ mod x86_atomic_tests {
     fn test_wrapping_behavior() {
         let atomic = AtomicU128::new(u128::MAX);
 
-        // Test wrapping add
+        // wrapping add: the hi/lo carry must wrap cleanly out of bit 127
         assert_eq!(atomic.fetch_add(1, Ordering::SeqCst), u128::MAX);
         assert_eq!(atomic.load(Ordering::SeqCst), 0);
-
-        // Test wrapping sub
-        assert_eq!(atomic.fetch_sub(1, Ordering::SeqCst), 0);
-        assert_eq!(atomic.load(Ordering::SeqCst), u128::MAX);
     }
 
     #[test]

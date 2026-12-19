@@ -5,13 +5,20 @@
 //! workloads through the crate's counting allocator. Build with
 //! `cargo run --features count_allocs --example alloc_probe` — the probe
 //! only exists (and only measures anything) when the counting allocator
-//! replaces mimalloc.
+//! is installed.
 
 use std::sync::Arc;
 
+// the library installs no allocator in consumer builds; the probe pins the
+// counting allocator so the census actually measures anything
+#[cfg(feature = "count_allocs")]
+#[global_allocator]
+static COUNTING: cesiumdb::count_alloc::CountingAlloc = cesiumdb::count_alloc::CountingAlloc;
+
 fn main() {
     // without the feature the counting allocator isn't installed and the
-    // census would silently measure mimalloc — print nothing, do nothing
+    // census would silently measure the system allocator — print nothing,
+    // do nothing
     #[cfg(feature = "count_allocs")]
     run();
 }

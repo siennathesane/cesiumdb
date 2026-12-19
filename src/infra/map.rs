@@ -25,8 +25,9 @@ use std::{
 };
 
 use bytes::Bytes;
+#[cfg(unix)]
+use memmap2::Advice;
 use memmap2::{
-    Advice,
     Mmap,
     MmapMut,
 };
@@ -380,14 +381,22 @@ impl Map {
 
     #[inline]
     pub fn warn(&self, range: Range<usize>) {
-        let _guard = self.resize_lock.read(); // Hold read lock during access
-        let ptr = self.inner.load(Acquire);
-        // SAFETY: none, this is an unsafe operation as we are dereferencing a
-        // pointer
-        unsafe {
-            let mmap = &*ptr;
-            let inner = &*mmap.get();
-            let _ = inner.advise_range(Advice::WillNeed, range.start, range.end - range.start);
+        #[cfg(unix)]
+        {
+            let _guard = self.resize_lock.read(); // Hold read lock during access
+            let ptr = self.inner.load(Acquire);
+            // SAFETY: none, this is an unsafe operation as we are dereferencing
+            // a pointer
+            unsafe {
+                let mmap = &*ptr;
+                let inner = &*mmap.get();
+                let _ = inner.advise_range(Advice::WillNeed, range.start, range.end - range.start);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // madvise has no Windows equivalent; the hint is best-effort
+            let _ = range;
         }
     }
 
@@ -495,50 +504,72 @@ impl Map {
 
     /// Hint to kernel that we'll need this range soon (prefetch)
     pub fn advise_willneed(&self) -> Result<(), SegmentError> {
-        let _guard = self.resize_lock.read();
-        let ptr = self.inner.load(Acquire);
+        #[cfg(unix)]
+        {
+            let _guard = self.resize_lock.read();
+            let ptr = self.inner.load(Acquire);
 
-        // SAFETY: ptr is valid for the lifetime of the guard
-        unsafe {
-            let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(Advice::WillNeed).map_err(IoError) {
-                error!(error = ?e, "madvise(WillNeed) failed on segment map");
-                return Err(e);
+            // SAFETY: ptr is valid for the lifetime of the guard
+            unsafe {
+                let inner = &*(*ptr).get();
+                if let Err(e) = inner.advise(Advice::WillNeed).map_err(IoError) {
+                    error!(error = ?e, "madvise(WillNeed) failed on segment map");
+                    return Err(e);
+                }
             }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            // madvise has no Windows equivalent; hints are best-effort no-ops
+            Ok(())
+        }
     }
 
     /// Hint to kernel that we'll read sequentially (aggressive readahead)
     pub fn advise_sequential(&self) -> Result<(), SegmentError> {
-        let _guard = self.resize_lock.read();
-        let ptr = self.inner.load(Acquire);
+        #[cfg(unix)]
+        {
+            let _guard = self.resize_lock.read();
+            let ptr = self.inner.load(Acquire);
 
-        // SAFETY: ptr is valid for the lifetime of the guard
-        unsafe {
-            let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(Advice::Sequential).map_err(IoError) {
-                error!(error = ?e, "madvise(Sequential) failed on segment map");
-                return Err(e);
+            // SAFETY: ptr is valid for the lifetime of the guard
+            unsafe {
+                let inner = &*(*ptr).get();
+                if let Err(e) = inner.advise(Advice::Sequential).map_err(IoError) {
+                    error!(error = ?e, "madvise(Sequential) failed on segment map");
+                    return Err(e);
+                }
             }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
     }
 
     /// Hint to kernel that access is random (disable readahead)
     pub fn advise_random(&self) -> Result<(), SegmentError> {
-        let _guard = self.resize_lock.read();
-        let ptr = self.inner.load(Acquire);
+        #[cfg(unix)]
+        {
+            let _guard = self.resize_lock.read();
+            let ptr = self.inner.load(Acquire);
 
-        // SAFETY: ptr is valid for the lifetime of the guard
-        unsafe {
-            let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(Advice::Random).map_err(IoError) {
-                error!(error = ?e, "madvise(Random) failed on segment map");
-                return Err(e);
+            // SAFETY: ptr is valid for the lifetime of the guard
+            unsafe {
+                let inner = &*(*ptr).get();
+                if let Err(e) = inner.advise(Advice::Random).map_err(IoError) {
+                    error!(error = ?e, "madvise(Random) failed on segment map");
+                    return Err(e);
+                }
             }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
     }
 }
 

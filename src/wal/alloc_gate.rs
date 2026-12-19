@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
 //! Steady-state allocation gate for the WAL write path (run with
-//! `--features count_allocs`, which also swaps the crate's mimalloc
-//! global allocator for the counting allocator defined below).
+//! `--features count_allocs`, which installs the counting global
+//! allocator below).
 
 #[cfg(all(test, feature = "count_allocs"))]
 mod alloc_tests {

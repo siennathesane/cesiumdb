@@ -31,6 +31,11 @@ use tempfile::{
     tempdir,
 };
 
+// the library installs no global allocator; benches pin mimalloc so the
+// numbers reflect the allocator used in tuned deployments
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn create_test_segment(dir: &TempDir) -> Arc<Segment> {
     // add a random component to filenames to ensure uniqueness
     let random_id: u64 = rand::random();

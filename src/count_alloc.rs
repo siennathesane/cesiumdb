@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
 //! Counting global allocator (feature `count_allocs`): per-thread
-//! allocation counters for the zero-allocation regression gates. Replaces
-//! the crate's mimalloc global allocator while the feature is enabled.
+//! allocation counters for the zero-allocation regression gates. Installed
+//! as the process-wide global allocator while the feature is enabled.
 
 use std::{
     alloc::{

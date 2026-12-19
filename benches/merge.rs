@@ -22,6 +22,11 @@ use rand::{
     rng,
 };
 
+// the library installs no global allocator; benches pin mimalloc so the
+// numbers reflect the allocator used in tuned deployments
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct TestData {
     tables: Vec<Memtable>,
     _clock: HybridLogicalClock,

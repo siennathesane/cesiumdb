@@ -22,23 +22,18 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("cesiumdb is not supported on 32-bit systems");
 
-// `count_allocs` swaps the mimalloc global allocator for a counting
-// allocator (src/count_alloc.rs) so regression gates can assert
-// allocation counts. Inert by default.
+// `count_allocs` provides a counting global allocator (src/count_alloc.rs)
+// for allocation-count regression gates. The library installs no allocator
+// in consumer builds; the counting allocator becomes the process allocator
+// only when the library itself is built as a test binary. Benches pin
+// mimalloc instead.
 #[cfg(feature = "count_allocs")]
 pub mod count_alloc;
 
 #[cfg(not(feature = "count_allocs"))]
 mod count_alloc {}
 
-#[cfg(not(feature = "count_allocs"))]
-use mimalloc::MiMalloc;
-
-#[cfg(not(feature = "count_allocs"))]
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
-
-#[cfg(feature = "count_allocs")]
+#[cfg(all(feature = "count_allocs", test))]
 #[global_allocator]
 static COUNTING: crate::count_alloc::CountingAlloc = crate::count_alloc::CountingAlloc;
 

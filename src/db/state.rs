@@ -1,6 +1,8 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashSet,
     fs::{
@@ -12,7 +14,6 @@ use std::{
         rename,
     },
     io::Error,
-    os::unix::fs::MetadataExt,
     path::{
         Path,
         PathBuf,

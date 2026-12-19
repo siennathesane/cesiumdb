@@ -23,6 +23,11 @@ use rand::{
     rngs::ThreadRng,
 };
 
+// the library installs no global allocator; benches pin mimalloc so the
+// numbers reflect the allocator used in tuned deployments
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 static KB: usize = 1024;
 // Test fewer sizes to reduce memory pressure
 static PAYLOAD_SIZES: [usize; 4] = [KB, 4 * KB, 16 * KB, 32 * KB];

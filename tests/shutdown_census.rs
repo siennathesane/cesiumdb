@@ -24,6 +24,68 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Failure forensics: dump everything durability-relevant about `dir` to
+/// stderr. nextest captures this and prints it in the failure report, so a
+/// CI-only loss (e.g. shutdown_cycles_census_wal_on on the ARM matrix legs)
+/// pins down which tier — WAL files, HIGHWATER, segments, manifest — dropped
+/// the data. Best-effort: every read failure prints as `-`.
+fn dump_state(label: &str, dir: &std::path::Path) {
+    eprintln!("census dump [{label}] {dir:?}");
+    let wal = dir.join("wal");
+    let mut names = vec![];
+    if let Ok(entries) = std::fs::read_dir(&wal) {
+        for e in entries.flatten() {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            names.push(format!("{} ({len}B)", e.file_name().to_string_lossy()));
+        }
+    }
+    names.sort();
+    eprintln!(
+        "  wal files: {}",
+        if names.is_empty() {
+            "-".into()
+        } else {
+            names.join(", ")
+        }
+    );
+    let hw = std::fs::read(wal.join("HIGHWATER"))
+        .ok()
+        .and_then(|d| (d.len() >= 16).then(|| u64::from_le_bytes(d[8..16].try_into().unwrap())));
+    eprintln!("  highwater: {:?}", hw);
+    let segs = disk_ids(dir)
+        .into_iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "  segments: {}",
+        if segs.is_empty() { "-".into() } else { segs }
+    );
+    match cesiumdb::manifest_census(dir) {
+        | Ok((l0, _, levels)) => {
+            let mut ids: Vec<u64> = l0.into_iter().collect();
+            for (_, lv) in levels {
+                ids.extend(lv);
+            }
+            ids.sort();
+            let joined = ids
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "  manifest segments: {}",
+                if joined.is_empty() {
+                    "-".into()
+                } else {
+                    joined
+                }
+            );
+        },
+        | Err(e) => eprintln!("  manifest segments: replay failed: {e}"),
+    }
+}
+
 fn open_opts(path: &std::path::Path, wal: bool) -> std::sync::Arc<cesiumdb::Db> {
     let mut opts = cesiumdb::DbOptions::new();
     opts.data_dir(path.to_path_buf());
@@ -89,6 +151,7 @@ fn census_cycles(tag: &str, wal: bool, cycles: usize) {
                 // durability comes from the WAL; close() must NOT seal
                 let before = disk_ids(&dir);
                 expected = before;
+                dump_state(&format!("cycle {cycle} pre-close"), &dir);
                 db.close().expect("close");
             } else {
                 // WAL off: the shutdown seal completes the owed flush
@@ -96,6 +159,7 @@ fn census_cycles(tag: &str, wal: bool, cycles: usize) {
             }
         }
 
+        dump_state(&format!("cycle {cycle} post-close"), &dir);
         let after = disk_ids(&dir);
         let (manifest, ranges) = manifest_ids(&dir);
 
@@ -125,6 +189,7 @@ fn census_cycles(tag: &str, wal: bool, cycles: usize) {
 
         // every surviving key reads back after reopen (spot check)
         let db = open_opts(&dir, wal);
+        dump_state(&format!("cycle {cycle} reopened"), &dir);
         let probe = format!("cycle{cycle}-key000123");
         let got = db.get(probe.as_bytes()).expect("get").is_some();
         assert!(
