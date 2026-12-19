@@ -42,6 +42,7 @@ use crate::{
 /// Manifest writer with burst-commit containment
 pub struct ManifestWriter {
     file: File,
+    #[allow(dead_code)] // reserved for the compaction redesign
     base_path: PathBuf,
     /// write offset — the file's logical length (appends are sequential)
     offset: u64,
@@ -137,6 +138,7 @@ impl ManifestWriter {
     }
 
     /// Append a VersionEdit to the manifest. Fail-fast when poisoned (R7-5).
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn append_edit(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
         if self.poisoned {
             return Err(ManifestError::Poisoned);
@@ -230,27 +232,32 @@ impl ManifestWriter {
     }
 
     /// True once a burst has failed and the writer refuses all further work.
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
 
     /// Get the number of entries written
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn entry_count(&self) -> u64 {
         self.entries_written.load(Ordering::Acquire)
     }
 
     /// Get the current file size in bytes
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn file_size(&self) -> u64 {
         self.bytes_written.load(Ordering::Acquire)
     }
 
     /// Cumulative bytes ever appended (never rewound) — the R6-8 flow
     /// counter; `file_size` remains the stock gauge.
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn bytes_appended_total(&self) -> u64 {
         self.bytes_appended_total.load(Ordering::Acquire)
     }
 
     /// Returns the base path for the manifest directory
+    #[allow(dead_code)] // reserved for the compaction redesign
     pub fn base_path(&self) -> &PathBuf {
         &self.base_path
     }
@@ -412,6 +419,6 @@ mod tests {
             crate::manifest_reader::ManifestReader::recover_with_quality(temp_dir.path(), 7)
                 .unwrap();
         let vs = recovered.version_set.expect("burst replayed");
-        assert!(vs.l0.is_empty(), "remove landed");
+        assert!(vs.segments.is_empty(), "remove landed");
     }
 }

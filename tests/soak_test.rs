@@ -1094,7 +1094,7 @@ async fn run_soak_test(
 fn print_final_report(
     metrics: &MetricsCollector,
     workload: &Arc<dyn Workload>,
-    db: &Arc<Db>,
+    _db: &Arc<Db>,
     _config: &SoakConfig,
 ) {
     let snapshot = metrics.snapshot();
@@ -1160,12 +1160,6 @@ fn print_final_report(
             println!("  Verification: FAILED ✗");
         }
         println!();
-    }
-
-    // Compaction stats
-    if let Ok(stats) = db.compaction_stats() {
-        println!("Compaction Stats:");
-        println!("{}", stats);
     }
 }
 
@@ -1251,457 +1245,6 @@ async fn soak_extended_mixed() {
     let workload: Arc<dyn Workload> = Arc::new(MixedWorkload::new(&config, verifier));
 
     run_soak_test(config, workload).await.unwrap();
-}
-
-// ============================================================================
-// 20 GiB Sustained Write Soak Test
-// ============================================================================
-//
-// This test validates compaction backpressure by writing 20 GiB of data
-// and monitoring throughput over time. If compaction cannot keep up with
-// flushes, L0 files will accumulate, frozen memtables will pile up, and
-// write throughput will degrade.
-//
-// Usage:
-//   cargo test --test soak_test soak_20gib_write_sustained -- --ignored
-// --nocapture
-//
-// Environment variables:
-//   SOAK_20GIB_TARGET_GB    Target data size in GiB (default: 20)
-//   SOAK_20GIB_VALUE_SIZE   Value size in bytes (default: 1024)
-//   SOAK_20GIB_BATCH_SIZE   Batch size per write (default: 100)
-//   SOAK_20GIB_WORKERS      Number of writer threads (default:
-// available_parallelism)   SOAK_20GIB_MAX_DURATION_SECS  Max test duration
-// (default: 600)
-
-#[derive(Debug, Clone)]
-struct SustainedWriteConfig {
-    target_bytes: u64,
-    value_size: usize,
-    batch_size: usize,
-    num_workers: usize,
-    max_duration_secs: u64,
-    metrics_interval_secs: u64,
-}
-
-impl SustainedWriteConfig {
-    fn from_env() -> Self {
-        let target_gb: f64 = Self::env_or("SOAK_20GIB_TARGET_GB", 20.0f64);
-        Self {
-            target_bytes: (target_gb * 1024.0 * 1024.0 * 1024.0) as u64,
-            value_size: Self::env_or("SOAK_20GIB_VALUE_SIZE", 1024usize),
-            batch_size: Self::env_or("SOAK_20GIB_BATCH_SIZE", 100usize),
-            num_workers: Self::env_or(
-                "SOAK_20GIB_WORKERS",
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4),
-            ),
-            max_duration_secs: Self::env_or("SOAK_20GIB_MAX_DURATION_SECS", 600u64),
-            metrics_interval_secs: 5,
-        }
-    }
-
-    fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
-        std::env::var(key)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    }
-}
-
-struct SustainedWriteMetrics {
-    bytes_written: AtomicU64,
-    ops_written: AtomicU64,
-    batches_written: AtomicU64,
-    start_time: Instant,
-}
-
-impl SustainedWriteMetrics {
-    fn new() -> Self {
-        Self {
-            bytes_written: AtomicU64::new(0),
-            ops_written: AtomicU64::new(0),
-            batches_written: AtomicU64::new(0),
-            start_time: Instant::now(),
-        }
-    }
-
-    fn record_batch(&self, entries: usize, value_size: usize) {
-        self.batches_written.fetch_add(1, Ordering::Relaxed);
-        self.ops_written
-            .fetch_add(entries as u64, Ordering::Relaxed);
-        // Approximate bytes: key (~32) + value + overhead (~48)
-        let bytes_per_entry = 32 + value_size + 48;
-        self.bytes_written
-            .fetch_add((entries * bytes_per_entry) as u64, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> SustainedWriteSnapshot {
-        let bytes = self.bytes_written.load(Ordering::Relaxed);
-        let ops = self.ops_written.load(Ordering::Relaxed);
-        let batches = self.batches_written.load(Ordering::Relaxed);
-        let elapsed = self.start_time.elapsed().as_secs_f64();
-        SustainedWriteSnapshot {
-            bytes_written: bytes,
-            ops_written: ops,
-            batches_written: batches,
-            elapsed_secs: elapsed,
-            ops_per_sec: if elapsed > 0.0 {
-                ops as f64 / elapsed
-            } else {
-                0.0
-            },
-            bytes_per_sec: if elapsed > 0.0 {
-                bytes as f64 / elapsed
-            } else {
-                0.0
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SustainedWriteSnapshot {
-    bytes_written: u64,
-    ops_written: u64,
-    batches_written: u64,
-    elapsed_secs: f64,
-    ops_per_sec: f64,
-    bytes_per_sec: f64,
-}
-
-fn spawn_sustained_writer(
-    db: Arc<Db>,
-    config: SustainedWriteConfig,
-    worker_id: usize,
-    metrics: Arc<SustainedWriteMetrics>,
-    shutdown: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut rng = rand::rng();
-        let mut batch = Vec::with_capacity(config.batch_size);
-        let mut idx: u64 = 0;
-
-        while !shutdown.load(Ordering::Relaxed) {
-            batch.clear();
-
-            for _ in 0..config.batch_size {
-                // Use worker-specific key space to avoid contention
-                let key = format!("sustained_{:03}_{:014}", worker_id, idx);
-                let value = generate_value(config.value_size, rng.random::<u64>());
-                batch.push(Put(key, value, db.time()));
-                idx += 1;
-            }
-
-            match db.batch(&batch) {
-                | Ok(()) => {
-                    metrics.record_batch(batch.len(), config.value_size);
-                },
-                | Err(e) => {
-                    eprintln!("Worker {} batch error: {:?}", worker_id, e);
-                    thread::sleep(Duration::from_millis(10));
-                },
-            }
-        }
-    })
-}
-
-fn spawn_sustained_reporter(
-    db: Arc<Db>,
-    metrics: Arc<SustainedWriteMetrics>,
-    shutdown: Arc<AtomicBool>,
-    interval_secs: u64,
-    target_bytes: u64,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut last_snapshot = metrics.snapshot();
-        let mut peak_ops_per_sec: f64 = 0.0;
-        let mut min_ops_per_sec: f64 = f64::MAX;
-        let mut last_compaction_jobs = 0u64;
-        let mut last_compaction_read = 0u64;
-        let mut last_compaction_written = 0u64;
-
-        println!(
-            "\n{:>8} | {:>10} | {:>10} | {:>10} | {:>8} | {:>6} | {:>6} | {:>8} | {:>8} | {:>10} | {:>10} | {:>10} | {:>10}",
-            "Time",
-            "Value GB",
-            "Disk GB",
-            "Target GB",
-            "Ops/s",
-            "L0",
-            "Frozen",
-            "Queued",
-            "Active",
-            "CmpJob/s",
-            "CmpRdMB/s",
-            "CmpWrMB/s",
-            "Pattern"
-        );
-        println!("{}", "-".repeat(155));
-
-        while !shutdown.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(interval_secs));
-
-            let current = metrics.snapshot();
-            let delta_time = current.elapsed_secs - last_snapshot.elapsed_secs;
-            let delta_ops = current
-                .ops_written
-                .saturating_sub(last_snapshot.ops_written);
-            let instant_ops = if delta_time > 0.0 {
-                delta_ops as f64 / delta_time
-            } else {
-                0.0
-            };
-
-            peak_ops_per_sec = peak_ops_per_sec.max(instant_ops);
-            if instant_ops > 0.0 {
-                min_ops_per_sec = min_ops_per_sec.min(instant_ops);
-            }
-
-            let gb_written = current.bytes_written as f64 / (1024.0 * 1024.0 * 1024.0);
-            let target_gb = target_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-
-            // Fetch database stats
-            let vstats = db.version_stats();
-            let l0_count = vstats.l0_segments;
-            let disk_gb = vstats.total_size as f64 / (1024.0 * 1024.0 * 1024.0);
-            let frozen_count = db.frozen_memtable_count();
-            let (queued, active, pattern, compaction_jobs, compaction_read, compaction_written) =
-                match db.compaction_stats() {
-                    | Ok(stats) => {
-                        let jobs = stats.completed_jobs;
-                        let read = stats.bytes_compacted_read;
-                        let written = stats.bytes_compacted_written;
-                        (
-                            stats.queued_jobs,
-                            stats.in_progress_jobs,
-                            format!("sessions={}", stats.in_progress_jobs),
-                            jobs,
-                            read,
-                            written,
-                        )
-                    },
-                    | Err(_) => (0, 0, "N/A".to_string(), 0, 0, 0),
-                };
-
-            let delta_jobs = compaction_jobs.saturating_sub(last_compaction_jobs);
-            let delta_read = compaction_read.saturating_sub(last_compaction_read);
-            let delta_written = compaction_written.saturating_sub(last_compaction_written);
-            let jobs_per_sec = if delta_time > 0.0 {
-                delta_jobs as f64 / delta_time
-            } else {
-                0.0
-            };
-            let read_mb_per_sec = if delta_time > 0.0 {
-                delta_read as f64 / (1024.0 * 1024.0) / delta_time
-            } else {
-                0.0
-            };
-            let write_mb_per_sec = if delta_time > 0.0 {
-                delta_written as f64 / (1024.0 * 1024.0) / delta_time
-            } else {
-                0.0
-            };
-
-            println!(
-                "{:>8.1}s | {:>10.2} | {:>10.2} | {:>10.2} | {:>8.0} | {:>6} | {:>6} | {:>8} | {:>8} | {:>10.2} | {:>10.2} | {:>10.2} | {:>10}",
-                current.elapsed_secs,
-                gb_written,
-                disk_gb,
-                target_gb,
-                instant_ops,
-                l0_count,
-                frozen_count,
-                queued,
-                active,
-                jobs_per_sec,
-                read_mb_per_sec,
-                write_mb_per_sec,
-                pattern
-            );
-
-            // Safety valve: if frozen memtables exceed a dangerous threshold,
-            // warn that memory pressure is building
-            if frozen_count > 64 {
-                eprintln!(
-                    "\n⚠️  WARNING: {} frozen memtables - memory pressure high. \
-                     Backpressure may not be effective.",
-                    frozen_count
-                );
-            }
-
-            last_snapshot = current;
-            last_compaction_jobs = compaction_jobs;
-            last_compaction_read = compaction_read;
-            last_compaction_written = compaction_written;
-        }
-
-        // Final summary
-        let final_snap = metrics.snapshot();
-        let degradation = if peak_ops_per_sec > 0.0 {
-            let ratio = min_ops_per_sec / peak_ops_per_sec;
-            ratio
-        } else {
-            1.0
-        };
-
-        println!("\n=== 20 GiB Sustained Write Summary ===");
-        println!(
-            "Total written: {:.2} GB ({:.1}% of target)",
-            final_snap.bytes_written as f64 / (1024.0 * 1024.0 * 1024.0),
-            (final_snap.bytes_written as f64 / target_bytes as f64) * 100.0
-        );
-        println!("Total ops: {}", final_snap.ops_written);
-        println!("Total batches: {}", final_snap.batches_written);
-        println!("Duration: {:.1}s", final_snap.elapsed_secs);
-        println!("Average throughput: {:.0} ops/sec", final_snap.ops_per_sec);
-        println!("Peak throughput: {:.0} ops/sec", peak_ops_per_sec);
-        println!("Min throughput: {:.0} ops/sec", min_ops_per_sec);
-        println!(
-            "Degradation ratio (min/peak): {:.2} {}",
-            degradation,
-            if degradation < 0.5 {
-                "⚠️ SIGNIFICANT DEGRADATION"
-            } else {
-                "✓"
-            }
-        );
-
-        // Final compaction stats
-        if let Ok(stats) = db.compaction_stats() {
-            let cmp_read_gb = stats.bytes_compacted_read as f64 / (1024.0 * 1024.0 * 1024.0);
-            let cmp_write_gb = stats.bytes_compacted_written as f64 / (1024.0 * 1024.0 * 1024.0);
-            println!("Compaction jobs completed: {}", stats.completed_jobs);
-            println!("Compaction bytes read: {:.2} GB", cmp_read_gb);
-            println!("Compaction bytes written: {:.2} GB", cmp_write_gb);
-        }
-    })
-}
-
-#[tokio::test]
-#[ignore]
-async fn soak_20gib_write_sustained() {
-    let config = SustainedWriteConfig::from_env();
-    let target_gb = config.target_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-
-    println!("\n=== CesiumDB 20 GiB Sustained Write Soak Test ===");
-    println!(
-        "Target: {:.1} GiB | Value size: {} B | Batch: {} | Workers: {}",
-        target_gb, config.value_size, config.batch_size, config.num_workers
-    );
-    println!();
-
-    // Setup database with modest memtables to bound memory usage.
-    // The focus is disk throughput during compaction, not memory throughput.
-    let db_path = PathBuf::from("/tmp/cesiumdb_test_20gib_write");
-    let _ = fs::remove_dir_all(&db_path);
-
-    let mut opts = DbOptions::default();
-    opts.data_dir(db_path.clone())
-        .memtable_size(64 * 1024 * 1024) // 64 MiB memtables
-        .max_memtables(8); // max 512 MiB frozen memtable memory
-
-    let db = Db::open(opts).unwrap();
-
-    let metrics = Arc::new(SustainedWriteMetrics::new());
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    // Spawn writers
-    let workers: Vec<_> = (0..config.num_workers)
-        .map(|id| {
-            spawn_sustained_writer(
-                db.clone(),
-                config.clone(),
-                id,
-                metrics.clone(),
-                shutdown.clone(),
-            )
-        })
-        .collect();
-
-    // Spawn reporter
-    let reporter = spawn_sustained_reporter(
-        db.clone(),
-        metrics.clone(),
-        shutdown.clone(),
-        config.metrics_interval_secs,
-        config.target_bytes,
-    );
-
-    // Monitor until target reached or max duration exceeded
-    let start = Instant::now();
-    loop {
-        thread::sleep(Duration::from_secs(1));
-
-        let bytes = metrics.bytes_written.load(Ordering::Relaxed);
-        let elapsed = start.elapsed().as_secs();
-
-        if bytes >= config.target_bytes {
-            println!(
-                "\n🎯 Target reached: {:.2} GB written",
-                bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
-            break;
-        }
-
-        if elapsed >= config.max_duration_secs {
-            println!("\n⏱️ Max duration ({:}s) reached", config.max_duration_secs);
-            break;
-        }
-    }
-
-    // Shutdown
-    shutdown.store(true, Ordering::SeqCst);
-    for w in workers {
-        let _ = w.join();
-    }
-    let _ = reporter.join();
-
-    // Final assertions
-    let final_bytes = metrics.bytes_written.load(Ordering::Relaxed);
-    let final_ops = metrics.ops_written.load(Ordering::Relaxed);
-
-    assert!(final_ops > 0, "No operations were written");
-
-    // We should reach at least 90% of target within max duration
-    let completion_ratio = final_bytes as f64 / config.target_bytes as f64;
-    println!(
-        "\nFinal completion: {:.1}% ({:.2} / {:.2} GB)",
-        completion_ratio * 100.0,
-        final_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        target_gb
-    );
-
-    // Allow the test to pass even if we don't hit 100% - this is a performance
-    // characterization test, not a hard correctness test. But we should write
-    // at least 50% of target.
-    assert!(
-        completion_ratio >= 0.50,
-        "Only wrote {:.1}% of target - compaction backpressure may be too aggressive",
-        completion_ratio * 100.0
-    );
-
-    // Check disk usage - with file deletion, amplification should be < 3x
-    let disk_bytes = calculate_dir_size(&db_path);
-    let write_amplification = disk_bytes as f64 / final_bytes.max(1) as f64;
-    println!(
-        "\nDisk usage: {:.2} GB, Write amplification: {:.2}x",
-        disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        write_amplification
-    );
-
-    // With proper compaction and file deletion, amplification should be
-    // well under 4x. The tiered→leveled architecture gives ~3-4x for
-    // write-heavy workloads; future optimizations (larger tiered bases,
-    // universal compaction) will push this below 3x.
-    assert!(
-        write_amplification < 4.0,
-        "Write amplification {:.2}x is too high - expected < 4.0x. Files may not be deleting.",
-        write_amplification
-    );
-
-    println!("\nTest completed ✓");
 }
 
 // ============================================================================
@@ -1916,9 +1459,6 @@ fn spawn_churn_reporter(
         let mut last = metrics.snapshot();
         let mut peak_ops_per_sec: f64 = 0.0;
         let mut min_ops_per_sec: f64 = f64::MAX;
-        let mut last_compaction_jobs = 0u64;
-        let mut last_compaction_read = 0u64;
-        let mut last_compaction_written = 0u64;
 
         println!(
             "\n{:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>10} | {:>10} | {:>10} | {:>10} | {:>6} | {:>6}",
@@ -1960,40 +1500,8 @@ fn spawn_churn_reporter(
             let disk_gb = vstats.total_size as f64 / (1024.0 * 1024.0 * 1024.0);
             let frozen_count = db.frozen_memtable_count();
 
-            let (queued, active, compaction_jobs, compaction_read, compaction_written) =
-                match db.compaction_stats() {
-                    | Ok(stats) => (
-                        stats.queued_jobs,
-                        stats.in_progress_jobs,
-                        stats.completed_jobs,
-                        stats.bytes_compacted_read,
-                        stats.bytes_compacted_written,
-                    ),
-                    | Err(_) => (0, 0, 0, 0, 0),
-                };
-
-            let delta_jobs = compaction_jobs.saturating_sub(last_compaction_jobs);
-            let delta_read = compaction_read.saturating_sub(last_compaction_read);
-            let delta_written = compaction_written.saturating_sub(last_compaction_written);
-
-            let jobs_per_sec = if delta_time > 0.0 {
-                delta_jobs as f64 / delta_time
-            } else {
-                0.0
-            };
-            let read_mb_per_sec = if delta_time > 0.0 {
-                delta_read as f64 / (1024.0 * 1024.0) / delta_time
-            } else {
-                0.0
-            };
-            let write_mb_per_sec = if delta_time > 0.0 {
-                delta_written as f64 / (1024.0 * 1024.0) / delta_time
-            } else {
-                0.0
-            };
-
             println!(
-                "{:>8.1}s | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.2} | {:>6} | {:>10} | {:>10} | {:>10.2} | {:>10.2} | {:>10.2} | {:>6}",
+                "{:>8.1}s | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.0} | {:>8.2} | {:>6} | {}",
                 current.elapsed_secs,
                 ops_per_sec,
                 (current.gets.saturating_sub(last.gets)) as f64 / delta_time.max(0.001),
@@ -2002,11 +1510,6 @@ fn spawn_churn_reporter(
                 (current.scans.saturating_sub(last.scans)) as f64 / delta_time.max(0.001),
                 disk_gb,
                 vstats.l0_segments,
-                queued,
-                active,
-                jobs_per_sec,
-                read_mb_per_sec,
-                write_mb_per_sec,
                 frozen_count,
             );
 
@@ -2018,9 +1521,6 @@ fn spawn_churn_reporter(
             }
 
             last = current;
-            last_compaction_jobs = compaction_jobs;
-            last_compaction_read = compaction_read;
-            last_compaction_written = compaction_written;
         }
     })
 }
@@ -2208,20 +1708,21 @@ async fn soak_20gib_churn() {
     );
     println!("Space amplification: {:.2}x", space_amplification);
 
-    // Write amplification from compaction stats
-    if let Ok(stats) = db.compaction_stats() {
-        let cmp_read_gb = stats.bytes_compacted_read as f64 / (1024.0 * 1024.0 * 1024.0);
-        let cmp_write_gb = stats.bytes_compacted_written as f64 / (1024.0 * 1024.0 * 1024.0);
+    // Write amplification from engine io stats
+    {
+        let io = db.io_stats();
+        let cmp_written_gb = io.compact_bytes_written() as f64 / (1024.0 * 1024.0 * 1024.0);
         let user_bytes = prepop_bytes + final_snap.bytes_written;
         let write_amplification =
-            (user_bytes + stats.bytes_compacted_written) as f64 / user_bytes.max(1) as f64;
+            (user_bytes + io.compact_bytes_written()) as f64 / user_bytes.max(1) as f64;
 
-        println!("Compaction jobs: {}", stats.completed_jobs);
-        println!("Compaction read: {:.2} GB", cmp_read_gb);
-        println!("Compaction written: {:.2} GB", cmp_write_gb);
         println!(
             "User bytes written: {:.2} GB",
             user_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        println!(
+            "Compaction written (engine counters): {:.2} GB",
+            cmp_written_gb
         );
         println!("Write amplification: {:.2}x", write_amplification);
 

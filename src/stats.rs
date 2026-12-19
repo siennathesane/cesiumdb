@@ -17,9 +17,9 @@ pub(crate) struct Stats {
     pub(crate) current_threads: AtomicUsize,
 }
 
-/// Deepest level the per-level byte counters track. Levels beyond this roll
-/// into the last bucket; a 9-deep LSM with fanout 10 already holds more data
-/// than any single disk.
+/// Deepest level the per-level byte counters track. The counters are kept
+/// for `IoStatsSnapshot` API compatibility while compaction is being
+/// redesigned; nothing books into them, so every cell reads zero.
 pub(crate) const MAX_TRACKED_LEVEL: usize = 8;
 
 /// Cumulative bytes written by memtable flushes — the flushed segment's
@@ -29,7 +29,9 @@ pub(crate) static FLUSH_BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// Cumulative number of successful memtable flushes.
 pub(crate) static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Cumulative compaction bytes written, indexed by the job's output level.
+/// Per-level compaction byte counters. KEPT FOR API COMPATIBILITY ONLY:
+/// compaction is being redesigned and nothing books into these — every
+/// cell stays zero ([`IoStatsSnapshot::compact_by_level`]).
 pub(crate) static COMPACT_WRITE_BYTES_BY_LEVEL: [AtomicU64; MAX_TRACKED_LEVEL + 1] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -42,7 +44,7 @@ pub(crate) static COMPACT_WRITE_BYTES_BY_LEVEL: [AtomicU64; MAX_TRACKED_LEVEL + 
     AtomicU64::new(0),
 ];
 
-/// Cumulative compaction bytes read, indexed by the job's input level.
+/// Per-level compaction read counter twin (kept for API compatibility).
 pub(crate) static COMPACT_READ_BYTES_BY_LEVEL: [AtomicU64; MAX_TRACKED_LEVEL + 1] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -75,64 +77,28 @@ pub(crate) fn orphan_census() -> (u64, u64) {
     )
 }
 
-/// Shadow IO (R2-3/R6-4/R8-13): real device bytes written by producer
-/// classes that never became visible data — aborted/reaped session outputs
-/// and seal rollbacks. Excluded from productive WA by declaration, surfaced
-/// so every nonzero entry can carry its DIAG'd cause.
-pub(crate) static SHADOW_BYTES_SESSION: AtomicU64 = AtomicU64::new(0);
+/// Shadow IO: real device bytes written by producer classes that never
+/// became visible data — abandoned seal pairs (§16 rollback). The session
+/// producer and the shadow-read ledger died with the compaction engine;
+/// the `IoStatsSnapshot` fields stay for API compatibility and read zero.
 pub(crate) static SHADOW_BYTES_FLUSH: AtomicU64 = AtomicU64::new(0);
 
-/// Shadow byte producer tags (R8-13).
+/// Shadow byte producer tags.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ShadowProducer {
-    /// aborted / reaped / orphaned session outputs
-    Session,
-    /// abandoned seal pairs (§16 rollback)
+    /// abandoned seal pairs (§16 rollback) — the only live producer while
+    /// compaction is being redesigned
     Flush,
 }
 
-pub(crate) fn record_shadow(producer: ShadowProducer, bytes: u64) {
-    match producer {
-        | ShadowProducer::Session => {
-            SHADOW_BYTES_SESSION.fetch_add(bytes, Ordering::Relaxed);
-        },
-        | ShadowProducer::Flush => {
-            SHADOW_BYTES_FLUSH.fetch_add(bytes, Ordering::Relaxed);
-        },
-    }
+pub(crate) fn record_shadow(_producer: ShadowProducer, bytes: u64) {
+    SHADOW_BYTES_FLUSH.fetch_add(bytes, Ordering::Relaxed);
 }
 
 pub(crate) fn shadow_bytes() -> (u64, u64) {
-    (
-        SHADOW_BYTES_SESSION.load(Ordering::Relaxed),
-        SHADOW_BYTES_FLUSH.load(Ordering::Relaxed),
-    )
-}
-
-/// Shadow READS (R10-4): device reads of sessions that never committed —
-/// the read-side twin of R2-3. Booked at abort from the session's folded
-/// read telemetry.
-pub(crate) static SHADOW_READS_SESSION: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn record_shadow_read(producer: ShadowProducer, bytes: u64) {
-    if let ShadowProducer::Session = producer {
-        SHADOW_READS_SESSION.fetch_add(bytes, Ordering::Relaxed);
-    }
-}
-
-/// Cumulative compaction IO totals (D7b — the executor's cumulative atomics
-/// block is deleted; totals roll up from the same per-level arrays the
-/// per-level rows print from, so totals and rows can never diverge).
-pub(crate) fn compaction_totals() -> (u64, u64) {
-    let mut read = 0u64;
-    let mut written = 0u64;
-    for cell in COMPACT_READ_BYTES_BY_LEVEL.iter() {
-        read += cell.load(Ordering::Relaxed);
-    }
-    for cell in COMPACT_WRITE_BYTES_BY_LEVEL.iter() {
-        written += cell.load(Ordering::Relaxed);
-    }
-    (read, written)
+    // (session, flush): the session slot is always zero while compaction is
+    // being redesigned — the field shape is part of IoStatsSnapshot's API.
+    (0, SHADOW_BYTES_FLUSH.load(Ordering::Relaxed))
 }
 
 /// Records one flush completion's on-disk size.
@@ -141,37 +107,25 @@ pub(crate) fn record_flush(bytes_written: u64) {
     FLUSH_BYTES_WRITTEN.fetch_add(bytes_written, Ordering::Relaxed);
 }
 
-/// Records one installed compaction's I/O against its input/output levels.
-/// Sessions and plain jobs both funnel through [`crate::compaction::executor`]
-/// installs, so this is the single accounting point.
-pub(crate) fn record_compaction(
-    input_level: u8,
-    output_level: u8,
-    bytes_read: u64,
-    bytes_written: u64,
-) {
-    let read_idx = (input_level as usize).min(MAX_TRACKED_LEVEL);
-    let write_idx = (output_level as usize).min(MAX_TRACKED_LEVEL);
-    COMPACT_READ_BYTES_BY_LEVEL[read_idx].fetch_add(bytes_read, Ordering::Relaxed);
-    COMPACT_WRITE_BYTES_BY_LEVEL[write_idx].fetch_add(bytes_written, Ordering::Relaxed);
-}
-
 /// Point-in-time engine I/O totals for write-amplification accounting.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IoStatsSnapshot {
     pub flush_count: u64,
     pub flush_bytes_written: u64,
-    /// `(bytes_read, bytes_written)` per level; index = level number,
-    /// level 0 accumulates only reads (nothing is ever written *to* L0).
+    /// `(bytes_read, bytes_written)` per level; index = level number.
+    /// All zeros while compaction is being redesigned — the field is part
+    /// of the public API shape.
     pub compact_by_level: [(u64, u64); MAX_TRACKED_LEVEL + 1],
     /// shadow IO by producer: `(session, flush)` — real device bytes that
-    /// never became visible data (aborted sessions, seal rollbacks);
-    /// excluded from productive WA by declaration (R6-4/R8-13).
+    /// never became visible data (seal rollbacks); excluded from productive
+    /// WA by declaration. The session slot reads zero while compaction is
+    /// being redesigned.
     pub shadow_bytes: (u64, u64),
-    /// shadow READS of sessions that never committed (R10-4).
+    /// shadow READS of sessions that never committed — always zero while
+    /// compaction is being redesigned (field kept for API compatibility).
     pub shadow_reads: u64,
     /// orphan census (R10-10): quarantined dirs + their block-truth bytes —
-    /// the operator alarm is the orphan_bytes slope (§20).
+    /// the operator alarm is the orphan_bytes slope.
     pub orphan_dirs: u64,
     pub orphan_bytes: u64,
 }
@@ -200,7 +154,7 @@ pub fn io_stats_snapshot() -> IoStatsSnapshot {
             )
         }),
         shadow_bytes: shadow_bytes(),
-        shadow_reads: SHADOW_READS_SESSION.load(Ordering::Relaxed),
+        shadow_reads: 0,
         orphan_dirs: ORPHAN_DIRS.load(Ordering::Relaxed),
         orphan_bytes: ORPHAN_BYTES.load(Ordering::Relaxed),
     }
@@ -210,43 +164,30 @@ pub fn io_stats_snapshot() -> IoStatsSnapshot {
 mod tests {
     use super::*;
 
-    /// §25.5 / R10-13: the WA identity holds IN-TREE — the cumulative
-    /// totals equal the sum of the per-level rows exactly (both read from
-    /// the same arrays; this test pins it so a future second booking site
-    /// cannot make totals and rows diverge).
+    /// The per-level compaction counters stay pinned at zero while
+    /// compaction is being redesigned — a nonzero cell means a booking
+    /// site came back without the engine.
     #[test]
-    fn compaction_totals_equal_per_level_sum() {
-        let before = compaction_totals();
-        record_compaction(0, 1, 111, 0);
-        record_compaction(1, 2, 222, 333);
-        record_compaction(7, 7, 44, 55);
-
-        let after = compaction_totals();
+    fn compaction_counters_stay_zero() {
         let snapshot = io_stats_snapshot();
-        let row_sum_read: u64 = snapshot.compact_by_level.iter().map(|(r, _)| r).sum();
-        let row_sum_written: u64 = snapshot.compact_by_level.iter().map(|(_, w)| w).sum();
-
-        assert_eq!(after.0 - before.0, 111 + 222 + 44);
-        assert_eq!(after.1 - before.1, 333 + 55);
-        assert_eq!(
-            after.1, row_sum_written,
-            "totals must equal the per-level row sum exactly"
+        assert!(
+            snapshot
+                .compact_by_level
+                .iter()
+                .all(|(r, w)| *r == 0 && *w == 0)
         );
-        let _ = row_sum_read;
+        assert_eq!(snapshot.shadow_reads, 0);
+        assert_eq!(snapshot.shadow_bytes.0, 0);
     }
 
-    /// Shadow booking round-trips through the snapshot (R10-4/R10-10).
+    /// Shadow booking round-trips through the snapshot (R10-10).
     #[test]
     fn shadow_and_orphan_census_surface() {
         let s0 = io_stats_snapshot();
-        record_shadow(ShadowProducer::Session, 1000);
         record_shadow(ShadowProducer::Flush, 200);
-        record_shadow_read(ShadowProducer::Session, 300);
         record_orphans(4, 8000);
         let s1 = io_stats_snapshot();
-        assert_eq!(s1.shadow_bytes.0 - s0.shadow_bytes.0, 1000);
         assert_eq!(s1.shadow_bytes.1 - s0.shadow_bytes.1, 200);
-        assert_eq!(s1.shadow_reads - s0.shadow_reads, 300);
         assert_eq!(s1.orphan_dirs, 4);
         assert_eq!(s1.orphan_bytes, 8000);
     }

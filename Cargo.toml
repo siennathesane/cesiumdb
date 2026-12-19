@@ -3,8 +3,8 @@ name = "cesiumdb"
 description = "Blazing fast, persistent key-value store for Rust"
 license = "GPL-3.0"
 repository = "https://github.com/siennathesane/cesiumdb"
-authors = ["Sienna Meridian Satterwhite <sienna@linux.com>"]
-version = "0.2.2"
+authors = ["Sienna Meridian Satterwhite <sienna@r3t.io>"]
+version = "0.3.0"
 edition = "2024"
 
 [lints.rust]

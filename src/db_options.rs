@@ -86,9 +86,9 @@ impl DbOptions {
     /// Sets the data directory for persistent storage.
     ///
     /// When set, enables:
-    /// - Background compaction threads
     /// - Persistent Segment storage
     /// - Automatic flush-to-disk
+    /// - The background flusher + WAL
     pub fn data_dir(&mut self, path: std::path::PathBuf) -> &mut Self {
         self.engine_opts = self.engine_opts.clone().base_path(path);
         self
@@ -104,10 +104,9 @@ impl DbOptions {
         self
     }
 
-    /// Sets the target segment size (chop target) in bytes — wired DIRECTLY
-    /// to its single live consumer, `SchedulerConfig::target_segment_size`
-    /// (R4-9/R12-5: the storage-side copy of this knob had zero readers, the
-    /// exact "default never reached" bug class).
+    /// Sets the target segment size in bytes. Inert: compaction is being
+    /// redesigned; the value lands in the placeholder scheduler config and
+    /// has no consumer until it lands.
     pub fn target_segment_size(&mut self, size: u64) -> &mut Self {
         let mut scheduler = self.engine_opts.scheduler_config.clone();
         scheduler.target_segment_size = size;
@@ -123,7 +122,8 @@ impl DbOptions {
         self
     }
 
-    /// Sets the compaction scheduler configuration.
+    /// Sets the compaction scheduler configuration. Inert: compaction is
+    /// being redesigned; the config is stored but nothing consumes it.
     pub fn scheduler_config(&mut self, config: SchedulerConfig) -> &mut Self {
         self.engine_opts = self.engine_opts.clone().scheduler_config(config);
         self
@@ -215,13 +215,12 @@ impl DbOptions {
             },
         };
 
-        let (curr_memtable, version_manager, frozen_memtables, slowdown_us) = {
+        let (curr_memtable, version_manager, frozen_memtables) = {
             let guard = state.lock();
             (
                 guard.current_memtable(),
                 Arc::clone(&guard.version_manager),
                 guard.frozen_memtables_arc(),
-                Arc::clone(&guard.slowdown_us),
             )
         };
 
@@ -237,7 +236,6 @@ impl DbOptions {
             ln_reads: AtomicU64::new(0),
             wal,
             stalls: crate::compaction::StallMetrics::default(),
-            slowdown_us: Arc::clone(&slowdown_us),
         };
 
         Ok(Arc::new(Db {

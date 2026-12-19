@@ -16,12 +16,14 @@ use bytes::Bytes;
 
 use crate::{
     errs::ManifestError,
-    levels::VersionSet,
     manifest::{
         EditEntry,
         ManifestHeader,
     },
-    version::VersionEdit,
+    version::{
+        VersionEdit,
+        VersionSet,
+    },
 };
 
 /// Manifest reader for recovery
@@ -220,20 +222,12 @@ impl ManifestReader {
 
         // final-state integrity: a failed ADD whose segment is still
         // live in the recovered version is missing data — refuse to open.
-        for (level, segment_id) in failed_adds {
-            let live = match level {
-                | None => version
-                    .l0_key_ranges
-                    .iter()
-                    .any(|r| r.segment_id == segment_id),
-                // levels[] is indexed by level_num - 1 (R3-3: the historical
-                // `get(lvl as usize)` checked one level too high, making the
-                // integrity check dead code for every Leveled level)
-                | Some(lvl) => lvl
-                    .checked_sub(1)
-                    .and_then(|idx| version.levels.get(idx as usize))
-                    .is_some_and(|l| l.key_ranges.iter().any(|r| r.segment_id == segment_id)),
-            };
+        // (Flat version set: every live segment is in `key_ranges`.)
+        for (_level, segment_id) in failed_adds {
+            let live = version
+                .key_ranges
+                .iter()
+                .any(|r| r.segment_id == segment_id);
             if live {
                 return Err(ManifestError::CorruptEntry {
                     offset: 0,
@@ -514,14 +508,10 @@ mod probe_regress {
         let recovered = ManifestReader::recover_with_quality(base, 7).unwrap();
         let version = recovered.version_set.expect("version present");
         println!(
-            "quality={:?} l0={} total_segments={:?}",
+            "quality={:?} segments={} total_size={}",
             recovered.quality,
-            version.l0.len(),
-            version
-                .levels
-                .iter()
-                .map(|l| l.segments.len())
-                .collect::<Vec<_>>()
+            version.segments.len(),
+            version.total_size
         );
 
         // bookkeeping live-set: pure add/remove accounting, no opens
@@ -561,30 +551,13 @@ mod probe_regress {
             kind_counts
         );
 
-        // sample ranges per level
-        for level in &version.levels {
+        // sample the flat segment list
+        for range in version.key_ranges.iter().take(10) {
             println!(
-                "L{}: segments={} ranges={} first_range={:?}",
-                level.level_num,
-                level.segments.len(),
-                level.key_ranges.len(),
-                level
-                    .key_ranges
-                    .first()
-                    .map(|r| (r.segment_id, r.start.len(), r.end.len()))
-            );
-        }
-
-        // the probe key: ns 0 + "user1000000000000000"
-        let mut key = vec![0u8; 8];
-        key.extend_from_slice(b"user1000000000000000");
-        for level in &version.levels {
-            let hit = level.find_segment_for_key_binary(&key);
-            println!(
-                "L{} binary_search({:?}) = {:?}",
-                level.level_num,
-                key.len(),
-                hit
+                "seg {}: range_len=({}, {})",
+                range.segment_id,
+                range.start.len(),
+                range.end.len()
             );
         }
     }
@@ -601,14 +574,9 @@ mod probe_regress2 {
         }
         let recovered = ManifestReader::recover_with_quality(base, 7).unwrap();
         println!(
-            "read_probe_db: quality={:?} l0={:?} per_level={:?}",
+            "read_probe_db: quality={:?} segments={:?}",
             recovered.quality,
-            recovered.version_set.as_ref().map(|v| v.l0.len()),
-            recovered.version_set.as_ref().map(|v| v
-                .levels
-                .iter()
-                .map(|l| l.segments.len())
-                .collect::<Vec<_>>())
+            recovered.version_set.as_ref().map(|v| v.segments.len())
         );
         let _ = ManifestReader::open(base);
     }
@@ -631,7 +599,7 @@ mod probe_regress3 {
         println!("truncated_at={:?} edits={}", truncated, edits.len());
         let mut fails = 0usize;
         for edit in &edits {
-            if let Err(e) = edit.apply(&mut crate::levels::VersionSet::new(0, 7), base) {
+            if let Err(e) = edit.apply(&mut crate::version::VersionSet::new(0, 7), base) {
                 fails += 1;
                 {
                     let (lvl, sid, empty_range) = match edit {

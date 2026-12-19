@@ -15,10 +15,7 @@ use std::{
         },
     },
     thread,
-    time::{
-        Duration,
-        Instant,
-    },
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -40,6 +37,7 @@ use crate::{
     DbScanIterator,
     ReadAmpStats,
     VersionStats,
+    compaction::StallSource,
     db_options::Batch,
     errs::MemtableError as MtError,
     keypair::{
@@ -76,13 +74,11 @@ pub(crate) struct DbInner {
     /// Write-ahead log: `None` when disabled or when the
     /// database is in-memory (no base_path).
     pub(crate) wal: Option<std::sync::Arc<crate::wal::WalManager>>,
-    /// Write-stall telemetry, split by source: the L0-stop gate and the
-    /// frozen-memtable-capacity gate are different failure modes with
-    /// different fixes; conflating them made stall attribution impossible.
+    /// Write-stall telemetry, split by source: with the compaction-driven
+    /// L0 rail gone (compaction is being redesigned), only the
+    /// frozen-memtable-capacity gate fires; the L0 fields stay for the
+    /// public `StallSnapshot` shape and read zero.
     pub(crate) stalls: crate::compaction::StallMetrics,
-    /// Graded writer-slowdown µs, published by the compaction controller
-    /// (design M3): read pre-insert; 0 ⇒ no delay
-    pub(crate) slowdown_us: Arc<AtomicU64>,
 }
 
 /// L0 fan-in below which point reads probe segments sequentially instead
@@ -131,15 +127,15 @@ impl DbInner {
             }
         }
 
-        // 3. Check L0-L7 via VersionManager (no state lock)
+        // 3. Check segments via VersionManager (no state lock).
+        //
+        // The version set is FLAT (compaction is being redesigned): one
+        // ordered list of flushed segments. Walk it NEWEST-first (reverse id
+        // order — ids allocate monotonically at flush) and let each
+        // segment's bloom filter gate the probe. No range pre-filter: flush
+        // ranges may overlap, and a bloom probe is ~100ns.
         {
             let version = self.version_manager.current();
-
-            // Check L0 (newest to oldest - reverse chronological)
-            // L0 must be checked sequentially because newer segments override
-            // older ones We need to search by key prefix (ns + key) to find any
-            // version Since timestamps are stored as (u128::MAX - ts),
-            // newest=0, oldest=u128::MAX
 
             // Prepare key without timestamp for bloom filter checks.
             // Use SmallVec to avoid heap allocation for typical key sizes.
@@ -148,14 +144,11 @@ impl DbInner {
             key_for_bloom.extend_from_slice(&ns.to_le_bytes());
             key_for_bloom.extend_from_slice(user_key);
 
-            // Check L0 segments in reverse chronological order (newest first).
-            // A bloom-miss probe is ~100ns, while dispatching into the read
-            // pool costs a task round trip (~20-30us under load) — stay
-            // sequential until the fan-out genuinely amortizes (measured
-            // 2026-09-25: a threshold of 2 put point reads ~3x behind
-            // RocksDB on fillrandom-workload reads).
-            if version.l0.len() <= L0_PARALLEL_THRESHOLD {
-                for segment in version.l0.iter().rev() {
+            // Stay sequential while the fan-out doesn't amortize a read-pool
+            // task round trip (~20-30us under load) against ~100ns bloom
+            // probes.
+            if version.segments.len() <= L0_PARALLEL_THRESHOLD {
+                for segment in version.segments.iter().rev() {
                     self.l0_reads.fetch_add(1, Ordering::Relaxed);
                     match segment.get(&key_for_bloom) {
                         | Ok(Some(val_bytes)) => {
@@ -170,40 +163,19 @@ impl DbInner {
                     }
                 }
             } else {
-                let l0_results: Vec<Result<Option<Bytes>, crate::errs::SegmentError>> =
+                let results: Vec<Result<Option<Bytes>, crate::errs::SegmentError>> =
                     self.read_pool.install(|| {
                         version
-                            .l0
+                            .segments
                             .par_iter()
                             .map(|segment| segment.get(&key_for_bloom))
                             .collect()
                     });
                 // Results are in forward order (oldest first), so iterate
                 // backwards to preserve newest-first semantics.
-                for result in l0_results.into_iter().rev() {
+                for result in results.into_iter().rev() {
                     self.l0_reads.fetch_add(1, Ordering::Relaxed);
                     match result {
-                        | Ok(Some(val_bytes)) => {
-                            let val = ValueBytes::deserialize(val_bytes);
-                            if val.is_tombstone() {
-                                return Ok(None);
-                            }
-                            return Ok(Some(val));
-                        },
-                        | Ok(None) => {},
-                        | Err(e) => return Err(CesiumError::SegmentError(e)),
-                    }
-                }
-            }
-
-            // Check L1-L7 sequentially from newest level to oldest. Every
-            // level is Leveled (U1): key_ranges and segments are permuted in
-            // lockstep, so the range search lands on the segment directly —
-            // no by-id re-scan of the level.
-            for level in &version.levels {
-                if let Some(segment) = level.find_segment_for_key(&key_for_bloom) {
-                    self.ln_reads.fetch_add(1, Ordering::Relaxed);
-                    match segment.get(&key_for_bloom) {
                         | Ok(Some(val_bytes)) => {
                             let val = ValueBytes::deserialize(val_bytes);
                             if val.is_tombstone() {
@@ -292,12 +264,15 @@ impl DbInner {
             }
         }
 
-        // 3. Add L0-L7 segment iterators under state lock
+        // 3. Add segment iterators. The version set is FLAT (compaction is
+        // being redesigned): every segment can overlap every other, so all
+        // of them join the merge, oldest first — the same order the old L0
+        // path used, so MergeIterator's newest-wins tie-breaking is
+        // unchanged.
         {
             let version = self.version_manager.current();
 
-            // Add L0 segments (can overlap, so all must be scanned)
-            for segment in &version.l0 {
+            for segment in &version.segments {
                 let iter = match segment.scan(lower_key.clone(), upper_key.clone()) {
                     | Ok(i) => i,
                     | Err(e) => return Err(CesiumError::SegmentError(e)),
@@ -305,14 +280,6 @@ impl DbInner {
                 iters
                     .push(Box::new(iter)
                         as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
-            }
-
-            // Add segments from L1-L7. Every level is Leveled (U1): one lazy
-            // chaining iterator that opens each segment only when the scan
-            // reaches it.
-            for level in &version.levels {
-                let iter = level.scan(lower_key.clone(), upper_key.clone());
-                iters.push(Box::new(iter) as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
             }
         }
 
@@ -325,58 +292,16 @@ impl DbInner {
         })
     }
 
-    /// Block until the compaction manager indicates writes may proceed.
-    /// Stall telemetry enters/exits here: the L0-stop gate is one of the two
-    /// distinct stall sources (the other is frozen-memtable capacity). The
-    /// gate is checked BEFORE entering the telemetry scope — a pass-through
-    /// check is not a stall, and counting it as one buried the real signal
-    /// under one event per operation.
-    fn stall_if_needed(&self) {
-        let should_stall = {
-            let guard = self.state.lock();
-            guard.should_stall_writes()
-        };
-        if !should_stall {
-            return;
-        }
-        let guard = self
-            .stalls
-            .enter(crate::compaction::stall::StallSource::L0Stop);
-        loop {
-            let should_stall = {
-                let guard = self.state.lock();
-                guard.should_stall_writes()
-            };
-            if !should_stall {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        drop(guard);
-    }
+    /// Block until writes may proceed.
+    ///
+    /// The compaction-driven L0 stop rail is gone (compaction is being
+    /// redesigned) — this now only observes the frozen-memtable-capacity
+    /// gate, which `wait_for_frozen_capacity` owns. Kept as a no-op pass so
+    /// the write path's call shape survives the redesign.
+    fn stall_if_needed(&self) {}
 
-    /// Graded writer throttle (M3): the compaction coordinator publishes a
-    /// slowdown in microseconds that ramps with L0 backlog from the trigger
-    /// toward the stop rail. Consuming it HERE — before the hard gate —
-    /// shapes the write tail: many writes delayed tens-to-hundreds of
-    /// microseconds instead of a few writers stalled for tens of
-    /// milliseconds at the rail.
-    fn apply_write_slowdown(&self) {
-        let us = self.slowdown_us.load(Ordering::Relaxed);
-        if us == 0 {
-            return;
-        }
-        if us < 400 {
-            // microsecond-scale waits spin: sleep granularity on this
-            // platform is coarser than the graded levels themselves
-            let deadline = Instant::now() + Duration::from_micros(us);
-            while Instant::now() < deadline {
-                std::hint::spin_loop();
-            }
-        } else {
-            thread::sleep(Duration::from_micros(us));
-        }
-    }
+    /// Graded writer throttle: the compaction controller that published
+    /// the slowdown is gone (compaction is being redesigned) — removed.
 
     /// Helper: write the remaining portion of a batch, swapping memtables as
     /// needed. Deduplicates the retry logic used by the partial-write,
@@ -432,7 +357,6 @@ impl DbInner {
         &self,
         ops: &[Batch<K, V>],
     ) -> Result<(), CesiumError> {
-        self.apply_write_slowdown();
         self.stall_if_needed();
 
         // SmallVec: the dominant single-op put allocates nothing here — the
@@ -589,9 +513,7 @@ impl DbInner {
         if frozen < limit as usize {
             return Ok(());
         }
-        let guard = self
-            .stalls
-            .enter(crate::compaction::stall::StallSource::Frozen);
+        let guard = self.stalls.enter(StallSource::Frozen);
         loop {
             let (frozen, fatal, closed) = {
                 let guard = self.state.lock();

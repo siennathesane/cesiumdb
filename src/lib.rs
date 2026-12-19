@@ -22,7 +22,7 @@
 #[cfg(not(unix))]
 compile_warn!("cesiumdb is not tested on windows");
 #[cfg(not(target_pointer_width = "64"))]
-compile_warn!("cesiumdb is not tested on 32-bit systems");
+compile_error!("cesiumdb is not supported on 32-bit systems");
 
 // `count_allocs` swaps the mimalloc global allocator for a counting
 // allocator (src/count_alloc.rs) so regression gates can assert
@@ -44,7 +44,10 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[global_allocator]
 static COUNTING: crate::count_alloc::CountingAlloc = crate::count_alloc::CountingAlloc;
 
-#[allow(unused)]
+#[allow(
+    unused,
+    reason = "Not actually unused, but the compiler can't see that the `benchmarks` feature is enabled in some contexts."
+)]
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -85,13 +88,12 @@ bench_pub_mod!(compact);
 
 bench_pub_mod!(compaction);
 pub mod errs;
-mod fence;
 mod hash;
 pub mod hlc;
 mod index;
 pub(crate) mod io;
 bench_pub_mod!(keypair);
-bench_pub_mod!(levels);
+pub(crate) mod key_range;
 pub(crate) mod manifest;
 pub(crate) mod manifest_reader;
 pub(crate) mod manifest_writer;
@@ -100,6 +102,7 @@ bench_pub_mod!(map);
 bench_pub_mod!(memtable);
 bench_pub_mod!(merge);
 pub(crate) mod peek;
+pub(crate) mod registry;
 bench_pub_mod!(raw_entry);
 bench_pub_mod!(segment);
 bench_pub_mod!(segment_builder);
@@ -170,17 +173,14 @@ pub fn manifest_census(
             .map_err(|e| CesiumError::ManifestError(e))?;
     let mut l0_ids = std::collections::BTreeSet::new();
     let mut l0_ranges = Vec::new();
-    let mut level_ids: Vec<(u8, Vec<u64>)> = Vec::new();
+    // third slot kept: per-level id lists — always empty in the flat model
+    let level_ids: Vec<(u8, Vec<u64>)> = Vec::new();
     if let Some(vs) = recovered.version_set {
-        for r in &vs.l0_key_ranges {
+        // Flat version set: every segment reports as "L0"; level_ids stays
+        // empty while compaction is being redesigned.
+        for r in &vs.key_ranges {
             l0_ids.insert(r.segment_id);
             l0_ranges.push((r.start.clone(), r.end.clone()));
-        }
-        for level in &vs.levels {
-            let ids: Vec<u64> = level.key_ranges.iter().map(|r| r.segment_id).collect();
-            if !ids.is_empty() {
-                level_ids.push((level.level_num, ids));
-            }
         }
     }
     Ok((l0_ids, l0_ranges, level_ids))
@@ -356,42 +356,32 @@ impl Db {
 
     /// Triggers a manual compaction of the entire database.
     ///
-    /// This is a synchronous operation that will compact all levels.
-    /// Useful for:
-    /// - Reclaiming space after deletions
-    /// - Optimizing read performance
-    /// - Forcing cleanup of old versions
+    /// Compaction is being redesigned from the ground up; the engine is
+    /// removed. This entry point remains for API compatibility and panics
+    /// until the new implementation lands.
+    ///
+    /// # Panics
+    /// Always — `todo!` until the compaction redesign lands.
     pub fn compact(&self) -> Result<(), CesiumError> {
-        // R11-3: clone the manager out — the state mutex (which every
-        // writer takes) must never be held across a manual compaction pass.
-        let manager = self.inner.state.lock().compaction_manager.clone();
-        if let Some(ref manager) = manager {
-            manager.compact();
-        }
-        Ok(())
+        todo!("compaction is being redesigned from the ground up")
     }
 
     /// Returns current compaction statistics.
     ///
-    /// This provides insights into:
-    /// - Number of queued/in-progress/completed jobs
-    /// - Parallel execution utilization
-    /// - Current workload pattern
+    /// Compaction is being redesigned from the ground up; the engine is
+    /// removed. This entry point remains for API compatibility and panics
+    /// until the new implementation lands.
+    ///
+    /// # Panics
+    /// Always — `todo!` until the compaction redesign lands.
     pub fn compaction_stats(&self) -> Result<CompactionStats, CesiumError> {
-        let guard = self.inner.state.lock();
-        match guard.compaction_stats() {
-            | Some(stats) => Ok(stats),
-            | None => Err(CesiumError::CompactionError(
-                crate::errs::CompactionError::NotInitialized,
-            )),
-        }
+        todo!("compaction is being redesigned from the ground up")
     }
 
     /// Returns current version statistics.
     ///
     /// Provides:
-    /// - L0 segment count
-    /// - Total segment count across all levels
+    /// - Segment count (the version set is flat)
     /// - Total database size in bytes
     /// - Current sequence number
     pub fn version_stats(&self) -> VersionStats {
@@ -399,9 +389,10 @@ impl Db {
     }
 
     /// Snapshot of cumulative engine I/O: flush bytes and per-level
-    /// compaction bytes read/written. Combined with the WAL byte counter
-    /// this yields write amplification: total bytes written to storage
-    /// per byte of user data.
+    /// compaction byte counters (all zero while compaction is being
+    /// redesigned — the counters stay for API compatibility). Combined with
+    /// the WAL byte counter this yields write amplification: total bytes
+    /// written to storage per byte of user data.
     pub fn io_stats(&self) -> crate::stats::IoStatsSnapshot {
         crate::stats::io_stats_snapshot()
     }
@@ -412,8 +403,9 @@ impl Db {
     }
 
     /// Snapshot of write-stall telemetry: entry counts, cumulative stalled
-    /// time, and currently-blocked writers, split by gate (L0-stop rail vs
-    /// frozen-memtable capacity).
+    /// time, and currently-blocked writers, split by gate. The
+    /// compaction-driven L0 rail no longer fires (compaction is being
+    /// redesigned); the frozen-memtable-capacity gate is live.
     pub fn stall_stats(&self) -> StallSnapshot {
         self.inner.stall_snapshot()
     }

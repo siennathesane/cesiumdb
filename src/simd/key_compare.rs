@@ -1,5 +1,8 @@
 //! SIMD-optimized key comparison
-#![allow(unused)]
+#![allow(
+    unused,
+    reason = "Architecture-specific configs are not always reachable by the compiler."
+)]
 //! Provides vectorized key comparison operations that are significantly
 //! faster than byte-by-byte comparison for keys longer than 16 bytes.
 
@@ -111,6 +114,7 @@ fn simd_memcmp_eq(a: &[u8], b: &[u8]) -> Ordering {
     }
 
     #[allow(unreachable_code)]
+    // this is not actually unreachable but the compiler thinks it is.
     a.cmp(b)
 }
 

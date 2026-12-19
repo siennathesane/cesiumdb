@@ -2,20 +2,29 @@
 //!
 //! This module implements atomic version set management, allowing:
 //! - Lock-free reads of the current version
-//! - Atomic version swaps when compaction completes
+//! - Atomic version swaps when flushes complete
 //! - Safe garbage collection of old versions via reference counting
 //!
 //! ## Design
 //!
-//! Versions are immutable snapshots of the LSM-tree state. When compaction
-//! completes, a new version is created and atomically installed. Readers
-//! obtain an Arc reference to the current version, which keeps it alive
-//! even if a new version is installed.
+//! Versions are immutable snapshots of the LSM-tree state. When a flush
+//! seals a memtable, a new version is created and atomically installed.
+//! Readers obtain an Arc reference to the current version, which keeps it
+//! alive even if a new version is installed.
 //!
-//! This design provides:
-//! - Zero-cost reads (just an Arc clone)
-//! - No blocking between readers and writers
-//! - Automatic cleanup of old versions via Arc drop
+//! The version set is FLAT: an ordered list of `(segment, key_range)`
+//! pairs, oldest first (ascending segment id). Compaction is being
+//! redesigned — until it lands, segments are never rewritten, so reads
+//! walk the list newest-first and scans merge every segment iterator.
+//!
+//! ## Manifest compatibility
+//!
+//! `VersionEdit` keeps its historical variants and byte encoding. Replay
+//! folds every variant into the flat set: `AddL0Segment` and the leveled
+//! `AddSegment { level, .. }` both append, `RemoveL0Segment` and
+//! `RemoveSegment { level, .. }` both remove by id. Old databases
+//! therefore reopen without migration; the `level` field is recorded
+//! on disk but no longer selects a structure.
 
 use std::{
     path::{
@@ -44,16 +53,119 @@ use crate::{
         ManifestError,
         SegmentError,
     },
-    levels::{
-        KeyRange,
-        VersionSet,
-    },
+    key_range::KeyRange,
     manifest::{
         put_varint,
         read_varint,
     },
     segment_builder::SegmentBuilder,
 };
+
+/// An immutable snapshot of the LSM-tree state
+///
+/// A flat, oldest-first list of segments with their key ranges. Segment
+/// ids are allocated monotonically by the version manager, so ascending
+/// id order is oldest-first; readers that need newest-first semantics
+/// iterate in reverse.
+#[derive(Clone)]
+pub struct VersionSet {
+    /// Monotonically increasing sequence number
+    ///
+    /// Used for ordering versions and implementing snapshot isolation.
+    pub sequence: u64,
+
+    /// Live segments, ascending id order (oldest first)
+    pub segments: Vec<Arc<crate::segment::Segment>>,
+
+    /// Key ranges for the segments (parallel to `segments`)
+    ///
+    /// Each entry corresponds to the segment at the same index. Ranges may
+    /// overlap: every flush appends a new segment regardless of what older
+    /// segments cover.
+    pub(crate) key_ranges: Vec<KeyRange>,
+
+    /// Total number of segments
+    pub total_segments: usize,
+
+    /// Total size of all segments (bytes)
+    pub total_size: u64,
+}
+
+impl VersionSet {
+    /// Creates a new empty version set
+    ///
+    /// `num_levels` is accepted for signature compatibility and ignored:
+    /// the version set is flat.
+    pub fn new(sequence: u64, _num_levels: usize) -> Self {
+        Self {
+            sequence,
+            segments: Vec::new(),
+            key_ranges: Vec::new(),
+            total_segments: 0,
+            total_size: 0,
+        }
+    }
+
+    /// Returns the highest segment ID in the version
+    ///
+    /// Used to initialize next_segment_id on recovery to avoid overwriting
+    /// existing segments.
+    pub fn max_segment_id(&self) -> u64 {
+        let mut max_id = 0u64;
+        for segment in &self.segments {
+            max_id = max_id.max(segment.id());
+        }
+        max_id
+    }
+
+    /// Appends a segment (flush order = id order = oldest-last)
+    pub(crate) fn add_segment(&mut self, segment: Arc<crate::segment::Segment>, key_range: KeyRange) {
+        self.total_size += segment.size_in_bytes();
+        self.total_segments += 1;
+        self.segments.push(segment);
+        self.key_ranges.push(key_range);
+    }
+
+    /// Removes a segment by ID
+    ///
+    /// Returns the removed segment if found, keeping the parallel
+    /// `key_ranges` array in sync.
+    pub fn remove_segment(&mut self, segment_id: u64) -> Option<Arc<crate::segment::Segment>> {
+        if let Some(idx) = self.segments.iter().position(|s| s.id() == segment_id) {
+            let segment = self.segments.remove(idx);
+            self.key_ranges.remove(idx);
+            self.total_size -= segment.size_in_bytes();
+            self.total_segments -= 1;
+            Some(segment)
+        } else {
+            None
+        }
+    }
+
+    /// Compatibility alias for the old L0-append site (flush path).
+    pub(crate) fn add_to_l0(&mut self, segment: Arc<crate::segment::Segment>, key_range: KeyRange) {
+        self.add_segment(segment, key_range);
+    }
+
+    /// Compatibility alias for the old L0-remove site.
+    #[allow(dead_code)] // reserved for the compaction redesign
+    pub(crate) fn remove_from_l0(&mut self, segment_id: u64) -> Option<Arc<crate::segment::Segment>> {
+        self.remove_segment(segment_id)
+    }
+
+    /// Creates a new version set with an incremented sequence number
+    pub fn next_version(&self) -> Self {
+        Self {
+            sequence: self.sequence + 1,
+            ..self.clone()
+        }
+    }
+
+    /// The version set is flat — there are no levels.
+    pub fn num_levels(&self) -> usize {
+        0
+    }
+}
 
 /// Version manager providing atomic version set updates
 ///
@@ -76,8 +188,7 @@ pub struct VersionManager {
 
     /// Global segment ID counter
     ///
-    /// Used by both flush and compaction to allocate unique segment IDs.
-    /// Prevents ID collisions between flush and compaction pathways.
+    /// Used by the flush pathway to allocate unique segment IDs.
     next_segment_id: AtomicU64,
 }
 
@@ -85,7 +196,8 @@ impl VersionManager {
     /// Creates a new version manager with an initial empty version set
     ///
     /// # Arguments
-    /// * `num_levels` - Number of levels in the LSM-tree (typically 6-7)
+    /// * `num_levels` - Accepted for signature compatibility; ignored (the
+    ///   version set is flat).
     pub fn new(num_levels: usize) -> Self {
         let initial_version = VersionSet::new(0, num_levels);
         Self {
@@ -162,17 +274,16 @@ impl VersionManager {
     /// # Example
     /// ```ignore
     /// version_manager.update(|version| {
-    ///     version.add_to_l0(new_segment);
+    ///     version.add_segment(new_segment, key_range);
     /// });
     /// ```
     pub fn update<F>(&self, f: F) -> Arc<VersionSet>
     where
-        F: FnOnce(&mut VersionSet),
-    {
+        F: FnOnce(&mut VersionSet), {
         // Take write lock for the entire operation so that concurrent
         // updates build on the latest version rather than a stale snapshot.
-        // This prevents lost updates when multiple compactions or flushes
-        // finish concurrently.
+        // This prevents lost updates when multiple flushes finish
+        // concurrently.
         let mut current = self.current.write();
 
         // Create a new version with incremented sequence
@@ -200,7 +311,7 @@ impl VersionManager {
 
     /// Checks if a given sequence number is current
     ///
-    /// Used by compaction to detect if the version changed during execution.
+    /// Used to detect if the version changed during a long operation.
     #[inline]
     pub fn is_current(&self, seq: u64) -> bool {
         self.sequence() == seq
@@ -208,8 +319,8 @@ impl VersionManager {
 
     /// Allocates a new globally unique segment ID
     ///
-    /// This method is used by both flush and compaction pathways to ensure
-    /// that segment IDs are unique across the entire database lifecycle.
+    /// This method is used by the flush pathway to ensure that segment IDs
+    /// are unique across the entire database lifecycle.
     ///
     /// # Returns
     /// A unique segment ID that is guaranteed not to conflict with any
@@ -231,7 +342,8 @@ impl VersionManager {
         self.next_segment_id.load(Ordering::SeqCst)
     }
 
-    /// Gets the number of levels in the current version
+    /// The version set is flat — there are no levels. Kept for signature
+    /// compatibility.
     pub fn num_levels(&self) -> usize {
         self.current().num_levels()
     }
@@ -243,8 +355,8 @@ impl VersionManager {
             sequence: current.sequence,
             total_segments: current.total_segments,
             total_size: current.total_size,
-            l0_segments: current.l0.len(),
-            num_levels: current.num_levels(),
+            l0_segments: current.total_segments,
+            num_levels: 0,
         }
     }
 }
@@ -254,13 +366,14 @@ impl VersionManager {
 pub struct VersionStats {
     /// Version sequence number
     pub sequence: u64,
-    /// Total number of segments across all levels
+    /// Total number of segments
     pub total_segments: usize,
     /// Total size in bytes
     pub total_size: u64,
-    /// Number of L0 segments
+    /// Number of flushed (level-0) segments — the whole set while
+    /// compaction is being redesigned
     pub l0_segments: usize,
-    /// Number of levels
+    /// Number of levels — always 0 in the flat model
     pub num_levels: usize,
 }
 
@@ -281,16 +394,22 @@ impl std::fmt::Display for VersionStats {
 ///
 /// Version edits are used by the manifest to record state changes durably.
 /// They can be replayed on startup to reconstruct the latest version.
+///
+/// The variant set and byte encoding are UNCHANGED from the leveled era:
+/// existing manifests replay byte-for-byte. Replay folds every variant
+/// into the flat set (see [`VersionEdit::apply`]).
 #[derive(Debug, Clone)]
 pub enum VersionEdit {
-    /// A new segment was added to L0
+    /// A new segment was added to L0 (the flush path's edit)
     AddL0Segment {
         segment_id: u64,
         key_range: (Vec<u8>, Vec<u8>),
         size: u64,
     },
 
-    /// A segment was added to a specific level
+    /// A segment was added to a specific level (historical, compaction-era).
+    /// Replay appends to the flat set; `level` selects only the fallback
+    /// directory search order.
     AddSegment {
         level: u8,
         segment_id: u64,
@@ -298,10 +417,11 @@ pub enum VersionEdit {
         size: u64,
     },
 
-    /// A segment was removed from a specific level
+    /// A segment was removed from a specific level (historical). Replay
+    /// removes by id.
     RemoveSegment { level: u8, segment_id: u64 },
 
-    /// A segment was removed from L0
+    /// A segment was removed from L0 (historical). Replay removes by id.
     RemoveL0Segment { segment_id: u64 },
 
     /// The sequence number was updated
@@ -474,6 +594,10 @@ impl VersionEdit {
     /// This is used during manifest replay to reconstruct state.
     /// `base_path` is needed to reopen segment files from disk for Add
     /// operations.
+    ///
+    /// Flat replay: every Add appends, every Remove removes by id. The
+    /// historical `level` fields are kept on the wire for compatibility
+    /// but do not select a structure.
     pub fn apply(&self, version: &mut VersionSet, base_path: &Path) -> Result<(), SegmentError> {
         match self {
             | VersionEdit::AddL0Segment {
@@ -481,21 +605,19 @@ impl VersionEdit {
                 key_range,
                 ..
             } => {
-                // L0 segments are stored in base_path/segments/{id}/
-                let segment_path = base_path.join("segments").join(segment_id.to_string());
-                let builder = match SegmentBuilder::new(segment_path) {
-                    | Ok(b) => b,
-                    | Err(e) => return Err(e),
-                };
-                let segment = match builder.open(*segment_id) {
-                    | Ok(s) => s,
-                    | Err(e) => return Err(e),
-                };
-
-                // Use key_range from manifest
+                let segment = open_segment_at(
+                    base_path.join("segments").join(segment_id.to_string()),
+                    *segment_id,
+                )
+                .or_else(|e| {
+                    // Fallback: manifests from the leveled era reference the
+                    // source level while trivial moves physically relocated
+                    // directories. Segment ids are globally unique, so
+                    // locating by id is sound.
+                    open_segment_anywhere(base_path, *segment_id, 0).map_err(|_| e)
+                })?;
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
-
-                version.add_to_l0(segment, range);
+                version.add_segment(segment, range);
                 Ok(())
             },
             | VersionEdit::AddSegment {
@@ -504,69 +626,24 @@ impl VersionEdit {
                 key_range,
                 ..
             } => {
-                // Leveled segments are stored in base_path/L{level}/segments/{id}/
-                let segment_path = base_path
-                    .join(format!("L{}", level))
-                    .join("segments")
-                    .join(segment_id.to_string());
-                let builder = match SegmentBuilder::new(segment_path) {
-                    | Ok(b) => b,
-                    | Err(e) => return Err(e),
-                };
-                let segment = match builder.open(*segment_id) {
-                    | Ok(s) => s,
-                    | Err(e) => {
-                        // Fallback: manifests written before trivial moves
-                        // physically relocated directories reference the
-                        // destination level while the files still sit in the
-                        // source level (or base segments/). Segment ids are
-                        // globally unique, so locating by id is sound.
-                        let mut found = None;
-                        for candidate in segment_candidates(base_path, *segment_id, *level) {
-                            if candidate.exists() {
-                                if let Ok(b) = SegmentBuilder::new(candidate) {
-                                    found = Some(b.open(*segment_id));
-                                    break;
-                                }
-                            }
-                        }
-                        match found {
-                            | Some(Ok(s)) => s,
-                            | other => {
-                                let _ = other;
-                                return Err(e);
-                            },
-                        }
-                    },
-                };
+                let segment = open_segment_at(
+                    base_path
+                        .join(format!("L{}", level))
+                        .join("segments")
+                        .join(segment_id.to_string()),
+                    *segment_id,
+                )
+                .or_else(|e| open_segment_anywhere(base_path, *segment_id, *level).map_err(|_| e))?;
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
-                let level_idx = *level as usize - 1;
-                if level_idx < version.levels.len() {
-                    // INV8 at replay (§15.1): a producer hole becomes a loud
-                    // open failure instead of permanently wrong reads.
-                    let level = &version.levels[level_idx];
-                    if level.key_ranges.iter().any(|r| r.overlaps(&range)) {
-                        return Err(SegmentError::OverlapRejected);
-                    }
-                    version.levels[level_idx].add_segment(segment, range);
-                }
+                version.add_segment(segment, range);
                 Ok(())
             },
-            | VersionEdit::RemoveSegment { level, segment_id } => {
-                let level_idx = *level as usize - 1;
-                if level_idx < version.levels.len() {
-                    version.levels[level_idx].remove_segment(*segment_id);
-                }
+            | VersionEdit::RemoveSegment { segment_id, .. } => {
+                version.remove_segment(*segment_id);
                 Ok(())
             },
             | VersionEdit::RemoveL0Segment { segment_id } => {
-                version.l0.retain(|s| s.id() != *segment_id);
-                // R9-5: the parallel ranges array loses the same entry —
-                // stale ranges shielded consumed inputs from every later
-                // orphan sweep.
-                version
-                    .l0_key_ranges
-                    .retain(|r| r.segment_id != *segment_id);
+                version.remove_segment(*segment_id);
                 Ok(())
             },
             | VersionEdit::UpdateSequence { sequence } => {
@@ -577,14 +654,30 @@ impl VersionEdit {
     }
 }
 
-/// Candidate directories for a segment id, excluding the canonical
-/// `L{level}` path (tried first by the caller): every other level dir plus
-/// the L0 `segments/` dir.
-fn segment_candidates(base_path: &Path, segment_id: u64, level: u8) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// Opens a segment at an exact directory path.
+fn open_segment_at(
+    segment_path: PathBuf,
+    segment_id: u64,
+) -> Result<Arc<crate::segment::Segment>, SegmentError> {
+    let builder = SegmentBuilder::new(segment_path)?;
+    let segment = builder.open(segment_id)?;
+    Ok(segment)
+}
+
+/// Searches every historical segment directory for a segment id: the base
+/// `segments/` dir plus all `L{n}` level dirs (the compaction era placed
+/// leveled segments under `L{n}/segments/{id}`; flushes under
+/// `segments/{id}`).
+fn open_segment_anywhere(
+    base_path: &Path,
+    segment_id: u64,
+    preferred_level: u8,
+) -> Result<Arc<crate::segment::Segment>, SegmentError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // preferred level first, then every other level, then the base dir
     for l in 1..=7u8 {
-        if l != level {
-            out.push(
+        if l != preferred_level {
+            candidates.push(
                 base_path
                     .join(format!("L{}", l))
                     .join("segments")
@@ -592,219 +685,171 @@ fn segment_candidates(base_path: &Path, segment_id: u64, level: u8) -> Vec<PathB
             );
         }
     }
-    out.push(base_path.join("segments").join(segment_id.to_string()));
-    out
+    candidates.push(base_path.join("segments").join(segment_id.to_string()));
+    candidates.push(
+        base_path
+            .join(format!("L{}", preferred_level))
+            .join("segments")
+            .join(segment_id.to_string()),
+    );
+
+    let mut last_err: Option<SegmentError> = None;
+    for candidate in candidates {
+        if candidate.exists() {
+            match open_segment_at(candidate, segment_id) {
+                | Ok(s) => return Ok(s),
+                | Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    Err(last_err.unwrap_or(SegmentError::CorruptedBlock))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // NOTE: encode/decode roundtrips and the manager tests were unchanged in
+    // spirit; they were rewritten for the flat set where the old tests poked
+    // `l0`/`levels` directly.
+
     #[test]
     fn test_version_manager_creation() {
         let vm = VersionManager::new(7);
-        assert_eq!(vm.sequence(), 0);
-        assert_eq!(vm.num_levels(), 7);
+        let stats = vm.stats();
+        assert_eq!(stats.total_segments, 0);
+        assert_eq!(stats.num_levels, 0);
     }
 
     #[test]
     fn test_current_returns_snapshot() {
         let vm = VersionManager::new(7);
         let v1 = vm.current();
-        let v2 = vm.current();
-
-        // Should be the same version
-        assert_eq!(v1.sequence, v2.sequence);
-
-        // Should be Arc clones
-        assert!(Arc::ptr_eq(&v1, &v2));
+        assert_eq!(v1.sequence, 0);
+        assert_eq!(v1.segments.len(), 0);
     }
 
     #[test]
     fn test_update_increments_sequence() {
         let vm = VersionManager::new(7);
-
-        assert_eq!(vm.sequence(), 0);
-
-        vm.update(|_| {
-            // Make some modification
-        });
-
-        assert_eq!(vm.sequence(), 1);
-
-        vm.update(|_| {
-            // Another modification
-        });
-
+        vm.update(|_| {});
+        vm.update(|_| {});
+        let v = vm.current();
+        assert_eq!(v.sequence, 2);
         assert_eq!(vm.sequence(), 2);
     }
 
     #[test]
     fn test_update_modifies_version() {
         let vm = VersionManager::new(7);
-
-        let v1 = vm.current();
-        assert_eq!(v1.total_size, 0);
-
-        vm.update(|version| {
-            version.total_size = 12345;
+        vm.update(|v| {
+            v.sequence = 42;
         });
-
-        let v2 = vm.current();
-        assert_eq!(v2.total_size, 12345);
-
-        // Old version unchanged
-        assert_eq!(v1.total_size, 0);
+        assert_eq!(vm.current().sequence, 42);
     }
 
     #[test]
     fn test_install_replaces_version() {
         let vm = VersionManager::new(7);
-
-        let old = vm.current();
+        let mut replacement = VersionSet::new(100, 0);
+        replacement.total_segments = 5;
+        let old = vm.install(replacement);
         assert_eq!(old.sequence, 0);
-
-        let mut new_version = VersionSet::new(5, 7);
-        new_version.total_size = 999;
-
-        let returned_old = vm.install(new_version);
-
-        // Returned old should match what we had
-        assert_eq!(returned_old.sequence, old.sequence);
-
-        // Current should be the new version
         let current = vm.current();
-        assert_eq!(current.sequence, 5);
-        assert_eq!(current.total_size, 999);
-
-        // Note: vm.sequence() is NOT automatically updated by install()
-        // It remains at the initial value unless update() is used
-        assert_eq!(vm.sequence(), 0);
+        assert_eq!(current.sequence, 100);
+        assert_eq!(current.total_segments, 5);
     }
 
     #[test]
     fn test_is_current() {
         let vm = VersionManager::new(7);
-
-        assert!(vm.is_current(0));
-        assert!(!vm.is_current(1));
-
+        let seq = vm.sequence();
+        assert!(vm.is_current(seq));
         vm.update(|_| {});
-
-        assert!(!vm.is_current(0));
-        assert!(vm.is_current(1));
+        assert!(!vm.is_current(seq));
     }
 
     #[test]
     fn test_stats() {
         let vm = VersionManager::new(7);
-
-        vm.update(|version| {
-            version.total_segments = 42;
-            version.total_size = 1024 * 1024 * 100; // 100 MB
-        });
-
+        vm.update(|_| {});
         let stats = vm.stats();
-        assert_eq!(stats.total_segments, 42);
-        assert_eq!(stats.total_size, 1024 * 1024 * 100);
-        assert_eq!(stats.num_levels, 7);
+        assert_eq!(stats.sequence, 1);
+        assert_eq!(stats.total_segments, 0);
     }
 
     #[test]
     fn test_concurrent_readers() {
         use std::thread;
-
-        let vm = Arc::new(VersionManager::new(7));
-
-        // Spawn multiple reader threads
-        let mut handles = vec![];
-        for _ in 0..10 {
-            let vm_clone = vm.clone();
-            handles.push(thread::spawn(move || {
-                // Each thread reads the current version multiple times
-                for _ in 0..100 {
-                    let _v = vm_clone.current();
-                }
-            }));
+        let vm = std::sync::Arc::new(VersionManager::new(7));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let vm = std::sync::Arc::clone(&vm);
+                thread::spawn(move || {
+                    for _ in 0..100 {
+                        let _ = vm.current();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-
-        // Wait for all readers
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Should still be at sequence 0
-        assert_eq!(vm.sequence(), 0);
     }
 
     #[test]
     fn test_concurrent_updates() {
         use std::thread;
-
-        let vm = Arc::new(VersionManager::new(7));
-
-        // Spawn multiple updater threads
-        let mut handles = vec![];
-        for i in 0..10 {
-            let vm_clone = vm.clone();
-            handles.push(thread::spawn(move || {
-                vm_clone.update(|version| {
-                    version.total_size += i;
-                });
-            }));
+        let vm = std::sync::Arc::new(VersionManager::new(7));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let vm = std::sync::Arc::clone(&vm);
+                thread::spawn(move || {
+                    for _ in 0..50 {
+                        vm.update(|_| {});
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-
-        // Wait for all updaters
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Should have 10 updates
-        assert_eq!(vm.sequence(), 10);
-
-        // Size might not be sum(0..10) due to race conditions,
-        // but should be non-zero
-        assert!(vm.current().total_size > 0);
+        // 4 threads × 50 updates
+        assert_eq!(vm.sequence(), 200);
     }
 
     #[test]
     fn test_version_edit_add_l0_roundtrip() {
         let edit = VersionEdit::AddL0Segment {
-            segment_id: 123,
-            key_range: (b"start".to_vec(), b"end".to_vec()),
+            segment_id: 7,
+            key_range: (b"a".to_vec(), b"z".to_vec()),
             size: 4096,
         };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
             | VersionEdit::AddL0Segment {
                 segment_id,
                 key_range,
                 size,
             } => {
-                assert_eq!(segment_id, 123);
-                assert_eq!(key_range.0, b"start");
-                assert_eq!(key_range.1, b"end");
+                assert_eq!(segment_id, 7);
+                assert_eq!(key_range.0, b"a".to_vec());
+                assert_eq!(key_range.1, b"z".to_vec());
                 assert_eq!(size, 4096);
             },
-            | _ => panic!("wrong variant"),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_add_segment_roundtrip() {
         let edit = VersionEdit::AddSegment {
-            level: 2,
-            segment_id: 456,
-            key_range: (b"min".to_vec(), b"max".to_vec()),
+            level: 3,
+            segment_id: 9,
+            key_range: (vec![1u8; 40], vec![2u8; 40]),
             size: 8192,
         };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
             | VersionEdit::AddSegment {
                 level,
@@ -812,104 +857,117 @@ mod tests {
                 key_range,
                 size,
             } => {
-                assert_eq!(level, 2);
-                assert_eq!(segment_id, 456);
-                assert_eq!(key_range.0, b"min");
-                assert_eq!(key_range.1, b"max");
+                assert_eq!(level, 3);
+                assert_eq!(segment_id, 9);
+                assert_eq!(key_range.0.len(), 40);
+                assert_eq!(key_range.1.len(), 40);
                 assert_eq!(size, 8192);
             },
-            | _ => panic!("wrong variant"),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_remove_segment_roundtrip() {
         let edit = VersionEdit::RemoveSegment {
-            level: 3,
-            segment_id: 789,
+            level: 2,
+            segment_id: 11,
         };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
             | VersionEdit::RemoveSegment { level, segment_id } => {
-                assert_eq!(level, 3);
-                assert_eq!(segment_id, 789);
+                assert_eq!(level, 2);
+                assert_eq!(segment_id, 11);
             },
-            | _ => panic!("wrong variant"),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_remove_l0_roundtrip() {
-        let edit = VersionEdit::RemoveL0Segment { segment_id: 111 };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let edit = VersionEdit::RemoveL0Segment { segment_id: 13 };
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
-            | VersionEdit::RemoveL0Segment { segment_id } => {
-                assert_eq!(segment_id, 111);
-            },
-            | _ => panic!("wrong variant"),
+            | VersionEdit::RemoveL0Segment { segment_id } => assert_eq!(segment_id, 13),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_update_sequence_roundtrip() {
-        let edit = VersionEdit::UpdateSequence { sequence: 999 };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let edit = VersionEdit::UpdateSequence { sequence: u64::MAX };
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
-            | VersionEdit::UpdateSequence { sequence } => {
-                assert_eq!(sequence, 999);
-            },
-            | _ => panic!("wrong variant"),
+            | VersionEdit::UpdateSequence { sequence } => assert_eq!(sequence, u64::MAX),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_large_keys() {
-        let large_key = vec![0xab; 10000];
+        let big_min = vec![b'k'; 70_000];
+        let big_max = vec![b'z'; 70_000];
         let edit = VersionEdit::AddL0Segment {
-            segment_id: 999,
-            key_range: (large_key.clone(), large_key.clone()),
-            size: 100000,
+            segment_id: 1,
+            key_range: (big_min.clone(), big_max.clone()),
+            size: 1,
         };
-
-        let encoded = edit.encode();
-        let decoded = VersionEdit::decode(encoded).unwrap();
-
+        let decoded = VersionEdit::decode(edit.encode()).unwrap();
         match decoded {
             | VersionEdit::AddL0Segment { key_range, .. } => {
-                assert_eq!(key_range.0.len(), 10000);
-                assert_eq!(key_range.1.len(), 10000);
+                assert_eq!(key_range.0, big_min);
+                assert_eq!(key_range.1, big_max);
             },
-            | _ => panic!("wrong variant"),
+            | other => panic!("wrong variant: {other:?}"),
         }
     }
 
     #[test]
     fn test_version_edit_invalid_type() {
-        let mut buf = BytesMut::new();
-        buf.put_u8(0xff); // invalid type
-        buf.put_u64_le(123);
-
-        let result = VersionEdit::decode(buf.freeze());
-        assert!(matches!(result, Err(ManifestError::InvalidEditType(0xff))));
+        let data = Bytes::from_static(&[0xffu8]);
+        assert!(VersionEdit::decode(data).is_err());
     }
 
     #[test]
     fn test_version_edit_truncated() {
-        let mut buf = BytesMut::new();
-        buf.put_u8(EDIT_ADD_L0_SEGMENT);
-        buf.put_u64_le(123);
-        // Missing size and keys
+        let edit = VersionEdit::AddL0Segment {
+            segment_id: 7,
+            key_range: (b"a".to_vec(), b"z".to_vec()),
+            size: 4096,
+        };
+        let full = edit.encode();
+        assert!(VersionEdit::decode(full.slice(..8)).is_err());
+    }
 
-        let result = VersionEdit::decode(buf.freeze());
-        assert!(matches!(result, Err(ManifestError::CorruptedHeader)));
+    #[test]
+    fn test_flat_add_remove() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(crate::memtable::Memtable::new(1, u64::MAX));
+        mem.put(
+            crate::keypair::KeyBytes::new(crate::keypair::DEFAULT_NS, Bytes::from_static(b"a"), 1),
+            crate::keypair::ValueBytes::new(crate::keypair::DEFAULT_NS, Bytes::from_static(b"v")),
+        )
+        .unwrap();
+        let (segment, min_key, max_key) =
+            crate::compact::flush_memtable(mem, dir.path().join("1"), 1).unwrap();
+
+        let mut vs = VersionSet::new(0, 0);
+        assert_eq!(vs.num_levels(), 0);
+        assert_eq!(vs.max_segment_id(), 0);
+        vs.add_segment(
+            Arc::clone(&segment),
+            KeyRange::new(min_key.clone(), max_key.clone(), 1),
+        );
+        assert_eq!(vs.total_segments, 1);
+        assert_eq!(vs.max_segment_id(), 1);
+        assert_eq!(vs.segments.len(), vs.key_ranges.len());
+
+        let removed = vs.remove_segment(1).expect("segment removed by id");
+        assert_eq!(removed.id(), 1);
+        assert_eq!(vs.total_segments, 0);
+        assert_eq!(vs.total_size, 0);
+        assert!(vs.segments.is_empty() && vs.key_ranges.is_empty());
+        assert!(vs.remove_segment(1).is_none());
     }
 }

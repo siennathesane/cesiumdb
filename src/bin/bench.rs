@@ -65,10 +65,6 @@ struct Args {
     report_file: Option<String>,
     memtable_size: u64,
     max_memtables: u64,
-    target_segment_size: u64,
-    l0_trigger: usize,
-    l0_stop: usize,
-    max_background_jobs: usize,
     max_db_size_gb: u64,
     wal_mode: String,
 }
@@ -90,10 +86,6 @@ impl Default for Args {
             report_file: None,
             memtable_size: 64 * 1024 * 1024,
             max_memtables: 8,
-            target_segment_size: 64 * 1024 * 1024,
-            l0_trigger: 8,
-            l0_stop: 16,
-            max_background_jobs: 8,
             max_db_size_gb: 0,
             wal_mode: "group".to_string(),
         }
@@ -154,14 +146,6 @@ fn parse_args() -> Args {
             },
             | "--max_memtables" => {
                 args.max_memtables = parse(get_val(&mut value, &mut i));
-            },
-            | "--target_segment_size" => {
-                args.target_segment_size = parse(get_val(&mut value, &mut i));
-            },
-            | "--l0_trigger" => args.l0_trigger = parse(get_val(&mut value, &mut i)) as usize,
-            | "--l0_stop" => args.l0_stop = parse(get_val(&mut value, &mut i)) as usize,
-            | "--max_background_jobs" => {
-                args.max_background_jobs = parse(get_val(&mut value, &mut i)) as usize;
             },
             | "--wal_mode" => {
                 args.wal_mode = get_val(&mut value, &mut i).to_lowercase();
@@ -456,12 +440,6 @@ fn open_db(args: &Args) -> Arc<Db> {
         .memtable_size(args.memtable_size)
         .max_memtables(args.max_memtables);
 
-    let mut scheduler = cesiumdb::compaction::SchedulerConfig::default();
-    scheduler.l0_compaction_trigger = args.l0_trigger;
-    scheduler.l0_stop_writes_trigger = args.l0_stop;
-    scheduler.target_segment_size = args.target_segment_size;
-    opts.scheduler_config(scheduler);
-
     match args.wal_mode.as_str() {
         | "group" => {
             opts.wal_enabled(true);
@@ -741,13 +719,7 @@ fn run_stats(db: &Arc<Db>, user_bytes: u64) {
         vstats.total_size,
         vstats.total_size as f64 / (1024.0 * 1024.0 * 1024.0)
     );
-    println!("L0 segments: {}", vstats.l0_segments);
-    println!("Num levels: {}", vstats.num_levels);
-
-    if let Ok(stats) = db.compaction_stats() {
-        println!("\n=== Compaction Statistics ===");
-        println!("{}", stats);
-    }
+    println!("Segments: {}", vstats.total_segments);
 
     let wal_bytes = db.wal_metrics().map(|m| m.bytes_written).unwrap_or(0);
 
@@ -833,12 +805,6 @@ fn run_stats(db: &Arc<Db>, user_bytes: u64) {
 
     let stalls = db.stall_stats();
     println!("\n=== Write Stalls ===");
-    println!(
-        "L0-stop gate: {} events, {:.1} ms total, {} writers blocked",
-        stalls.l0_stop_events,
-        stalls.l0_stop_ns_total as f64 / 1_000_000.0,
-        stalls.l0_stop_writers
-    );
     println!(
         "Frozen-capacity gate: {} events, {:.1} ms total, {} writers blocked",
         stalls.frozen_events,

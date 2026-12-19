@@ -105,15 +105,16 @@ fn test_reads_during_compaction() {
         found
     });
 
-    // Trigger compaction while reader is active
-    let _ = db.compact();
+    // Flush to segments while the reader is active (compaction is being
+    // redesigned; this exercises reads concurrent with segment installs)
+    db.sync().expect("sync failed");
 
     let found = reader_handle.join().expect("reader panicked");
-    // All keys should still be accessible (compaction doesn't lose data)
+    // All keys should still be accessible (flushing doesn't lose data)
     assert_eq!(
         found,
         NUM_KEYS,
-        "lost {} keys during compaction",
+        "lost {} keys during flush",
         NUM_KEYS - found
     );
 }

@@ -393,6 +393,7 @@ impl SegmentReader {
     /// Same logic as `scan()` but returns `RawSegmentScanIterator` which yields
     /// `RawEntry` instead of `(KeyBytes, ValueBytes)`.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
+    #[allow(dead_code)] // served the compaction raw merge; reserved for the compaction redesign
     pub(crate) fn scan_raw(
         self,
         lower_bound: Bound<&[u8]>,

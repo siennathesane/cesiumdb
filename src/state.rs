@@ -10,7 +10,6 @@ use std::{
         Arc,
         atomic::{
             AtomicBool,
-            AtomicU64,
             Ordering,
         },
     },
@@ -30,26 +29,22 @@ use parking_lot::{
 
 use crate::{
     compact::flush_memtable,
-    compaction::{
-        CompactionManager,
-        SchedulerConfig,
-        SegmentRegistry,
-    },
     errs::{
         CesiumError,
         FsError,
     },
+    key_range::KeyRange,
     keypair::{
         KeyBytes,
         ValueBytes,
     },
-    levels::KeyRange,
     manifest_reader::ManifestReader,
     manifest_writer::ManifestWriter,
     memtable::{
         DEFAULT_MEMTABLE_SIZE_IN_BYTES,
         Memtable,
     },
+    registry::SegmentRegistry,
     sweeper::FlushSweeper,
     version::{
         VersionEdit,
@@ -72,8 +67,9 @@ pub struct DbStorageBuilder {
     pub num_memtable_limit: u64,
     /// The maximum size of a memtable in bytes before it is frozen.
     pub memtable_size: u64,
-    /// Compaction scheduler configuration.
-    pub scheduler_config: SchedulerConfig,
+    /// Compaction scheduler configuration. Inert: compaction is being
+    /// redesigned; the field is kept so builder call-sites keep compiling.
+    pub scheduler_config: crate::compaction::SchedulerConfig,
     /// Base path for database storage
     pub base_path: Option<PathBuf>,
     /// Enable the write-ahead log (default: on when `base_path` is set).
@@ -98,7 +94,7 @@ impl DbStorageBuilder {
         Self {
             num_memtable_limit: DEFAULT_NUM_MEMTABLES,
             memtable_size: DEFAULT_MEMTABLE_SIZE_IN_BYTES,
-            scheduler_config: SchedulerConfig::default(),
+            scheduler_config: crate::compaction::SchedulerConfig::default(),
             base_path: None,
             wal_enabled: true,
             wal_dir: None,
@@ -168,7 +164,7 @@ impl DbStorageBuilder {
         self
     }
 
-    pub fn scheduler_config(mut self, config: SchedulerConfig) -> Self {
+    pub fn scheduler_config(mut self, config: crate::compaction::SchedulerConfig) -> Self {
         self.scheduler_config = config;
         self
     }
@@ -201,8 +197,6 @@ pub struct DbStorageState {
     frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
     /// Version manager for LSM-tree level coordination
     pub version_manager: Arc<VersionManager>,
-    /// Compaction manager for background compaction
-    pub compaction_manager: Option<Arc<CompactionManager>>,
     /// Manifest writer for crash recovery
     manifest: Option<Arc<Mutex<ManifestWriter>>>,
     /// Maximum number of frozen memtables before flushing to disk
@@ -223,9 +217,6 @@ pub struct DbStorageState {
     flush_notify_tx: Option<Sender<()>>,
     /// Write-ahead log manager; `None` when disabled.
     pub(crate) wal: Option<Arc<WalManager>>,
-    /// Graded writer-slowdown µs (published by the compaction controller,
-    /// read pre-insert by DbInner — design M3)
-    pub(crate) slowdown_us: Arc<AtomicU64>,
     /// The live sweeper (R9-9): sync()/shutdown seals hand their reclaim
     /// signals to the same sweeper the flusher uses.
     sweeper: Arc<FlushSweeper>,
@@ -383,7 +374,7 @@ impl DbStorageState {
         // inputs always finds a live entry and cleanup() can always delete.
         if let Some(ref reg) = registry {
             let version = version_manager.current();
-            for seg in &version.l0 {
+            for seg in &version.segments {
                 let path = base_path
                     .as_ref()
                     .unwrap()
@@ -391,36 +382,7 @@ impl DbStorageState {
                     .join(seg.id().to_string());
                 reg.register(Arc::clone(seg), path);
             }
-            for level in &version.levels {
-                for seg in &level.segments {
-                    let path = base_path
-                        .as_ref()
-                        .unwrap()
-                        .join(format!("L{}", level.level_num))
-                        .join("segments")
-                        .join(seg.id().to_string());
-                    reg.register(Arc::clone(seg), path);
-                }
-            }
         }
-
-        let slowdown_us = Arc::new(AtomicU64::new(0));
-        let compaction_manager = if let Some(ref path) = base_path {
-            let reg = registry.as_ref().unwrap().clone();
-            let manager = CompactionManager::new_with_scheduler_config(
-                path.as_ref().clone(),
-                Arc::clone(&version_manager),
-                manifest.clone(),
-                reg,
-                opts.scheduler_config.clone(),
-                Arc::clone(&slowdown_us),
-            );
-            manager.start(); // Start background compaction thread
-            let manager = Arc::new(manager);
-            Some(manager)
-        } else {
-            None
-        };
 
         // ---------------- WAL setup ---------------
         // Order: create dir → acquire wal/LOCK (fails on second instance;
@@ -536,7 +498,6 @@ impl DbStorageState {
         let flusher_thread = if let Some(ref path) = base_path {
             let frozen_clone = Arc::clone(&frozen_memtables);
             let version_mgr_clone = Arc::clone(&version_manager);
-            let compaction_mgr_clone = compaction_manager.clone();
             let manifest_clone = manifest.clone();
             let shutdown_clone = Arc::clone(&shutdown);
             let fatal_clone = Arc::clone(&flush_fatal);
@@ -552,7 +513,6 @@ impl DbStorageState {
                 let env = FlushEnv {
                     frozen: frozen_clone,
                     version_manager: version_mgr_clone,
-                    compaction_manager: compaction_mgr_clone,
                     manifest: manifest_clone,
                     base_path: path_clone,
                     registry: registry_clone,
@@ -579,7 +539,6 @@ impl DbStorageState {
             curr_memtable: RwLock::new(initial_memtable),
             frozen_memtables,
             version_manager,
-            compaction_manager,
             manifest,
             num_memtable_limit: opts.num_memtable_limit,
             memtable_size: opts.memtable_size,
@@ -593,7 +552,6 @@ impl DbStorageState {
                 None
             },
             wal,
-            slowdown_us: Arc::clone(&slowdown_us),
             dir_lock,
             flush_fatal: Arc::clone(&flush_fatal),
             closed: Arc::new(AtomicBool::new(false)),
@@ -662,11 +620,10 @@ impl DbStorageState {
         self.curr_memtable.read().clone()
     }
 
+    /// The compaction-driven L0 stop rail is gone (compaction is being
+    /// redesigned): the only writer gate left is frozen-memtable capacity.
     pub fn should_stall_writes(&self) -> bool {
-        self.compaction_manager
-            .as_ref()
-            .map(|m| m.should_stall_writes())
-            .unwrap_or(false)
+        false
     }
 
     /// Returns a snapshot of frozen memtables for scanning.
@@ -752,19 +709,6 @@ impl DbStorageState {
         }
     }
 
-    /// Triggers a manual compaction of the entire database
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn compact(&self) {
-        if let Some(ref manager) = self.compaction_manager {
-            manager.compact();
-        }
-    }
-
-    /// Returns compaction statistics
-    pub fn compaction_stats(&self) -> Option<crate::compaction::CompactionStats> {
-        self.compaction_manager.as_ref().map(|m| m.stats())
-    }
-
     /// Returns version statistics (L0 segments, total size, etc.)
     pub fn version_stats(&self) -> crate::version::VersionStats {
         self.version_manager.stats()
@@ -807,11 +751,6 @@ impl DbStorageState {
         if let Some(handle) = self.sweeper_thread.take() {
             let _ = handle.join();
         }
-
-        // 5. Drop compaction manager FIRST (R11-6: joins bg_thread +
-        // executor — "shutdown stops admission" precedes the seal so the
-        // seal's notify_flush cannot admit fresh sessions mid-shutdown).
-        self.compaction_manager.take();
 
         // 4. The WAL-off shutdown seal (§16/R5-2): self-contained (tree
         // fsync + commit_burst under the writer lock), needs neither the
@@ -874,7 +813,6 @@ impl DbStorageState {
         let env = FlushEnv {
             frozen: Arc::clone(&self.frozen_memtables),
             version_manager: Arc::clone(&self.version_manager),
-            compaction_manager: self.compaction_manager.clone(),
             manifest: self.manifest.clone(),
             base_path,
             registry: self.registry.clone(),
@@ -923,7 +861,6 @@ impl DbStorageState {
 struct FlushEnv {
     frozen: Arc<RwLock<Vec<Arc<Memtable>>>>,
     version_manager: Arc<VersionManager>,
-    compaction_manager: Option<Arc<CompactionManager>>,
     manifest: Option<Arc<Mutex<ManifestWriter>>>,
     base_path: Arc<PathBuf>,
     registry: Option<Arc<SegmentRegistry>>,
@@ -952,7 +889,7 @@ enum SealError {
 /// 5. one atomic version update;
 /// 6. the sweeper's reclaim signal — ONLY after the burst is durable, so
 ///    reclaim can never precede durability (R3-7);
-/// 7. registry register → cleanup-eligible → notify_flush.
+/// 7. registry register → cleanup-eligible.
 ///
 /// Flush counters book on seal success only (R2-4 — record_flush is called
 /// inside flush_memtable, which the retry re-runs at a new id, so a failed
@@ -1083,11 +1020,6 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
         "Sealed memtable to L0 Segment"
     );
 
-    // Notify compaction manager that a new L0 file was created
-    if let Some(ref manager) = env.compaction_manager {
-        manager.notify_flush();
-    }
-
     Ok(())
 }
 
@@ -1111,10 +1043,6 @@ impl Drop for DbStorageState {
         if let Some(handle) = self.sweeper_thread.take() {
             let _ = handle.join();
         }
-
-        // Drop compaction manager (its Drop impl joins bg_thread + shuts down
-        // executor)
-        self.compaction_manager.take();
     }
 }
 
@@ -1399,13 +1327,8 @@ fn orphan_sweep(
     // 3. quarantine every unreferenced segment dir
     let version = version_manager.current();
     let mut referenced: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for range in &version.l0_key_ranges {
+    for range in &version.key_ranges {
         referenced.insert(range.segment_id);
-    }
-    for level in &version.levels {
-        for range in &level.key_ranges {
-            referenced.insert(range.segment_id);
-        }
     }
 
     let mut swept = 0usize;

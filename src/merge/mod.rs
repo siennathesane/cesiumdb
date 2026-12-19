@@ -9,4 +9,5 @@ pub(crate) mod raw_merge;
 pub mod zero_copy_merge;
 
 pub use basic::MergeIterator;
+#[allow(unused_imports)]
 pub(crate) use raw_merge::RawMergeIterator;

@@ -1,3 +1,5 @@
+#![allow(dead_code)] // RawMergeIterator served the compaction merge; reserved for the compaction redesign
+
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 

@@ -276,6 +276,7 @@ impl SegmentScanIterator {
 /// ValueBytes)`, this iterator yields `RawEntry` — zero-copy wrappers around
 /// the serialized bytes. Used by the compaction path to eliminate
 /// deserialize/re-serialize overhead.
+#[allow(dead_code)] // served the compaction raw merge; reserved for the compaction redesign
 pub(crate) struct RawSegmentScanIterator {
     reader: SegmentReader,
     current_block_index: usize,
@@ -331,6 +332,7 @@ impl Iterator for RawSegmentScanIterator {
         }
     }
 }
+#[allow(dead_code)] // served the compaction raw merge; reserved for the compaction redesign
 impl RawSegmentScanIterator {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn new(
