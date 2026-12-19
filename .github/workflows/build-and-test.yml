@@ -37,9 +37,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          # rustc-dev: the house-lint driver links rustc_private
+          components: clippy, rustc-dev
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ${{ matrix.name }}
+      # the full lint gate, deny-mode, before anything else runs
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: House lints (deny)
+        run: cargo xtask lint --deny
       # fail fast on type errors before any real build spends runner time
       - name: Check (all features, all targets)
         run: cargo check --all-features --all-targets
@@ -71,8 +79,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: llvm-tools-preview
+          # rustc-dev: the house-lint driver links rustc_private
+          components: llvm-tools-preview, clippy, rustc-dev
       - uses: Swatinem/rust-cache@v2.9.3
+      # the full lint gate, deny-mode, before anything else runs
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: House lints (deny)
+        run: cargo xtask lint --deny
       # fail fast on type errors before the coverage build spends runner time
       - name: Check (all features, all targets)
         run: cargo check --all-features --all-targets
