@@ -9,7 +9,7 @@ use std::{
     collections::BinaryHeap,
 };
 
-use crate::keypair::{
+use crate::encoding::keypair::{
     KeyBytes,
     ValueBytes,
 };
@@ -79,7 +79,8 @@ where
                         continue;
                     }
 
-                    // For regular entries, always push back if there are more items
+                    // For regular entries, always push back if there are more
+                    // items
                     if has_more {
                         self.iters.push(smallest);
                     }
@@ -160,7 +161,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        keypair::{
+        encoding::keypair::{
             DEFAULT_NS,
             KeyBytes,
             ValueBytes,

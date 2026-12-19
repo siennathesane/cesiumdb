@@ -61,11 +61,14 @@ pub struct RecoveryStats {
 }
 
 /// Reads a whole file through the injectable I/O layer.
-fn read_file(io: &dyn WalIo, path: &Path) -> Result<Vec<u8>, crate::errs::WalError> {
+fn read_file(io: &dyn WalIo, path: &Path) -> Result<Vec<u8>, crate::infra::errs::WalError> {
     use std::io::Read;
-    let mut f = io.open_read(path).map_err(crate::errs::WalError::Io)?;
+    let mut f = io
+        .open_read(path)
+        .map_err(crate::infra::errs::WalError::Io)?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(crate::errs::WalError::Io)?;
+    f.read_to_end(&mut buf)
+        .map_err(crate::infra::errs::WalError::Io)?;
     Ok(buf)
 }
 
@@ -91,7 +94,7 @@ pub fn recover(
     io: &dyn WalIo,
     wal_dir: &Path,
     high: u64,
-) -> Result<(Vec<RecoveryFile>, RecoveryStats), crate::errs::CesiumError> {
+) -> Result<(Vec<RecoveryFile>, RecoveryStats), crate::infra::errs::CesiumError> {
     let mut stats = RecoveryStats {
         high,
         ..Default::default()
@@ -113,8 +116,8 @@ pub fn recover(
                 },
                 | Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
                 | Err(e) => {
-                    return Err(crate::errs::CesiumError::WalError(
-                        crate::errs::WalError::Io(e),
+                    return Err(crate::infra::errs::CesiumError::WalError(
+                        crate::infra::errs::WalError::Io(e),
                     ));
                 },
             }
@@ -123,7 +126,8 @@ pub fn recover(
         }
     }
     if swept {
-        io.fsync_dir(wal_dir).map_err(crate::errs::WalError::Io)?;
+        io.fsync_dir(wal_dir)
+            .map_err(crate::infra::errs::WalError::Io)?;
     }
 
     // replay the remaining parents in ascending order
@@ -165,7 +169,8 @@ pub fn recover(
                         (part != 0).then_some(part),
                     ));
                     let _ = io.rename(&path, &corrupt);
-                    io.fsync_dir(wal_dir).map_err(crate::errs::WalError::Io)?;
+                    io.fsync_dir(wal_dir)
+                        .map_err(crate::infra::errs::WalError::Io)?;
                     stats.quarantined_files += 1;
                 },
             }
@@ -226,7 +231,7 @@ fn quarantine_tail(
     part: usize,
     data: &[u8],
     valid_end: u64,
-) -> Result<(), crate::errs::CesiumError> {
+) -> Result<(), crate::infra::errs::CesiumError> {
     let corrupt = wal_dir.join(format::corrupt_file_name(
         parent,
         (part != 0).then_some(part),
@@ -239,10 +244,14 @@ fn quarantine_tail(
             let _ = io.sync_data(&f);
         }
     }
-    let file = io.open_rw(path, false).map_err(crate::errs::WalError::Io)?;
+    let file = io
+        .open_rw(path, false)
+        .map_err(crate::infra::errs::WalError::Io)?;
     io.set_len(&file, valid_end)
-        .map_err(crate::errs::WalError::Io)?;
-    io.sync_data(&file).map_err(crate::errs::WalError::Io)?;
-    io.fsync_dir(wal_dir).map_err(crate::errs::WalError::Io)?;
+        .map_err(crate::infra::errs::WalError::Io)?;
+    io.sync_data(&file)
+        .map_err(crate::infra::errs::WalError::Io)?;
+    io.fsync_dir(wal_dir)
+        .map_err(crate::infra::errs::WalError::Io)?;
     Ok(())
 }

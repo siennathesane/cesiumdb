@@ -5,11 +5,6 @@
 //!
 //! # Usage
 //!
-//! Enable the "telemetry" feature in Cargo.toml:
-//! ```toml
-//! cesiumdb = { version = "0.0.5", features = ["telemetry"] }
-//! ```
-//!
 //! Initialize telemetry at application startup:
 //! ```rust,no_run
 //! # #[cfg(feature = "telemetry")]

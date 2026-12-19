@@ -1,6 +1,6 @@
 //! Coordinate descent search for optimal configuration.
 
-use crate::{
+use crate::db::{
     compaction::SchedulerConfig,
     state::DbStorageBuilder,
 };

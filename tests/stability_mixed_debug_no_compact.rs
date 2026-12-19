@@ -6,7 +6,7 @@ use std::sync::{
 use cesiumdb::{
     Db,
     DbOptions,
-    compaction::SchedulerConfig,
+    SchedulerConfig,
 };
 use stability_framework::{
     ShadowVerifier,

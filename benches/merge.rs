@@ -2,17 +2,13 @@ use std::collections::Bound;
 
 use bytes::Bytes;
 use cesiumdb::{
-    hlc::{
-        HLC,
-        HybridLogicalClock,
-    },
-    keypair::{
-        DEFAULT_NS,
-        KeyBytes,
-        ValueBytes,
-    },
-    memtable::Memtable,
-    merge::MergeIterator,
+    DEFAULT_NS,
+    HLC,
+    HybridLogicalClock,
+    KeyBytes,
+    Memtable,
+    MergeIterator,
+    ValueBytes,
 };
 use criterion::{
     BatchSize,

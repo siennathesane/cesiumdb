@@ -2,12 +2,10 @@ use std::ops::Bound;
 
 use bytes::Bytes;
 use cesiumdb::{
-    keypair::{
-        DEFAULT_NS,
-        KeyBytes,
-        ValueBytes,
-    },
-    memtable::Memtable,
+    DEFAULT_NS,
+    KeyBytes,
+    Memtable,
+    ValueBytes,
 };
 
 #[test]

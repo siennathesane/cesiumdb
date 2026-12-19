@@ -20,10 +20,8 @@ use cesiumdb::{
     },
     Db,
     DbOptions,
-    hlc::{
-        HLC,
-        HybridLogicalClock,
-    },
+    HLC,
+    HybridLogicalClock,
 };
 
 fn main() {

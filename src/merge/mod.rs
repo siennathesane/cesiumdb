@@ -10,4 +10,7 @@ pub mod zero_copy_merge;
 
 pub use basic::MergeIterator;
 #[allow(unused_imports)]
+pub(crate) mod raw_entry;
+
+#[allow(unused_imports)] // served the compaction raw merge; reserved for the redesign
 pub(crate) use raw_merge::RawMergeIterator;

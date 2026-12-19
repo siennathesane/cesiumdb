@@ -11,8 +11,10 @@ use std::{
 use crate::{
     Db,
     DbOptions,
-    compaction::SchedulerConfig,
-    state::DbStorageBuilder,
+    db::{
+        compaction::SchedulerConfig,
+        state::DbStorageBuilder,
+    },
 };
 
 mod scoring;

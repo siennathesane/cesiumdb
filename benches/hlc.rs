@@ -1,4 +1,4 @@
-use cesiumdb::hlc::{
+use cesiumdb::{
     HLC,
     HybridLogicalClock,
 };

@@ -10,9 +10,6 @@ rustflags = [
     "target-feature=+aes,+sse2"
 ]
 
-[unstable]
-codegen-backend = true
-
 [profile.dev]
 codegen-units = 256
 debug = true

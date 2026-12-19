@@ -41,11 +41,11 @@ use bytes::{
 };
 
 use crate::{
-    errs::WalError,
-    keypair::{
+    encoding::keypair::{
         KeyBytes,
         ValueBytes,
     },
+    infra::errs::WalError,
 };
 
 /// Magic for WAL file headers: "CESIWAL1".
@@ -848,7 +848,7 @@ mod tests {
     fn append_batch_encoding_matches_walop_encoding() {
         use bytes::Bytes;
 
-        use crate::keypair::{
+        use crate::encoding::keypair::{
             DEFAULT_NS,
             KeyBytes,
             ValueBytes,

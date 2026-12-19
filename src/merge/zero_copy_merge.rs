@@ -1,5 +1,4 @@
 //! Zero-copy merge iterator for efficient compaction
-//!
 #![allow(unused)]
 //! This module provides a high-performance merge iterator that combines
 //! multiple sorted iterators without copying data unnecessarily.
@@ -9,11 +8,10 @@ use std::{
     collections::BinaryHeap,
 };
 
-
-use crate::keypair::{
-        KeyBytes,
-        ValueBytes,
-    };
+use crate::encoding::keypair::{
+    KeyBytes,
+    ValueBytes,
+};
 
 /// Entry from a merge source
 #[derive(Clone)]
@@ -173,10 +171,12 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         // Initialize on first call
-        if self.keys_merged == 0 && self.heap.is_empty()
-            && let Err(e) = self.init() {
-                return Some(Err(e));
-            }
+        if self.keys_merged == 0 &&
+            self.heap.is_empty() &&
+            let Err(e) = self.init()
+        {
+            return Some(Err(e));
+        }
 
         loop {
             // Pop the smallest key
@@ -203,8 +203,9 @@ where
                 }
             }
 
-            // Skip duplicate keys (keep only the first, which has the highest timestamp)
-            // Compare just (ns, key), not the full KeyBytes including timestamp
+            // Skip duplicate keys (keep only the first, which has the highest
+            // timestamp) Compare just (ns, key), not the full KeyBytes
+            // including timestamp
             let mut duplicates = 0;
             while let Some(next_entry) = self.heap.peek() {
                 let same_logical_key = entry.key.ns() == next_entry.entry.key.ns() &&

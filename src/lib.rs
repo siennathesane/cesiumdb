@@ -59,97 +59,103 @@ use crate::{
         Put,
         PutNs,
     },
-    errs::CesiumError,
-    hlc::HLC,
-    keypair::{
-        DEFAULT_NS,
-        KeyBytes,
-    },
+    db::inner::DbInner,
 };
 
-pub mod autoconfig;
+// ============================================================================
+// Module tree
+// ============================================================================
+// Groups, dependency order bottom-up: infra → encoding → memtable/segment →
+// merge → wal → metadata → db. lib.rs is the ONLY facade: everything below
+// uses direct last-mile paths (crate::db::state::…), and the public API +
+// benchmark surface are re-exported here, flat.
 
-/// Makes a module `pub` when the `benchmarks` feature is enabled,
-/// and `pub(crate)` otherwise. This keeps the public API surface minimal
-/// while allowing benchmark and fuzz targets to access internals.
-macro_rules! bench_pub_mod {
-    ($name:ident) => {
-        pub mod $name;
-    };
-}
+// ---- primitives ----
+pub(crate) mod infra;
 
-bench_pub_mod!(block);
+// ---- representation ----
+pub(crate) mod encoding;
 
-pub(crate) mod arena_map;
-mod block_alloc;
-mod bloom;
-
-bench_pub_mod!(compact);
-
-bench_pub_mod!(compaction);
-pub mod errs;
-mod hash;
-pub mod hlc;
-mod index;
-pub(crate) mod io;
-bench_pub_mod!(keypair);
-pub(crate) mod key_range;
-pub(crate) mod manifest;
-pub(crate) mod manifest_reader;
-pub(crate) mod manifest_writer;
-
-bench_pub_mod!(map);
-bench_pub_mod!(memtable);
-bench_pub_mod!(merge);
-pub(crate) mod peek;
-pub(crate) mod registry;
-bench_pub_mod!(raw_entry);
-bench_pub_mod!(segment);
-bench_pub_mod!(segment_builder);
-mod segment_iterator;
-pub(crate) mod segment_reader;
-
-bench_pub_mod!(segment_writer);
-
-pub(crate) mod simd;
-pub(crate) mod state;
-mod stats;
-pub use stats::{
-    IoStatsSnapshot,
-    io_stats_snapshot,
-};
+// ---- record layers ----
+pub(crate) mod memtable;
+pub(crate) mod merge;
+pub(crate) mod segment;
 pub mod wal;
-bench_pub_mod!(utils);
-bench_pub_mod!(version);
 
+// ---- metadata: versions + manifest + registry ----
+pub(crate) mod metadata;
+
+// ---- engine ----
+pub(crate) mod db;
+
+// ---- feature surfaces ----
+pub mod autoconfig;
+#[cfg(feature = "count_allocs")]
+pub mod count_alloc;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 
-// Internal implementation modules.
-mod db_inner;
-mod db_options;
-mod scan;
-pub(crate) mod sweeper;
+// ============================================================================
+// The facade: public API + benchmark surface. The only re-export layer.
+// ============================================================================
 
-// Re-export types that appear in public API signatures so consumers don't
-// need to reach into internal modules.
-pub use compaction::{
-    CompactionStats,
-    SchedulerConfig,
-    StallSnapshot,
+// --- public API ---
+pub use db::{
+    compaction::{
+        CompactionStats,
+        SchedulerConfig,
+        StallSnapshot,
+    },
+    options::{
+        Batch,
+        DbOptions,
+    },
+    scan::{
+        DbScanIterator,
+        OwnedSegmentIterator,
+        ReadAmpStats,
+    },
 };
-pub(crate) use db_inner::DbInner;
-pub use db_options::{
-    Batch,
-    DbOptions,
+pub use encoding::{
+    hlc::{
+        HLC,
+        HybridLogicalClock,
+    },
+    keypair::{
+        DEFAULT_NS,
+        KeyBytes,
+        ValueBytes,
+    },
 };
-pub use scan::{
-    DbScanIterator,
-    OwnedSegmentIterator,
-    ReadAmpStats,
+// --- benchmark surface ---
+pub use infra::block::BLOCK_SIZE;
+pub use infra::{
+    errs::{
+        BlockError,
+        CesiumError,
+        CompactionError,
+        FsError,
+        ManifestError,
+        MemtableError,
+        SegmentError,
+        WalError,
+    },
+    map::Map,
+    stats::{
+        IoStatsSnapshot,
+        io_stats_snapshot,
+    },
+    utils::Serializer,
 };
-pub use version::VersionStats;
+pub use memtable::Memtable;
+pub use merge::MergeIterator;
+pub use metadata::version::VersionStats;
+pub use segment::{
+    Segment,
+    writer::SegmentWriter,
+};
 pub use wal::{
+    WalManager,
     WalMetricsSnapshot,
     WalSyncMode,
 };
@@ -169,7 +175,7 @@ pub fn manifest_census(
     CesiumError,
 > {
     let recovered =
-        manifest_reader::ManifestReader::recover_with_quality(path, state::DEFAULT_NUM_LEVELS)
+        metadata::reader::ManifestReader::recover_with_quality(path, db::state::DEFAULT_NUM_LEVELS)
             .map_err(|e| CesiumError::ManifestError(e))?;
     let mut l0_ids = std::collections::BTreeSet::new();
     let mut l0_ranges = Vec::new();
@@ -393,8 +399,8 @@ impl Db {
     /// redesigned — the counters stay for API compatibility). Combined with
     /// the WAL byte counter this yields write amplification: total bytes
     /// written to storage per byte of user data.
-    pub fn io_stats(&self) -> crate::stats::IoStatsSnapshot {
-        crate::stats::io_stats_snapshot()
+    pub fn io_stats(&self) -> crate::infra::stats::IoStatsSnapshot {
+        crate::infra::stats::io_stats_snapshot()
     }
 
     /// Returns read amplification statistics.

@@ -101,13 +101,13 @@ pub use recovery::{
 };
 
 use crate::{
-    errs::{
-        CesiumError,
-        WalError,
-    },
-    keypair::{
+    encoding::keypair::{
         KeyBytes,
         ValueBytes,
+    },
+    infra::errs::{
+        CesiumError,
+        WalError,
     },
     wal::format::{
         FILE_HEADER_SIZE,
@@ -505,7 +505,7 @@ pub(crate) fn write_all_sync<W: Write>(file: &mut W, mut bytes: &[u8]) -> io::Re
         match file.write(bytes) {
             | Ok(0) => {
                 return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
+                    std::io::ErrorKind::WriteZero,
                     "wal write returned 0",
                 ));
             },
@@ -1054,7 +1054,7 @@ impl WalManager {
         resume_active: Option<ActiveFile>,
         active_memtable_id: u64,
     ) {
-        crate::utils::become_background_thread();
+        crate::infra::utils::become_background_thread();
         let mut state = WriterState {
             active: resume_active,
             active_id: active_memtable_id,

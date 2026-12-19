@@ -427,7 +427,7 @@ trait Workload: Send + Sync {
     fn name(&self) -> &str;
 
     /// Optional setup (pre-populate database)
-    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::errs::CesiumError> {
+    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::CesiumError> {
         let _ = db;
         Ok(())
     }
@@ -522,7 +522,7 @@ impl Workload for MixedWorkload {
         }
     }
 
-    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::errs::CesiumError> {
+    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::CesiumError> {
         let prepopulate_count = self.key_space_size / 2;
         println!("Pre-populating {} keys...", prepopulate_count);
 
@@ -694,7 +694,7 @@ impl Workload for ReadHeavyWorkload {
         }
     }
 
-    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::errs::CesiumError> {
+    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::CesiumError> {
         println!("Pre-populating {} keys...", self.key_space_size);
 
         const BATCH_SIZE: usize = 1000;
@@ -799,7 +799,7 @@ impl Workload for ScanHeavyWorkload {
         }
     }
 
-    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::errs::CesiumError> {
+    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::CesiumError> {
         println!("Pre-populating {} keys...", self.key_space_size);
 
         const BATCH_SIZE: usize = 1000;
@@ -900,7 +900,7 @@ impl Workload for DeleteHeavyWorkload {
         }
     }
 
-    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::errs::CesiumError> {
+    fn setup(&self, db: &Arc<Db>) -> Result<(), cesiumdb::CesiumError> {
         println!("Pre-populating {} keys...", self.key_space_size);
 
         const BATCH_SIZE: usize = 1000;
@@ -1025,7 +1025,7 @@ fn spawn_reporter(
 async fn run_soak_test(
     config: SoakConfig,
     workload: Arc<dyn Workload>,
-) -> Result<(), cesiumdb::errs::CesiumError> {
+) -> Result<(), cesiumdb::CesiumError> {
     println!("\n=== CesiumDB Soak Test: {} ===", workload.name());
     println!(
         "Duration: {}s, Workers: {}, Key Space: {}",

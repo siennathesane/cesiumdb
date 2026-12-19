@@ -6,20 +6,16 @@ use std::{
 
 use bytes::Bytes;
 use cesiumdb::{
-    block::BLOCK_SIZE,
-    hlc::{
-        HLC,
-        HybridLogicalClock,
-    },
-    keypair::{
-        DEFAULT_NS,
-        KeyBytes,
-        ValueBytes,
-    },
-    map::Map,
-    segment::Segment,
-    segment_writer::SegmentWriter,
-    utils::Serializer,
+    BLOCK_SIZE,
+    DEFAULT_NS,
+    HLC,
+    HybridLogicalClock,
+    KeyBytes,
+    Map,
+    Segment,
+    SegmentWriter,
+    Serializer,
+    ValueBytes,
 };
 use criterion::{
     BatchSize,
@@ -254,17 +250,15 @@ fn bench_segment_get(c: &mut Criterion, dir: &TempDir) {
                         (segment, keys)
                     },
                     |(segment, keys)| {
-                        // create reader at the start of each benchmark
-                        // iteration
-                        let reader = Arc::get_mut(segment).unwrap().new_reader().unwrap();
-                        // benchmark: perform random gets
+                        // benchmark: perform random point lookups directly on
+                        // the segment (Segment::get is the real read path)
                         let mut rng = rand::rng();
 
                         // pick 20 random keys to look up
                         for _ in 0..20 {
                             let idx = rng.random_range(0..keys.len());
                             // just black_box the result without unwrapping
-                            black_box(reader.get(&keys[idx]));
+                            black_box(segment.get(&keys[idx]));
                         }
                     },
                     BatchSize::LargeInput,
@@ -339,7 +333,7 @@ fn bench_segment_scan(c: &mut Criterion, dir: &TempDir) {
                         (segment, start_key, end_key)
                     },
                     |(segment, start_key, end_key)| {
-                        let reader = Arc::get_mut(segment).unwrap().new_reader().unwrap();
+                        let reader = Arc::get_mut(segment).unwrap().reader().unwrap();
 
                         let lower_bound = Bound::Included(start_key.as_slice());
                         let upper_bound = Bound::Included(end_key.as_slice());

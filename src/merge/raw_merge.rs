@@ -1,4 +1,5 @@
-#![allow(dead_code)] // RawMergeIterator served the compaction merge; reserved for the compaction redesign
+#![allow(dead_code)]
+// RawMergeIterator served the compaction merge; reserved for the compaction redesign
 
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
@@ -18,8 +19,8 @@ use std::{
 };
 
 use crate::{
-    errs::SegmentError,
-    raw_entry::RawEntry,
+    infra::errs::SegmentError,
+    merge::raw_entry::RawEntry,
 };
 
 /// A merge iterator that operates on raw serialized entries.
@@ -176,12 +177,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        keypair::{
+        encoding::keypair::{
             DEFAULT_NS,
             KeyBytes,
             ValueBytes,
         },
-        utils::Serializer,
+        infra::utils::Serializer,
     };
 
     fn make_raw(ns: u64, key: &str, ts: u128, value: &str) -> RawEntry {
