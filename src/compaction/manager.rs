@@ -29,8 +29,11 @@ use crate::{
         CompactionScheduler,
         SchedulerConfig,
         SegmentRegistry,
-        SubcompactionPlanner,
-        WorkloadStats,
+        admission::{
+            AdmissionResult,
+            EngineAdmission,
+        },
+        runway::RUNWAY_CAPACITY,
     },
     levels::KeyRange,
     manifest_writer::ManifestWriter,
@@ -50,9 +53,6 @@ pub struct CompactionManager {
     /// Unified compaction engine: pool + INV1 acquisition + generation gate
     engine: CompactionEngine,
 
-    /// Merge/IO executor shared with the engine workers
-    executor: Arc<CompactionExecutor>,
-
     /// Compaction runway (engine-owned)
     runway: Arc<crate::compaction::runway::Runway>,
 
@@ -62,27 +62,22 @@ pub struct CompactionManager {
     /// Segment registry for reference tracking
     registry: Arc<SegmentRegistry>,
 
-    /// Workload statistics
-    workload_stats: Arc<WorkloadStats>,
-
-    /// Background thread handle
-    bg_thread: Option<thread::JoinHandle<()>>,
+    /// Background thread handle (interior-mutable: `start` takes &self so
+    /// the manager is shared as Arc<CompactionManager> — the historical
+    /// Mutex<CompactionManager> held fence walks and admission rounds
+    /// across every writer's should_stall/notify path, R11-3)
+    bg_thread: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
 
     /// Shutdown signal
     shutdown: Arc<AtomicBool>,
 
-    /// Counter for failed compaction jobs
-    failed_jobs: Arc<AtomicU64>,
-
-    /// Cumulative bytes read by compaction jobs
-    bytes_compacted_read: Arc<AtomicU64>,
-
-    /// Cumulative bytes written by compaction jobs
-    bytes_compacted_written: Arc<AtomicU64>,
 
     /// Graded writer-slowdown level (µs delay per op), published by the
     /// coordinator from L0 backlog (design M3/§4)
     slowdown_us: Arc<AtomicU64>,
+
+    /// The one admission surface (U3): every producer admits through it
+    admission: Arc<EngineAdmission>,
 }
 
 impl CompactionManager {
@@ -124,14 +119,12 @@ impl CompactionManager {
             scheduler_config,
             Arc::clone(&version_manager),
         ));
-        let workload_stats = Arc::new(WorkloadStats::new());
 
-        let executor_impl = Arc::new(CompactionExecutor::with_planner(
+        let executor_impl = Arc::new(CompactionExecutor::new(
             Arc::clone(&version_manager),
             base_path.clone(),
             manifest,
             Arc::clone(&registry),
-            SubcompactionPlanner::new(),
         ));
 
         let engine = CompactionEngine::new(
@@ -141,20 +134,21 @@ impl CompactionManager {
             base_path.clone(),
         );
 
+        let admission = Arc::new(EngineAdmission::new(
+            engine.clone(),
+            Arc::clone(&version_manager),
+        ));
+
         Self {
             scheduler,
             engine: engine.clone(),
-            executor: Arc::clone(&executor_impl),
             runway: engine.runway_handle(),
             version_manager,
             registry,
-            workload_stats,
-            bg_thread: None,
+            bg_thread: std::sync::Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
-            failed_jobs: Arc::new(AtomicU64::new(0)),
-            bytes_compacted_read: Arc::new(AtomicU64::new(0)),
-            bytes_compacted_written: Arc::new(AtomicU64::new(0)),
             slowdown_us,
+            admission,
         }
     }
 
@@ -162,8 +156,9 @@ impl CompactionManager {
 
     /// Starts the background coordinator thread (scheduling + acquisition)
     /// and the engine worker pool. Idempotent.
-    pub fn start(&mut self) {
-        if self.bg_thread.is_some() {
+    pub fn start(&self) {
+        let mut started = self.bg_thread.lock().expect("bg thread lock");
+        if started.is_some() {
             return; // Already started
         }
 
@@ -173,6 +168,7 @@ impl CompactionManager {
         let shutdown = Arc::clone(&self.shutdown);
         let version_manager = Arc::clone(&self.version_manager);
         let engine = self.engine.clone();
+        let admission = Arc::clone(&self.admission);
 
         let slowdown_handle = Arc::clone(&self.slowdown_us);
         let handle = thread::spawn(move || {
@@ -184,17 +180,18 @@ impl CompactionManager {
                 version_manager,
                 engine,
                 slowdown_handle,
+                admission,
             );
         });
 
-        self.bg_thread = Some(handle);
+        *started = Some(handle);
     }
 
-    /// Coordinator loop: pick compactions from the current version, acquire
-    /// their inputs through the engine's single INV1 gate, enqueue. Groups
-    /// form naturally: the scheduler never picks inputs that are in-flight,
-    /// and in-flight is only ever mutated through the gate. Adaptive sleep:
-    /// responsive with work, backed off when idle.
+    /// Coordinator loop: pick compactions from the current version, admit
+    /// them through the ONE admission surface, reap lost sessions (§13).
+    /// Groups form naturally: the scheduler never picks inputs that are
+    /// in-flight, and in-flight is only ever mutated through the gate.
+    /// Adaptive sleep: responsive with work, backed off when idle.
     fn coordinator_loop(
         runway: Arc<crate::compaction::runway::Runway>,
         scheduler: Arc<CompactionScheduler>,
@@ -202,125 +199,141 @@ impl CompactionManager {
         version_manager: Arc<VersionManager>,
         engine: CompactionEngine,
         slowdown_us: Arc<AtomicU64>,
+        admission: Arc<EngineAdmission>,
     ) {
-        let mut idle_ticks = 0usize;
+        // Supervisor loop (§13, R5-9): a coordinator panic must not kill
+        // scheduling AND the reaper with it.
         while !shutdown.load(Ordering::Relaxed) {
-            // workers release in-flight inputs directly; the coordinator's
-            // only bookkeeping is registry cleanup (done below)
-
-            // M3 controller tick: L0 backlog drives (a) a graded writer-
-            // slowdown level and (b) AIMD worker-width adjustments. The
-            // level ramps linearly from 0 at the trigger to max at the
-            // l0_stop rail (checked by writers) — max slowdown lands only
-            // near the rail, never at the first file above trigger.
-            let l0_len = version_manager.current().l0.len() as u64;
-            let trigger = scheduler.config().l0_compaction_trigger.max(1);
-            let stop = scheduler
-                .config()
-                .l0_stop_writes_trigger
-                .max(trigger + 1);
-            {
-                // fraction of the [trigger, stop] span consumed by backlog,
-                // scaled to the 8-level graded ladder (0..=8 ⇒ 0..2 ms)
-                let span = (stop - trigger) as u64;
-                let level = ((l0_len.saturating_sub(trigger as u64)).min(span) * 8
-                    / span.max(1))
-                .min(8);
-                // Graded throttle ladder: exponential, so mid-backlog
-                // throttling stays in the tens of microseconds and only a
-                // backlog pushing toward the stop rail costs milliseconds —
-                // writers pace themselves instead of eating hard-rail
-                // stalls (process-tier fills at 176K+ ingest showed 112ms
-                // P99.99 with a 2ms-capped ladder; the rail tail is the
-                // compaction stall this smooths away).
-                const LADDER_US: [u64; 9] = [0, 50, 125, 300, 600, 1200, 2500, 5000, 10000];
-                slowdown_us.store(LADDER_US[level as usize], Ordering::Relaxed);
-
-                // Worker width tracks backlog demand: one worker per L0 file
-                // above the trigger, ramping to the pool cap (n-1 procs) in
-                // a single tick; drained backlog shrinks multiplicatively
-                // so the pool winds down gently instead of thrashing.
-                let desired = engine.desired_workers();
-                if l0_len > trigger as u64 {
-                    let demand = (l0_len - trigger as u64) as usize + 1;
-                    if desired < demand {
-                        engine.set_desired_workers(demand);
-                    }
-                } else if desired > 1 {
-                    engine.set_desired_workers((desired / 2).max(1));
-                }
+            let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::coordinator_tick(
+                    Arc::clone(&runway),
+                    Arc::clone(&scheduler),
+                    Arc::clone(&shutdown),
+                    Arc::clone(&version_manager),
+                    engine.clone(),
+                    Arc::clone(&slowdown_us),
+                    Arc::clone(&admission),
+                );
+            }));
+            if tick.is_err() {
+                eprintln!("DIAG coordinator: tick panicked; supervisor loop continues");
             }
-
-            // Clean up obsolete segments
-            let _ = (0usize, 0u64);
-
-            let max_in_flight = scheduler.config().max_concurrent_jobs;
-            let mut jobs_scheduled = 0usize;
-            loop {
-                let slots = max_in_flight;
-
-                let version = version_manager.current();
-                let in_flight_snapshot = engine.in_flight_ids();
-                let in_flight_set: HashSet<u64> = in_flight_snapshot.into_iter().collect();
-
-                let jobs = scheduler.pick_compactions(&version, &in_flight_set, slots);
-                if jobs.is_empty() {
-                    break;
-                }
-
-                for job in jobs {
-                    // INV1: one critical section for check + mark (the
-                    // historical TOCTOU is closed by construction)
-                    match engine.try_acquire_job(&job) {
-                        | Ok(true) => {
-                            // M2: partition L0 merges into concurrent slices
-                            if job.job_type == CompactionJobType::L0Compaction {
-                                jobs_scheduled += Self::enqueue_l0_slices(&job, &engine, &version_manager);
-                            } else {
-                                let _ = runway.push(job);
-                                jobs_scheduled += 1;
-                            }
-                        },
-                        // contended: the scheduler will re-pick next tick
-                        // from a fresh version snapshot
-                        | _ => {},
-                    }
-                }
-                if jobs_scheduled == 0 {
-                    break;
-                }
-            }
-
-            if jobs_scheduled > 0 {
+            let worked = engine.runway_len() > 0 || !engine.has_live_sessions();
+            if worked {
                 thread::sleep(Duration::from_millis(10));
             } else {
                 thread::sleep(Duration::from_millis(100));
             }
-
-            // DIAG: dump engine state every ~2s while writers are stalled
-            idle_ticks += 1;
-            if idle_ticks % 20 == 0 {
-                eprintln!("DIAG coord: {}", engine.debug_state());
-            }
         }
     }
 
-    /// M2b: partitions an L0 merge into concurrent slices (hull rule) and
-    /// enqueues one job per slice. Returns the number of slices enqueued.
-    /// Falls back to the whole-batch job when the hull yields a single slice.
-    fn enqueue_l0_slices(
+    #[allow(clippy::too_many_arguments)]
+    fn coordinator_tick(
+        runway: Arc<crate::compaction::runway::Runway>,
+        scheduler: Arc<CompactionScheduler>,
+        shutdown: Arc<AtomicBool>,
+        version_manager: Arc<VersionManager>,
+        engine: CompactionEngine,
+        slowdown_us: Arc<AtomicU64>,
+        admission: Arc<EngineAdmission>,
+    ) {
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        // M3 controller tick: L0 backlog drives (a) a graded writer-
+        // slowdown level and (b) AIMD worker-width adjustments. The
+        // level ramps linearly from 0 at the trigger to max at the
+        // l0_stop rail (checked by writers) — max slowdown lands only
+        // near the rail, never at the first file above trigger.
+        let l0_len = version_manager.current().l0.len() as u64;
+        let trigger = scheduler.config().l0_compaction_trigger.max(1);
+        let stop = scheduler
+            .config()
+            .l0_stop_writes_trigger
+            .max(trigger + 1);
+        {
+            // fraction of the [trigger, stop] span consumed by backlog,
+            // scaled to the 8-level graded ladder (0..=8 ⇒ 0..2 ms)
+            let span = (stop - trigger) as u64;
+            let level = ((l0_len.saturating_sub(trigger as u64)).min(span) * 8
+                / span.max(1))
+            .min(8);
+            // Graded throttle ladder: exponential, so mid-backlog
+            // throttling stays in the tens of microseconds and only a
+            // backlog pushing toward the stop rail costs milliseconds —
+            // writers pace themselves instead of eating hard-rail
+            // stalls (process-tier fills at 176K+ ingest showed 112ms
+            // P99.99 with a 2ms-capped ladder; the rail tail is the
+            // compaction stall this smooths away).
+            const LADDER_US: [u64; 9] = [0, 50, 125, 300, 600, 1200, 2500, 5000, 10000];
+            slowdown_us.store(LADDER_US[level as usize], Ordering::Relaxed);
+
+            // Worker width tracks backlog demand: one worker per L0 file
+            // above the trigger, ramping to the pool cap (n-1 procs) in
+            // a single tick; drained backlog shrinks multiplicatively
+            // so the pool winds down gently instead of thrashing.
+            let desired = engine.desired_workers();
+            if l0_len > trigger as u64 {
+                let demand = (l0_len - trigger as u64) as usize + 1;
+                if desired < demand {
+                    engine.set_desired_workers(demand);
+                }
+            } else if desired > 1 {
+                engine.set_desired_workers((desired / 2).max(1));
+            }
+        }
+
+        // Session reaper (§13): Tier-1 lost-slice abort + Tier-2 slow DIAG
+        // + the live accounting assertion.
+        engine.reap_tick();
+
+        // Admission rounds: each round re-arms from a fresh version; the
+        // runway headroom (not max_concurrent_jobs) is the admission bound.
+        loop {
+            let version = version_manager.current();
+            let in_flight_set: HashSet<u64> =
+                engine.in_flight_ids().into_iter().collect();
+            let headroom = RUNWAY_CAPACITY.saturating_sub(runway.len()).max(1);
+            let jobs = scheduler.pick_compactions(&version, &in_flight_set, headroom.min(8));
+            if jobs.is_empty() {
+                break;
+            }
+
+            let mut admitted = 0usize;
+            for job in jobs {
+                // The fence scan / maximal partition runs OUTSIDE the
+                // admission mutex (R7-3): Arc-pinned immutable inputs.
+                let partition = if job.job_type == CompactionJobType::L0Compaction {
+                    Some(Self::plan_partition(&scheduler, &job, &version, &engine))
+                } else {
+                    None
+                };
+                if admission.admit(job, partition) == AdmissionResult::Admitted {
+                    admitted += 1;
+                }
+            }
+            if admitted == 0 {
+                break;
+            }
+        }
+
+        // DIAG: dump engine state every ~2s while writers are stalled
+        static IDLE_TICKS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let ticks = IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
+        if ticks % 20 == 0 {
+            eprintln!("DIAG coord: {}", engine.debug_state());
+        }
+    }
+
+    /// Computes the maximal session partition for an L0 job — OUTSIDE the
+    /// admission mutex (fence tables in S2; hull + midpoint arithmetic now).
+    fn plan_partition(
+        scheduler: &CompactionScheduler,
         job: &CompactionJob,
+        version: &crate::levels::VersionSet,
         engine: &CompactionEngine,
-        version_manager: &Arc<VersionManager>,
-    ) -> usize {
-        use crate::compaction::session::{
-            partition_hull,
-            MAX_INLINE_SLICES,
-        };
-
-        let version = version_manager.current();
-
-        // L0 ranges for the job's own input segments
+    ) -> crate::compaction::admission::SessionPartition {
         let l0_ranges: Vec<KeyRange> = version
             .l0_key_ranges
             .iter()
@@ -332,17 +345,17 @@ impl CompactionManager {
         // target level. levels[] is indexed by level_num - 1: with base-level
         // routing the target is not necessarily L1, so the index must come
         // from the level number, not position 1.
-        let l1_ranges: Vec<(u64, KeyRange)> = job
+        let base_ranges: Vec<(u64, KeyRange)> = job
             .next_level_input
             .as_ref()
             .and_then(|next| {
                 version
                     .levels
                     .get(next.level as usize - 1)
-                    .map(|l1| (next, l1))
+                    .map(|base| (next, base))
             })
-            .map(|(next, l1)| {
-                l1.key_ranges
+            .map(|(next, base)| {
+                base.key_ranges
                     .iter()
                     .filter(|r| next.segments.iter().any(|s| s.id() == r.segment_id))
                     .map(|r| (r.segment_id, r.clone()))
@@ -350,148 +363,93 @@ impl CompactionManager {
             })
             .unwrap_or_default();
 
-        let mut slices = partition_hull(&l0_ranges, &l1_ranges);
-        // A degenerate hull — one slice spanning the whole range, typical on
-        // a fresh fill where L1 has no interior edges — serializes the
-        // entire backlog merge onto a single worker while production runs
-        // multi-threaded. That imbalance is the compaction drain stall.
-        // Range-split it so the drain uses the pool: random keys make equal
-        // key-range splits approximately equal in entries.
-        if slices.len() == 1 && l0_ranges.len() > 1 {
-            let k = engine.desired_workers().clamp(2, MAX_INLINE_SLICES);
-            if let Some(split) =
-                crate::compaction::session::split_slice_uniform(&slices[0], k, &l1_ranges)
-            {
-                slices = split;
-            }
+        // Fence walks read the Arc-pinned immutable inputs (R7-3): the L0
+        // batch AND the base-level overlap — cuts must be clean against
+        // both.
+        let mut inputs: Vec<std::sync::Arc<crate::segment::Segment>> =
+            job.input.segments.clone();
+        if let Some(ref next) = job.next_level_input {
+            inputs.extend(next.segments.iter().cloned());
         }
-        eprintln!(
-            "DIAG l0_slices: l0_ranges={} l1_ranges={} slices={} acquired=ok",
-            l0_ranges.len(),
-            l1_ranges.len(),
-            slices.len()
-        );
-        if slices.is_empty() {
-            // INV1 leak: inputs acquired but nothing to run — release them
-            engine.release_job(job);
-            return 0;
-        }
-
-        // inputs were already acquired by the coordinator's single INV1
-        // path before enqueue_l0_slices was called — no re-acquire here
-        let input_ids: Vec<u64> = job
-            .input
-            .segments
-            .iter()
-            .chain(
-                job.next_level_input
-                    .as_ref()
-                    .map(|n| n.segments.iter())
-                    .into_iter()
-                    .flatten(),
-            )
-            .map(|s| s.id())
-            .collect();
-        let sid = engine.open_session(slices.len(), input_ids, job.clone());
-
-        let mut enqueued = 0usize;
-        for (i, slice) in slices.iter().enumerate() {
-            let out_id = version_manager.next_segment_id();
-            let mut slice_job =
-                Self::slice_job_for(job, slice, &sid, i, out_id, &job.output);
-            slice_job.session = Some(crate::compaction::job::SessionSlice {
-                session_id: sid,
-                output_segment_id: out_id,
-                start: slice.start.clone(),
-                end: slice.end.clone(),
-                is_last: slice.is_last,
-            });
-            engine.enqueue(slice_job);
-            enqueued += 1;
-        }
-        enqueued
+        // S6 (§21): the slice count is sized by VOLUME — one slice per chop
+        // target of input, capped by the desired worker width — NOT the
+        // count of base-level edges (the historical hull-edge explosion:
+        // 270 outputs for a 512 MB batch).
+        let input_bytes = job.total_input_size();
+        let chop = scheduler.config().target_segment_size;
+        let desired = engine.desired_workers();
+        let k = input_bytes
+            .div_ceil(chop.max(1))
+            .clamp(1, desired.max(1) as u64) as usize;
+        crate::compaction::session::plan_session_partition(
+            &l0_ranges,
+            &base_ranges,
+            &inputs,
+            k,
+        )
     }
 
-
-    /// Builds one slice job from the original L0 job: shares all L0 input
-    /// segments, carries only this slice's L1 segments, and is tagged with
-    /// the session + slice range.
-    fn slice_job_for(
-        orig: &CompactionJob,
-        _slice: &crate::compaction::session::SliceSpec,
-        _sid: &u64,
-        _index: usize,
-        _out_id: u64,
-        output: &crate::compaction::job::CompactionOutput,
-    ) -> CompactionJob {
-        let mut j = orig.clone();
-        j.output = output.clone();
-        j
-    }
-
-    /// Triggers a manual compaction (user-requested): schedule through the
-    /// engine's single INV1 gate until the queue fills or the scheduler has
-    /// nothing more to pick (bounded, as before).
+    /// Triggers a manual compaction (R8-10): arms the scheduler's FORCE
+    /// flag (bypassing score_threshold AND the L0 trigger) and loops
+    /// admit-rounds until a pick under force returns empty or the runway
+    /// bounces. "Quiescent" = pick-empty-under-force.
     pub fn compact(&self) {
-        for _ in 0..10 {
-            let total_jobs = self.runway.len() as usize;
-            if total_jobs >= self.scheduler.config().max_concurrent_jobs {
-                break;
-            }
-
+        self.scheduler.set_force(true);
+        let _guard = ForceGuard(&self.scheduler);
+        loop {
             let version = self.version_manager.current();
-            let slots = self.scheduler.config().max_concurrent_jobs - total_jobs;
             let in_flight_set: HashSet<u64> =
                 self.engine.in_flight_ids().into_iter().collect();
+            let headroom =
+                RUNWAY_CAPACITY.saturating_sub(self.runway.len()).max(1);
+            if headroom == 0 {
+                break; // bounced = bounded
+            }
 
-            let jobs = self.scheduler.pick_compactions(&version, &in_flight_set, slots);
-            let mut enqueued_any = false;
+            let jobs = self.scheduler.pick_compactions(&version, &in_flight_set, headroom.min(8));
+            if jobs.is_empty() {
+                break; // pick-empty-under-force = quiescent
+            }
+            let mut admitted_any = false;
+            let mut bounced_any = false;
             for job in jobs {
-                if let Ok(true) = self.engine.try_acquire_job(&job) {
-                    // L0 merges run as sessions (see notify_flush)
-                    if job.job_type == CompactionJobType::L0Compaction {
-                        enqueued_any |=
-                            Self::enqueue_l0_slices(&job, &self.engine, &self.version_manager) > 0;
-                    } else {
-                        let _ = self.runway.push(job);
-                        enqueued_any = true;
-                    }
+                let partition = if job.job_type == CompactionJobType::L0Compaction {
+                    Some(Self::plan_partition(&self.scheduler, &job, &version, &self.engine))
+                } else {
+                    None
+                };
+                match self.admission.admit(job, partition) {
+                    | AdmissionResult::Admitted => admitted_any = true,
+                    | AdmissionResult::Bounced | AdmissionResult::RolledBack => {
+                        bounced_any = true
+                    },
                 }
             }
-            if !enqueued_any {
+            if !admitted_any {
                 break;
             }
+            let _ = bounced_any;
         }
     }
 
     /// Notifies the compaction manager of a memtable flush: schedules
-    /// compactions through the same INV1 gate as the coordinator.
+    /// compactions through the one admission surface.
     pub fn notify_flush(&self) {
-        let max_in_flight = self.scheduler.config().max_concurrent_jobs;
-        let total_jobs = self.runway.len();
-        if total_jobs >= max_in_flight {
-            return;
-        }
-
         let version = self.version_manager.current();
-        let slots = max_in_flight - total_jobs;
-        let in_flight_set: HashSet<u64> = self.engine.in_flight_ids().into_iter().collect();
+        let in_flight_set: HashSet<u64> =
+            self.engine.in_flight_ids().into_iter().collect();
+        let headroom = RUNWAY_CAPACITY.saturating_sub(self.runway.len()).max(1);
 
-        let jobs = self.scheduler.pick_compactions(&version, &in_flight_set, slots);
+        let jobs = self.scheduler.pick_compactions(&version, &in_flight_set, headroom.min(8));
         for job in jobs {
-            if let Ok(true) = self.engine.try_acquire_job(&job) {
-                // L0 merges MUST run as sessions (sliced), exactly like the
-                // coordinator's admissions. A raw L0 job takes the plain
-                // worker path — and any leak there (inputs, generation flag)
-                // wedges every future L0 compaction while L0 grows every
-                // cycle (measured: reads collapse over reopen cycles,
-                // 2026-09-26).
-                if job.job_type == CompactionJobType::L0Compaction {
-                    let _ = Self::enqueue_l0_slices(&job, &self.engine, &self.version_manager);
-                } else {
-                    let _ = self.runway.push(job);
-                }
-            }
+            // L0 merges MUST run as sessions (sliced), exactly like the
+            // coordinator's admissions.
+            let partition = if job.job_type == CompactionJobType::L0Compaction {
+                Some(Self::plan_partition(&self.scheduler, &job, &version, &self.engine))
+            } else {
+                None
+            };
+            let _ = self.admission.admit(job, partition);
         }
     }
 
@@ -504,38 +462,14 @@ impl CompactionManager {
         version.l0.len() >= self.scheduler.config().l0_stop_writes_trigger
     }
 
-    /// Records a read operation for workload tracking
-    pub fn record_read(&self, bytes_read: u64) {
-        self.workload_stats.record_get(bytes_read);
-    }
-
-    /// Records a write operation for workload tracking
-    pub fn record_write(&self, bytes_written: u64) {
-        self.workload_stats.record_put(bytes_written);
-    }
-
-    /// Records a scan operation for workload tracking
-    pub fn record_scan(&self, num_keys: u64, bytes_read: u64) {
-        self.workload_stats.record_scan(num_keys, bytes_read);
-    }
-
     /// Returns the segment registry
     pub fn registry(&self) -> Arc<SegmentRegistry> {
         Arc::clone(&self.registry)
     }
 
-    /// Records compaction I/O for throughput tracking
-    pub fn record_compaction_io(&self, bytes_read: u64, bytes_written: u64) {
-        self.bytes_compacted_read
-            .fetch_add(bytes_read, Ordering::Relaxed);
-        self.bytes_compacted_written
-            .fetch_add(bytes_written, Ordering::Relaxed);
-    }
-
     /// Returns current compaction statistics
     pub fn stats(&self) -> CompactionStats {
         let (runway_len, _pushed, _popped) = self.runway_stats();
-        let workload_analysis = self.workload_stats.analyze();
         let registry_stats = self.registry.stats();
 
         // I/O counters live on the executor
@@ -543,14 +477,18 @@ impl CompactionManager {
 
         CompactionStats {
             queued_jobs: runway_len,
-            in_progress_jobs: 0,
-            completed_jobs: _popped,
-            failed_jobs: self.failed_jobs.load(Ordering::Relaxed),
+            in_progress_jobs: self.engine.live_sessions(),
+            // R9-15/R2-9: completed = COMMITS (counted once at the install)
+            // — the runway-pop count called slices commits.
+            completed_jobs: self.engine.jobs_completed(),
+            failed_jobs: self.engine.jobs_failed(),
             parallel_utilization: self.engine_utilization(),
-            workload_pattern: format!("{:?}", workload_analysis.pattern),
             pending_deletion_segments: registry_stats.pending_deletion,
             bytes_compacted_read: bytes_read,
             bytes_compacted_written: bytes_written,
+            admission_bounced: self.engine.admission_bounced(),
+            admission_rolled_back: self.engine.admission_rolled_back(),
+            sessions_reaped: self.engine.sessions_reaped(),
         }
     }
 
@@ -570,18 +508,21 @@ impl CompactionManager {
         (active / width).min(1.0)
     }
 
-    /// Cumulative compaction I/O from the executor.
+    /// Cumulative compaction I/O from the per-level arrays (D7b: totals and
+    /// per-level rows derive from the SAME counters — they can never
+    /// diverge).
     fn engine_compaction_io(&self) -> (u64, u64) {
-        self.executor.compaction_io()
+        crate::stats::compaction_totals()
     }
 
-    /// Shuts down the compaction manager
-    pub fn shutdown(mut self) {
+    /// Shuts down the compaction manager. Consuming; workers + coordinator
+    /// join before returning.
+    pub fn shutdown(self) {
         // Signal shutdown
         self.shutdown.store(true, Ordering::Relaxed);
 
         // Wait for background thread
-        if let Some(handle) = self.bg_thread.take() {
+        if let Some(handle) = self.bg_thread.lock().expect("bg thread lock").take() {
             let _result = handle.join();
         }
 
@@ -595,7 +536,12 @@ impl Drop for CompactionManager {
         self.shutdown.store(true, Ordering::Relaxed);
 
         // Join background thread to prevent orphaned threads
-        if let Some(handle) = self.bg_thread.take() {
+        if let Some(handle) = self
+            .bg_thread
+            .lock()
+            .expect("bg thread lock")
+            .take()
+        {
             let _ = handle.join();
         }
 
@@ -622,9 +568,6 @@ pub struct CompactionStats {
     /// Parallel execution utilization (0.0-1.0)
     pub parallel_utilization: f64,
 
-    /// Current workload pattern
-    pub workload_pattern: String,
-
     /// Number of segments pending deletion
     pub pending_deletion_segments: usize,
 
@@ -633,19 +576,37 @@ pub struct CompactionStats {
 
     /// Cumulative bytes written by compaction jobs
     pub bytes_compacted_written: u64,
+
+    /// Benign admission bounces (full runway / shutdown / contention):
+    /// retried next tick (R6-12)
+    pub admission_bounced: u64,
+
+    /// Acquire-then-abort admissions: nonzero = invariant break (R6-12)
+    pub admission_rolled_back: u64,
+
+    /// Tier-1 reaper firings: nonzero = accounting broke somewhere (R6-13)
+    pub sessions_reaped: u64,
+}
+
+/// Disarms the scheduler's force flag on unwind (R12-4 hygiene).
+struct ForceGuard<'a>(&'a CompactionScheduler);
+
+impl Drop for ForceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_force(false);
+    }
 }
 
 impl std::fmt::Display for CompactionStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Compaction: queued={}, in_progress={}, completed={}, failed={}, parallel_util={:.0}%, pattern={}, pending_deletion={}, compacted_read={:.2}MB, compacted_written={:.2}MB",
+            "Compaction: queued={}, in_progress={}, completed={}, failed={}, parallel_util={:.0}%, pending_deletion={}, compacted_read={:.2}MB, compacted_written={:.2}MB",
             self.queued_jobs,
             self.in_progress_jobs,
             self.completed_jobs,
             self.failed_jobs,
             self.parallel_utilization * 100.0,
-            self.workload_pattern,
             self.pending_deletion_segments,
             self.bytes_compacted_read as f64 / (1024.0 * 1024.0),
             self.bytes_compacted_written as f64 / (1024.0 * 1024.0)
@@ -666,7 +627,7 @@ mod tests {
 
         let manager = CompactionManager::new(temp_dir.path().to_path_buf(), version_manager, None);
 
-        assert!(manager.bg_thread.is_none());
+        assert!(manager.bg_thread.lock().unwrap().is_none());
         assert_eq!(manager.registry().live_count(), 0);
     }
 
@@ -675,28 +636,13 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let version_manager = Arc::new(VersionManager::new(7));
 
-        let mut manager =
+        let manager =
             CompactionManager::new(temp_dir.path().to_path_buf(), version_manager, None);
 
         manager.start();
-        assert!(manager.bg_thread.is_some());
+        assert!(manager.bg_thread.lock().unwrap().is_some());
 
         manager.shutdown();
-    }
-
-    #[test]
-    fn test_workload_tracking() {
-        let temp_dir = TempDir::new().unwrap();
-        let version_manager = Arc::new(VersionManager::new(7));
-
-        let manager = CompactionManager::new(temp_dir.path().to_path_buf(), version_manager, None);
-
-        manager.record_read(1000);
-        manager.record_write(2000);
-        manager.record_scan(10, 5000);
-
-        let stats = manager.stats();
-        assert_eq!(stats.queued_jobs, 0);
     }
 
     #[test]

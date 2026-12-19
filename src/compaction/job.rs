@@ -15,14 +15,6 @@ use crate::{
 /// Type of compaction operation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionJobType {
-    /// Flush memtable to L0
-    ///
-    /// Takes frozen memtable(s) and writes them as new L0 segment(s).
-    /// - Input: 1+ frozen memtables
-    /// - Output: 1+ L0 segments
-    /// - Priority: Highest (blocks writes if memtable limit reached)
-    Flush,
-
     /// L0 compaction to L1
     ///
     /// Merges overlapping L0 segments into L1.
@@ -47,14 +39,6 @@ pub enum CompactionJobType {
     /// - Output: Same segment in Ln+1 (just metadata update)
     /// - Priority: Highest (zero-cost operation)
     TrivialMove,
-
-    /// Manual compaction (user-triggered)
-    ///
-    /// Compacts a specific key range across levels.
-    /// - Input: Segments overlapping the specified range
-    /// - Output: Compacted segments
-    /// - Priority: User-specified
-    Manual,
 }
 
 impl CompactionJobType {
@@ -64,16 +48,14 @@ impl CompactionJobType {
     pub fn base_priority(&self) -> u32 {
         match self {
             | Self::TrivialMove => 0,  // Instant, no I/O
-            | Self::Flush => 1,        // Blocks writes
             | Self::L0Compaction => 2, // Hurts read performance
             | Self::LevelCompaction => 3,
-            | Self::Manual => 2, // User-initiated, should be fast
         }
     }
 
     /// Returns whether this job type blocks writes
     pub fn blocks_writes(&self) -> bool {
-        matches!(self, Self::Flush)
+        false
     }
 }
 
@@ -197,7 +179,13 @@ impl CompactionOutput {
 }
 
 /// One slice of a partitioned L0 session (design §3.1).
-#[derive(Debug, Clone)]
+///
+/// The slice carries its own termination and accounting state (§13): the
+/// recorder Arcs are the id store shared with `SessionState` (the reaper and
+/// abort paths fold them even when this job vanishes), and the cancel Arc is
+/// polled at each roll boundary — no sessions-mutex traffic on the worker
+/// path (R7-7).
+#[derive(Clone)]
 pub struct SessionSlice {
     pub session_id: u64,
     pub output_segment_id: u64,
@@ -208,6 +196,26 @@ pub struct SessionSlice {
     pub end: Bytes,
     /// true for the slice containing the hull's upper edge
     pub is_last: bool,
+    /// per-slice allocated-id recorder: `(segment_id, bytes_written)` pairs,
+    /// `(id, 0)` at allocation, bytes patched at roll close / Err / cancel
+    pub allocated: crate::compaction::recorder::RollRecorder,
+    /// set by abort/reaper before the session leaves the table; the slice
+    /// short-circuits at its next roll boundary
+    pub cancel: crate::compaction::recorder::CancelFlag,
+}
+
+impl std::fmt::Debug for SessionSlice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSlice")
+            .field("session_id", &self.session_id)
+            .field("output_segment_id", &self.output_segment_id)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("is_last", &self.is_last)
+            .field("allocated_ids", &self.allocated.ids())
+            .field("cancelled", &crate::compaction::recorder::is_cancelled(&self.cancel))
+            .finish()
+    }
 }
 
 /// A compaction job
@@ -274,12 +282,8 @@ impl CompactionJob {
     ) -> Self {
         let score = Self::calculate_score(job_type, &input, next_level_input.as_ref());
 
-        // Trivial moves and flushes can always parallelize
-        // Level compactions can parallelize if ranges don't overlap
-        let can_parallelize = matches!(
-            job_type,
-            CompactionJobType::TrivialMove | CompactionJobType::Flush
-        );
+        // Trivial moves are free to run anywhere; merges are sessionized
+        let can_parallelize = matches!(job_type, CompactionJobType::TrivialMove);
 
         Self {
             id,
@@ -307,11 +311,6 @@ impl CompactionJob {
                 // Always highest priority (free operation)
                 100.0
             },
-            | CompactionJobType::Flush => {
-                // Priority based on number of frozen memtables
-                // More frozen = more urgent
-                input.num_segments() as f64 * 10.0
-            },
             | CompactionJobType::L0Compaction => {
                 // L0 file count is the main factor
                 // Each additional file hurts read performance
@@ -338,10 +337,6 @@ impl CompactionJob {
 
                 // Score > 1.0 means level is over target
                 total_size / target_size
-            },
-            | CompactionJobType::Manual => {
-                // User-triggered compactions have high priority
-                50.0
             },
         }
     }
@@ -374,13 +369,8 @@ impl CompactionJob {
 
         match self.job_type {
             | CompactionJobType::TrivialMove => 0.0, // No writes
-            | CompactionJobType::Flush => 1.0,       // 1:1 write ratio
             | CompactionJobType::L0Compaction | CompactionJobType::LevelCompaction => {
                 // Total bytes written / bytes from source level
-                self.total_input_size() as f64 / self.input.total_size as f64
-            },
-            | CompactionJobType::Manual => {
-                // Variable, depends on overlap
                 self.total_input_size() as f64 / self.input.total_size as f64
             },
         }
@@ -433,10 +423,6 @@ mod tests {
     fn test_job_type_priority() {
         assert!(
             CompactionJobType::TrivialMove.base_priority() <
-                CompactionJobType::Flush.base_priority()
-        );
-        assert!(
-            CompactionJobType::Flush.base_priority() <
                 CompactionJobType::L0Compaction.base_priority()
         );
         assert!(
@@ -447,7 +433,6 @@ mod tests {
 
     #[test]
     fn test_job_type_blocks_writes() {
-        assert!(CompactionJobType::Flush.blocks_writes());
         assert!(!CompactionJobType::L0Compaction.blocks_writes());
         assert!(!CompactionJobType::LevelCompaction.blocks_writes());
         assert!(!CompactionJobType::TrivialMove.blocks_writes());
@@ -460,24 +445,6 @@ mod tests {
         assert_eq!(output.level, 1);
         assert_eq!(output.target_segment_size, 64 * 1024 * 1024);
         assert_eq!(output.max_segments, Some(10));
-    }
-
-    #[test]
-    fn test_score_calculation_flush() {
-        // Flush jobs score based on number of memtables
-        let _input = CompactionInput {
-            level: 0,
-            segments: vec![], // Would normally contain memtable references
-            key_range: KeyRange::new(vec![], vec![], 0),
-            total_size: 256 * 1024 * 1024, // 256 MB
-        };
-
-        // Score should be 4 * 10.0 = 40.0 for 4 memtables
-        // We can't easily create real segments here without full infrastructure
-        // but we can verify the formula
-        let num_memtables = 4;
-        let expected_score = num_memtables as f64 * 10.0;
-        assert_eq!(expected_score, 40.0);
     }
 
     #[test]

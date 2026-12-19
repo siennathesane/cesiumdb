@@ -112,159 +112,7 @@ fn reopen_segment_for_reading(
     Segment::open(key_map, key_index, key_id, val_map, val_id, val_block_count)
 }
 
-/// Zero-copy compaction: merges raw serialized entries without deserializing.
-///
-/// Same semantics as `compact()` but operates on `RawEntry` (pre-serialized
-/// bytes) to eliminate the deserialize → re-serialize round-trip. This reduces
-/// per-entry heap allocations from 5 to 0 (only 2 total allocations for min/max
-/// key tracking).
-#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-pub(crate) fn compact_raw<I>(
-    iterators: Vec<I>,
-    output_path: PathBuf,
-    segment_id: u64,
-) -> Result<CompactOutput, SegmentError>
-where
-    I: Iterator<Item = Result<RawEntry, SegmentError>>, {
-    use std::time::Instant;
-    let start_time = Instant::now();
-
-    // Ensure the output directory exists
-    if let Some(parent) = output_path.parent()
-        && let Err(e) = fs::create_dir_all(parent) {
-            return Err(SegmentError::IoError(e));
-        }
-    if let Err(e) = fs::create_dir_all(&output_path) {
-        return Err(SegmentError::IoError(e));
-    }
-
-    let merge_iter = RawMergeIterator::new(iterators);
-
-    let builder = match SegmentBuilder::new(output_path.clone()) {
-        | Ok(b) => b,
-        | Err(e) => return Err(e),
-    };
-    let seed = random();
-    let segment = match builder.new_segment(segment_id, seed, DEFAULT_SEGMENT_SIZE) {
-        | Ok(s) => s,
-        | Err(e) => return Err(e),
-    };
-
-    let mut min_key: Option<Vec<u8>> = None;
-    let mut max_key: Option<Vec<u8>> = None;
-
-    let segment_mut = match Arc::try_unwrap(segment)
-        .map_err(|_| SegmentError::CantCreateWriter(crate::segment::BlockType::Key, segment_id))
-    {
-        | Ok(v) => v,
-
-        | Err(e) => return Err(e),
-    };
-
-    let seg = segment_mut;
-
-    // Track the last dedup key to handle duplicates.
-    // dedup_key = [ns:8][user_key] (everything except timestamp)
-    // Bytes::clone is just an Arc refcount bump — zero copy.
-    let mut last_dedup_key: Option<Bytes> = None;
-
-    let mut write_time = std::time::Duration::ZERO;
-    let loop_start = Instant::now();
-
-    for result in merge_iter {
-        let entry = match result {
-            | Ok(e) => e,
-            | Err(_) => continue, // Skip read errors (same as existing filter_map behavior)
-        };
-
-        let current_dedup = entry.dedup_key();
-
-        // Check if this is a new logical key
-        let is_new_key = match &last_dedup_key {
-            | None => true,
-            | Some(prev) => prev.as_ref() != current_dedup,
-        };
-
-        if is_new_key {
-            if entry.is_tombstone() {
-                last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
-                continue;
-            }
-            last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
-        } else {
-            // Older version of a key we've already processed - skip it
-            continue;
-        }
-
-        // Write raw bytes directly — NO serialize() calls
-        let key_ref = entry.raw_key();
-        let val_ref = entry.raw_val();
-
-        // Track min/max using raw byte comparison to match KeyRange ordering.
-        // The merge iterator may use cmp_key (integer ns) ordering, which can
-        // differ from raw byte ordering when namespaces differ (little-endian
-        // byte order != integer order). We must ensure min_key <= max_key in
-        // the byte comparison used by KeyRange.
-        match &min_key {
-            | None => min_key = Some(key_ref.to_vec()),
-            | Some(current) => {
-                if key_ref.as_ref() < current.as_slice() {
-                    min_key = Some(key_ref.to_vec());
-                }
-            },
-        }
-        match &max_key {
-            | None => max_key = Some(key_ref.to_vec()),
-            | Some(current) => {
-                if key_ref.as_ref() > current.as_slice() {
-                    max_key = Some(key_ref.to_vec());
-                }
-            },
-        }
-
-        let write_start = Instant::now();
-        if let Err(e) = seg.write(key_ref.as_ref(), val_ref.as_ref()) {
-            return Err(e);
-        }
-        write_time += write_start.elapsed();
-    }
-
-    let loop_time = loop_start.elapsed();
-
-    let close_start = Instant::now();
-    if let Err(e) = seg.close() {
-        return Err(e);
-    } // Automatically rebuilds index
-    let close_time = close_start.elapsed();
-
-    // Drop the writer segment to release mmap locks before reopening
-    drop(seg);
-
-    // Reopen the segment for reading so handles are populated
-    let reopened = match reopen_segment_for_reading(&output_path, segment_id) {
-        | Ok(s) => s,
-        | Err(e) => return Err(e),
-    };
-
-    let total_time = start_time.elapsed();
-
-    tracing::info!(
-        segment_id = segment_id,
-        total_ms = total_time.as_millis(),
-        loop_ms = loop_time.as_millis(),
-        write_ms = write_time.as_millis(),
-        close_ms = close_time.as_millis(),
-        "Raw compaction timing breakdown (zero-copy + deferred index)"
-    );
-
-    Ok(CompactOutput {
-        segment: reopened,
-        min_key: min_key.unwrap_or_default(),
-        max_key: max_key.unwrap_or_default(),
-    })
-}
-
-/// Zero-copy compaction like [`compact_raw`], but the output is **chopped**
+/// Zero-copy chopped compaction: the single merge implementation.
 /// into a fresh segment whenever the current one reaches `chop_size` payload
 /// bytes. Rolls never split a key and dedup state carries across rolls; each
 /// rolled segment gets a fresh id from `next_id` and its own directory from
@@ -276,12 +124,23 @@ where
 /// whole-hull output monsters leave no interior boundaries for
 /// `partition_hull` to cut at, which forces every later L0 session into a
 /// single serial slice (measured 2.6× end-to-end slowdown, 2026-09-25).
+///
+/// Slice-termination hooks (COMPACTION_DATAFLOW §13/§14):
+/// - `recorder`: `(id, 0)` at EVERY allocation — the pre-allocated first id
+///   at entry, before its dir exists (R6-3) — bytes patched at roll close
+///   and at the in-flight running total on any error (R8-4's one timing
+///   rule). The abort/reaper paths read these pairs to mark shadows.
+/// - `cancel`: polled before each roll creation; a cancelled slice deletes
+///   its in-progress dir (the §15.4 self-delete rule) and returns
+///   [`SegmentError::Cancelled`].
 pub(crate) fn compact_raw_chopped<I>(
     iterators: Vec<I>,
     dir_for: &impl Fn(u64) -> PathBuf,
     mut next_id: impl FnMut() -> u64,
     first_segment_id: u64,
     chop_size: u64,
+    recorder: Option<&crate::compaction::recorder::RollRecorder>,
+    cancel: Option<&crate::compaction::recorder::CancelFlag>,
 ) -> Result<Vec<CompactOutput>, SegmentError>
 where
     I: Iterator<Item = Result<RawEntry, SegmentError>>, {
@@ -306,6 +165,11 @@ where
         // the freshly built writer segment has no other owners yet
         Arc::try_unwrap(segment)
             .map_err(|_| SegmentError::CantCreateWriter(crate::segment::BlockType::Key, seg_id))
+    }
+
+    // (id, 0) at allocation, BEFORE the dir exists (R6-3/R8-4).
+    if let Some(rec) = recorder {
+        rec.record_alloc(first_segment_id);
     }
 
     let mut outputs: Vec<CompactOutput> = Vec::new();
@@ -333,6 +197,9 @@ where
 
     macro_rules! finish_segment {
         ($seg:expr, $seg_id:expr, $output_path:expr) => {{
+            if let Some(rec) = recorder {
+                rec.patch_bytes($seg_id, seg_bytes);
+            }
             if let Err(e) = $seg.close() {
                 return Err(e);
             } // Automatically rebuilds index
@@ -350,101 +217,144 @@ where
         }};
     }
 
-    for result in merge_iter {
-        let entry = match result {
-            | Ok(e) => e,
-            | Err(_) => continue, // Skip read errors (same as existing filter_map behavior)
-        };
+    let result: Result<(), SegmentError> = 'merge: {
+        for result in merge_iter {
+            let entry = match result {
+                | Ok(e) => e,
+                | Err(_) => continue, // Skip read errors (same as existing filter_map behavior)
+            };
 
-        let current_dedup = entry.dedup_key();
+            let current_dedup = entry.dedup_key();
 
-        if debug_order {
-            let raw = entry.raw_key();
-            if let Some(prev) = &merge_prev
-                && raw.as_ref() < prev.as_ref()
-            {
-                eprintln!(
-                    "MERGE_INV seg_id={seg_id} pos={merge_pos} prev={} cur={}",
-                    crate::segment::debug_key_head(prev.as_ref()),
-                    crate::segment::debug_key_head(raw.as_ref())
-                );
+            if debug_order {
+                let raw = entry.raw_key();
+                if let Some(prev) = &merge_prev
+                    && raw.as_ref() < prev.as_ref()
+                {
+                    eprintln!(
+                        "MERGE_INV seg_id={seg_id} pos={merge_pos} prev={} cur={}",
+                        crate::segment::debug_key_head(prev.as_ref()),
+                        crate::segment::debug_key_head(raw.as_ref())
+                    );
+                }
+                merge_prev = Some(raw.clone());
+                merge_pos += 1;
             }
-            merge_prev = Some(raw.clone());
-            merge_pos += 1;
-        }
 
-        // Check if this is a new logical key
-        let is_new_key = match &last_dedup_key {
-            | None => true,
-            | Some(prev) => prev.as_ref() != current_dedup,
-        };
+            // Check if this is a new logical key
+            let is_new_key = match &last_dedup_key {
+                | None => true,
+                | Some(prev) => prev.as_ref() != current_dedup,
+            };
 
-        if is_new_key {
-            if entry.is_tombstone() {
+            if is_new_key {
+                if entry.is_tombstone() {
+                    last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
+                    continue;
+                }
                 last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
+            } else {
+                // Older version of a key we've already processed - skip it
                 continue;
             }
-            last_dedup_key = Some(entry.raw_key().slice(..entry.raw_key().len() - 16));
+
+            // Roll BEFORE writing the next key (never mid-key); a roll on an
+            // empty segment would emit a useless empty output. Cancel is
+            // polled once per roll creation (R7-7): the in-progress dir is
+            // self-deleted (§15.4 parity), its running bytes patched, and
+            // the slice stops before creating a new roll.
+            if seg_bytes >= chop_size && seg_bytes > 0
+                && let Some(flag) = cancel
+                && crate::compaction::recorder::is_cancelled(flag)
+            {
+                if let Some(rec) = recorder {
+                    rec.patch_bytes(seg_id, seg_bytes);
+                }
+                // Cancelled at a roll boundary: the in-progress dir is
+                // self-deleted (§15.4 parity — its id is in the recorder,
+                // so the abort path marks it).
+                drop(seg);
+                let _ = fs::remove_dir_all(&output_path);
+                break 'merge Err(SegmentError::Cancelled);
+            }
+            if seg_bytes >= chop_size && seg_bytes > 0 {
+                finish_segment!(seg, seg_id, &output_path);
+                seg_id = next_id();
+                if let Some(rec) = recorder {
+                    rec.record_alloc(seg_id);
+                }
+                output_path = dir_for(seg_id);
+                seg = match open_writer(seg_id, &output_path) {
+                    | Ok(s) => s,
+                    | Err(e) => break 'merge Err(e),
+                };
+                seg_bytes = 0;
+            }
+
+            // Write raw bytes directly — NO serialize() calls
+            let key_ref = entry.raw_key();
+            let val_ref = entry.raw_val();
+
+            // Track min/max using raw byte comparison to match KeyRange ordering.
+            // The merge iterator may use cmp_key (integer ns) ordering, which can
+            // differ from raw byte ordering when namespaces differ (little-endian
+            // byte order != integer order). We must ensure min_key <= max_key in
+            // the byte comparison used by KeyRange.
+            match &min_key {
+                | None => min_key = Some(key_ref.to_vec()),
+                | Some(current) => {
+                    if key_ref.as_ref() < current.as_slice() {
+                        min_key = Some(key_ref.to_vec());
+                    }
+                },
+            }
+            match &max_key {
+                | None => max_key = Some(key_ref.to_vec()),
+                | Some(current) => {
+                    if key_ref.as_ref() > current.as_slice() {
+                        max_key = Some(key_ref.to_vec());
+                    }
+                },
+            }
+
+            let write_start = Instant::now();
+            if let Err(e) = seg.write(key_ref.as_ref(), val_ref.as_ref()) {
+                break 'merge Err(e);
+            }
+            write_time += write_start.elapsed();
+            seg_bytes += (key_ref.len() + val_ref.len()) as u64;
+        }
+
+        // An empty output (every entry deduped away, all tombstones, or no
+        // input at all) must not be installed: its degenerate ["",""] range
+        // poisons hull planning and point-lookup pruning downstream. The
+        // producing slice self-deletes its output dir and completes with
+        // zero outputs (§15.4 parity rule).
+        if min_key.is_none() {
+            drop(seg);
+            let _ = fs::remove_dir_all(&output_path);
+            if let Some(rec) = recorder {
+                rec.patch_bytes(seg_id, 0);
+            }
         } else {
-            // Older version of a key we've already processed - skip it
-            continue;
-        }
-
-        // Roll BEFORE writing the next key (never mid-key); a roll on an
-        // empty segment would emit a useless empty output
-        if seg_bytes >= chop_size && seg_bytes > 0 {
             finish_segment!(seg, seg_id, &output_path);
-            seg_id = next_id();
-            output_path = dir_for(seg_id);
-            seg = open_writer(seg_id, &output_path)?;
-            seg_bytes = 0;
         }
+        Ok(())
+    };
 
-        // Write raw bytes directly — NO serialize() calls
-        let key_ref = entry.raw_key();
-        let val_ref = entry.raw_val();
-
-        // Track min/max using raw byte comparison to match KeyRange ordering.
-        // The merge iterator may use cmp_key (integer ns) ordering, which can
-        // differ from raw byte ordering when namespaces differ (little-endian
-        // byte order != integer order). We must ensure min_key <= max_key in
-        // the byte comparison used by KeyRange.
-        match &min_key {
-            | None => min_key = Some(key_ref.to_vec()),
-            | Some(current) => {
-                if key_ref.as_ref() < current.as_slice() {
-                    min_key = Some(key_ref.to_vec());
-                }
-            },
+    if let Err(e @ SegmentError::Cancelled) = result {
+        return Err(e);
+    }
+    if let Err(e) = result {
+        // The in-flight roll's running total is patched so the abort path
+        // books the partial bytes (R6-4).
+        if let Some(rec) = recorder {
+            rec.patch_bytes(seg_id, seg_bytes);
         }
-        match &max_key {
-            | None => max_key = Some(key_ref.to_vec()),
-            | Some(current) => {
-                if key_ref.as_ref() > current.as_slice() {
-                    max_key = Some(key_ref.to_vec());
-                }
-            },
-        }
-
-        let write_start = Instant::now();
-        if let Err(e) = seg.write(key_ref.as_ref(), val_ref.as_ref()) {
-            return Err(e);
-        }
-        write_time += write_start.elapsed();
-        seg_bytes += (key_ref.len() + val_ref.len()) as u64;
+        return Err(e);
     }
 
     let loop_time = loop_start.elapsed();
-
-    // An empty output (every entry deduped away, all tombstones, or no
-    // input at all) must not be installed: its degenerate ["",""] range
-    // poisons hull planning and point-lookup pruning downstream.
-    if min_key.is_none() {
-        drop(seg);
-        let _ = fs::remove_dir_all(&output_path);
-    } else {
-        finish_segment!(seg, seg_id, &output_path);
-    }
 
     let total_time = start_time.elapsed();
 
@@ -691,7 +601,9 @@ pub fn flush_memtable(
         | Err(e) => return Err(e),
     };
 
-    crate::stats::record_flush(segment.size_in_bytes());
+    // NOTE: flush counters book at the SEAL (state.rs), on success only —
+    // not here (R9-12/R2-4: this site sits before the tree-fsync and
+    // commit_burst failure points).
 
     // Return segment with min/max keys (empty vec if no keys)
     Ok((

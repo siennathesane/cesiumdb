@@ -104,25 +104,17 @@ impl DbOptions {
         self
     }
 
-    /// Sets the target Segment size in bytes.
-    ///
-    /// Larger segments reduce file count and compaction overhead,
-    /// but increase memory usage during compaction.
+    /// Sets the target segment size (chop target) in bytes — wired DIRECTLY
+    /// to its single live consumer, `SchedulerConfig::target_segment_size`
+    /// (R4-9/R12-5: the storage-side copy of this knob had zero readers, the
+    /// exact "default never reached" bug class).
     pub fn target_segment_size(&mut self, size: u64) -> &mut Self {
-        self.engine_opts = self.engine_opts.clone().target_segment_size(size);
+        let mut scheduler = self.engine_opts.scheduler_config.clone();
+        scheduler.target_segment_size = size;
+        self.engine_opts.scheduler_config = scheduler;
         self
     }
 
-    /// Sets the multiplier for target file size per level.
-    ///
-    /// Level N target size = `target_segment_size * multiplier^(N-1)`.
-    /// Default is 1 (same size for all levels).
-    pub fn target_file_size_multiplier(&mut self, multiplier: u64) -> &mut Self {
-        let mut scheduler = self.engine_opts.scheduler_config.clone();
-        scheduler.target_file_size_multiplier = multiplier;
-        self.engine_opts = self.engine_opts.clone().scheduler_config(scheduler);
-        self
-    }
 
     /// Sets the maximum number of memtables before blocking writes.
     ///
@@ -180,8 +172,6 @@ impl DbOptions {
 
     pub fn build(&self) -> Result<Arc<Db>, CesiumError> {
         let mut builder = DbStorageBuilder::new()
-            .block_size(self.engine_opts.block_size)
-            .target_segment_size(self.engine_opts.target_segment_size)
             .num_memtable_limit(self.engine_opts.num_memtable_limit)
             .memtable_size(self.engine_opts.memtable_size)
             .scheduler_config(self.engine_opts.scheduler_config.clone())

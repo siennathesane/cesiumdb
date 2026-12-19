@@ -219,6 +219,18 @@ impl VersionManager {
         self.next_segment_id.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// Re-baselines the id counter at open (A9/R3-8): the sweep ran first,
+    /// so no surviving dir or quarantined name can collide — the caller
+    /// passes max(replayed ids, surviving dir names, parsed orphan names).
+    pub fn reset_next_segment_id(&self, next: u64) {
+        self.next_segment_id.store(next, Ordering::SeqCst);
+    }
+
+    /// The current id counter watermark (id-init takes max against it).
+    pub fn peek_next_segment_id(&self) -> u64 {
+        self.next_segment_id.load(Ordering::SeqCst)
+    }
+
     /// Gets the number of levels in the current version
     pub fn num_levels(&self) -> usize {
         self.current().num_levels()
@@ -530,6 +542,12 @@ impl VersionEdit {
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
                 let level_idx = *level as usize - 1;
                 if level_idx < version.levels.len() {
+                    // INV8 at replay (§15.1): a producer hole becomes a loud
+                    // open failure instead of permanently wrong reads.
+                    let level = &version.levels[level_idx];
+                    if level.key_ranges.iter().any(|r| r.overlaps(&range)) {
+                        return Err(SegmentError::OverlapRejected);
+                    }
                     version.levels[level_idx].add_segment(segment, range);
                 }
                 Ok(())
@@ -543,6 +561,12 @@ impl VersionEdit {
             },
             | VersionEdit::RemoveL0Segment { segment_id } => {
                 version.l0.retain(|s| s.id() != *segment_id);
+                // R9-5: the parallel ranges array loses the same entry —
+                // stale ranges shielded consumed inputs from every later
+                // orphan sweep.
+                version
+                    .l0_key_ranges
+                    .retain(|r| r.segment_id != *segment_id);
                 Ok(())
             },
             | VersionEdit::UpdateSequence { sequence } => {

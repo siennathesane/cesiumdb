@@ -63,18 +63,11 @@ use crate::{
     },
 };
 
-pub const DEFAULT_BLOCK_SIZE: u64 = 4096;
-pub const DEFAULT_TARGET_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_NUM_MEMTABLES: u64 = 4;
 
 /// The default set of database options.
 #[derive(Debug, Clone)]
 pub struct DbStorageBuilder {
-    /// The size of a given disk block. It's recommended to leave the default
-    /// for NVMe drives.
-    pub block_size: u64,
-    /// The target size of the disk files. This is a soft limit.
-    pub target_segment_size: u64,
     /// The amount of tables to hold in-memory before flushing to disk.
     pub num_memtable_limit: u64,
     /// The maximum size of a memtable in bytes before it is frozen.
@@ -103,8 +96,6 @@ impl DbStorageBuilder {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn new() -> Self {
         Self {
-            block_size: DEFAULT_BLOCK_SIZE,
-            target_segment_size: DEFAULT_TARGET_SEGMENT_SIZE,
             num_memtable_limit: DEFAULT_NUM_MEMTABLES,
             memtable_size: DEFAULT_MEMTABLE_SIZE_IN_BYTES,
             scheduler_config: SchedulerConfig::default(),
@@ -167,18 +158,6 @@ impl DbStorageBuilder {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn block_size(mut self, block_size: u64) -> Self {
-        self.block_size = block_size;
-        self
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn target_segment_size(mut self, target_segment_size: u64) -> Self {
-        self.target_segment_size = target_segment_size;
-        self
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn num_memtable_limit(mut self, num_memtable_limit: u64) -> Self {
         self.num_memtable_limit = num_memtable_limit;
         self
@@ -223,7 +202,7 @@ pub struct DbStorageState {
     /// Version manager for LSM-tree level coordination
     pub version_manager: Arc<VersionManager>,
     /// Compaction manager for background compaction
-    pub compaction_manager: Option<Arc<Mutex<CompactionManager>>>,
+    pub compaction_manager: Option<Arc<CompactionManager>>,
     /// Manifest writer for crash recovery
     manifest: Option<Arc<Mutex<ManifestWriter>>>,
     /// Maximum number of frozen memtables before flushing to disk
@@ -236,8 +215,8 @@ pub struct DbStorageState {
     shutdown: Arc<AtomicBool>,
     /// Background flusher thread handle
     flusher_thread: Option<thread::JoinHandle<()>>,
-    /// IO-X sweeper thread handle: owns segment-tree fsync + manifest sync +
-    /// WAL reclaim for every sealed flush (IO_LAYERING_DESIGN SM-S/SM-X)
+    /// IO-X sweeper thread handle: RECLAIM-ONLY — reclaims a sealed flush's
+    /// WAL generations on the seal's explicit post-commit signal (§15.3)
     sweeper_thread: Option<thread::JoinHandle<()>>,
     /// Notification channel to wake the flusher when new frozen memtables
     /// arrive
@@ -247,6 +226,27 @@ pub struct DbStorageState {
     /// Graded writer-slowdown µs (published by the compaction controller,
     /// read pre-insert by DbInner — design M3)
     pub(crate) slowdown_us: Arc<AtomicU64>,
+    /// The live sweeper (R9-9): sync()/shutdown seals hand their reclaim
+    /// signals to the same sweeper the flusher uses.
+    sweeper: Arc<FlushSweeper>,
+    /// Segment registry (R9-9): the seal path registers through it.
+    registry: Option<Arc<SegmentRegistry>>,
+    /// Serializes the flusher's seal loop against sync()/shutdown seals
+    /// (R9-4).
+    seal_lock: Arc<Mutex<()>>,
+    /// Data-directory LOCK (flock): held by EVERY open — both WAL modes —
+    /// from before manifest replay until the state drops (§20, R7-12).
+    /// Acquisition order: this LOCK → wal/LOCK.
+    #[allow(dead_code)]
+    dir_lock: Option<crate::wal::WalLock>,
+    /// Set when the manifest writer poisons itself (§15.3): the flusher
+    /// stops sealing, writers surface a storage error instead of parking
+    /// forever, and shutdown reports it.
+    flush_fatal: Arc<AtomicBool>,
+    /// Set at the TOP of shutdown()/Drop (R11-4): parked writers observe it
+    /// and fail with `DatabaseClosed` instead of polling forever — close()
+    /// permits concurrent writers, and neither stall wait otherwise exits.
+    closed: Arc<AtomicBool>,
 }
 
 impl DbStorageState {
@@ -255,6 +255,21 @@ impl DbStorageState {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (flush_tx, flush_rx) = bounded::<()>(1);
         let base_path = opts.base_path.map(Arc::new);
+        let flush_fatal = Arc::new(AtomicBool::new(false));
+
+        // A9 (R7-12): the data-directory LOCK is acquired by EVERY open —
+        // both WAL modes — BEFORE manifest replay and the sweep. A second
+        // process fails its open before any replay or sweep side effect
+        // (today's wal/LOCK is taken after engine start; the compaction
+        // LOCK → wal/LOCK order is the documented global order).
+        let dir_lock = match &base_path {
+            | Some(path) => {
+                std::fs::create_dir_all(path.as_ref())
+                    .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
+                Some(crate::wal::WalLock::acquire(path.as_ref())?)
+            },
+            | None => None,
+        };
 
         // Recover version set from manifest (if exists) or create new
         let mut replay_quality = crate::manifest_reader::ReplayQuality::Clean;
@@ -263,9 +278,6 @@ impl DbStorageState {
                 | Ok(recovered) => {
                     use crate::manifest_reader::ReplayQuality;
                     replay_quality = recovered.quality;
-                    // replay-quality verdict: non-Clean replay skips the
-                    // compaction engine's orphan sweep (degraded recovery
-                    // must never meet destructive reclamation)
                     match recovered.quality {
                         | ReplayQuality::Clean => {
                             tracing::info!("Recovered version set from manifest (clean replay)");
@@ -273,13 +285,13 @@ impl DbStorageState {
                         | ReplayQuality::Truncated { offset } => {
                             tracing::warn!(
                                 offset,
-                                "Manifest replay truncated; orphan sweep will be skipped"
+                                "Manifest replay truncated; quarantine runs, deletion does not"
                             );
                         },
                         | ReplayQuality::SkippedApplies { count } => {
                             tracing::warn!(
                                 count,
-                                "Manifest replay skipped unopenable segments; orphan sweep will be skipped"
+                                "Manifest replay skipped unopenable segments; quarantine runs, deletion does not"
                             );
                         },
                     }
@@ -308,10 +320,6 @@ impl DbStorageState {
 
         // Initialize or open manifest writer
         let manifest = if let Some(ref path) = base_path {
-            // Ensure base directory exists
-            std::fs::create_dir_all(path.as_ref())
-                .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
-
             let manifest_path = path.as_ref();
             let writer = if manifest_path.join("MANIFEST").exists() {
                 ManifestWriter::open_existing(path.as_ref().clone())
@@ -325,15 +333,76 @@ impl DbStorageState {
             None
         };
 
-        // Initialize segment registry and compaction manager if base_path is provided
+        // A9 ordering (R3-4/R4-4): the orphan sweep runs HERE — after
+        // replay, BEFORE the engine's workers exist (a test asserts it) —
+        // and regardless of WAL mode. Quarantine (a reversible rename)
+        // happens under ANY replay quality; deletion of aged quarantines
+        // only at a Clean open.
+        let sweep_result = if let Some(ref path) = base_path {
+            Some(orphan_sweep(
+                path.as_ref(),
+                &version_manager,
+                replay_quality == crate::manifest_reader::ReplayQuality::Clean,
+            )?)
+        } else {
+            None
+        };
+
+        // A9 id-init (R3-8/R5-6/R7-11): the sweep ran first, so
+        // next = max(replayed ids, surviving dir names, ids parsed out of
+        // `orphans/<unix_hours>-<id>/` names) + 1 — no replayed id,
+        // surviving dir, or quarantined name can ever be reissued.
+        if let (Some(path), Some(sweep)) = (&base_path, &sweep_result) {
+            let mut max_id = version_manager.peek_next_segment_id();
+            for dir in segment_dirs(path) {
+                if let Ok(id) = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").parse::<u64>() {
+                    max_id = max_id.max(id + 1);
+                }
+            }
+            for id in &sweep.orphan_ids {
+                max_id = max_id.max(id + 1);
+            }
+            version_manager.reset_next_segment_id(max_id);
+            let _ = path;
+        }
+
+        // Initialize segment registry and compaction manager if base_path is provided.
+        // The engine starts AFTER the sweep: a live session's shadow outputs
+        // can never be quarantined out from under a manifest reference.
         let registry = base_path
             .as_ref()
             .map(|path| Arc::new(SegmentRegistry::new(path.as_ref().clone())));
 
+        // R5-10 (U6 parity at open): every replay-recovered segment
+        // registers into the registry, so mark_for_deletion on consumed
+        // inputs always finds a live entry and cleanup() can always delete.
+        if let Some(ref reg) = registry {
+            let version = version_manager.current();
+            for seg in &version.l0 {
+                let path = base_path
+                    .as_ref()
+                    .unwrap()
+                    .join("segments")
+                    .join(seg.id().to_string());
+                reg.register(Arc::clone(seg), path);
+            }
+            for level in &version.levels {
+                for seg in &level.segments {
+                    let path = base_path
+                        .as_ref()
+                        .unwrap()
+                        .join(format!("L{}", level.level_num))
+                        .join("segments")
+                        .join(seg.id().to_string());
+                    reg.register(Arc::clone(seg), path);
+                }
+            }
+        }
+
         let slowdown_us = Arc::new(AtomicU64::new(0));
         let compaction_manager = if let Some(ref path) = base_path {
             let reg = registry.as_ref().unwrap().clone();
-            let mut manager = CompactionManager::new_with_scheduler_config(
+            let manager = CompactionManager::new_with_scheduler_config(
                 path.as_ref().clone(),
                 Arc::clone(&version_manager),
                 manifest.clone(),
@@ -342,20 +411,19 @@ impl DbStorageState {
                 Arc::clone(&slowdown_us),
             );
             manager.start(); // Start background compaction thread
-            Some(Arc::new(Mutex::new(manager)))
+            let manager = Arc::new(manager);
+            Some(manager)
         } else {
             None
         };
 
         // ---------------- WAL setup ---------------
-        // Order: create dir → acquire LOCK (fails on second instance) →
+        // Order: create dir → acquire wal/LOCK (fails on second instance;
+        // the data-dir LOCK is already held — compaction LOCK → wal/LOCK) →
         // recovery (sweep files ≤ HIGHWATER, replay the rest, quarantine
         // torn tails) → rebuild memtables (freeze+queue recovered
         // generations in order; newest becomes the live memtable) → open
         // the committer on the recovered active file.
-        // WAL setup runs only for durable databases with the WAL enabled
-        // (default on when base_path is set; forced off for
-        // in-memory databases or wal_enabled(false))
         let wal_requested = base_path.is_some() && opts.wal_enabled;
         let (wal, initial_memtable) = if wal_requested {
             let path = base_path.as_ref().expect("wal_requested implies base_path");
@@ -440,21 +508,6 @@ impl DbStorageState {
                 }
             });
 
-            // Orphan sweep (design M2c): gated on a CLEAN replay. A torn
-            // manifest tail or skipped apply means the recovered version
-            // under-references on-disk material that may be recovery
-            // evidence — destructive reclamation must never run. Quarantine
-            // unreferenced segment dirs into orphans/.
-            if replay_quality == crate::manifest_reader::ReplayQuality::Clean {
-                let swept = orphan_sweep(path, &version_manager);
-                tracing::info!(swept, "orphan sweep complete (clean replay)");
-            } else {
-                tracing::warn!(
-                    quality = ?replay_quality,
-                    "degraded manifest replay: orphan sweep skipped"
-                );
-            }
-
             let manager = WalManager::open(
                 wal_dir,
                 WalOptions {
@@ -474,40 +527,45 @@ impl DbStorageState {
 
         // Spawn background flusher thread if we have a base_path
         let sweeper = Arc::new(FlushSweeper::new());
+        let seal_lock = Arc::new(Mutex::new(()));
         let flusher_thread = if let Some(ref path) = base_path {
             let frozen_clone = Arc::clone(&frozen_memtables);
             let version_mgr_clone = Arc::clone(&version_manager);
             let compaction_mgr_clone = compaction_manager.clone();
             let manifest_clone = manifest.clone();
             let shutdown_clone = Arc::clone(&shutdown);
+            let fatal_clone = Arc::clone(&flush_fatal);
             let path_clone = Arc::clone(path);
             let flush_rx = flush_rx.clone();
             let registry_clone = registry.clone();
             let sweeper_clone = Arc::clone(&sweeper);
+            let wal_clone = wal.clone();
+            let seal_lock_clone = Arc::clone(&seal_lock);
 
             Some(thread::spawn(move || {
                 crate::utils::become_background_thread();
-                Self::background_flusher(
-                    frozen_clone,
-                    version_mgr_clone,
-                    compaction_mgr_clone,
-                    manifest_clone,
-                    shutdown_clone,
-                    path_clone,
-                    flush_rx,
-                    registry_clone,
-                    sweeper_clone,
-                );
+                let env = FlushEnv {
+                    frozen: frozen_clone,
+                    version_manager: version_mgr_clone,
+                    compaction_manager: compaction_mgr_clone,
+                    manifest: manifest_clone,
+                    base_path: path_clone,
+                    registry: registry_clone,
+                    sweeper: sweeper_clone,
+                    wal: wal_clone,
+                    fatal: fatal_clone,
+                    seal_lock: seal_lock_clone,
+                };
+                Self::background_flusher(env, shutdown_clone, flush_rx);
             }))
         } else {
             None
         };
 
-        // IO-X sweeper thread: drains sealed-flush jobs (tree fsync →
-        // manifest sync → WAL reclaim) off the flusher. Joins in
-        // shutdown()/Drop alongside the flusher.
+        // IO-X sweeper thread: RECLAIM-ONLY. Joins in shutdown()/Drop
+        // alongside the flusher.
         let sweeper_thread = if base_path.is_some() {
-            Some(sweeper.spawn(manifest.clone(), wal.clone(), Arc::clone(&shutdown)))
+            Some(sweeper.spawn(wal.clone(), Arc::clone(&shutdown)))
         } else {
             None
         };
@@ -531,166 +589,65 @@ impl DbStorageState {
             },
             wal,
             slowdown_us: Arc::clone(&slowdown_us),
+            dir_lock,
+            flush_fatal: Arc::clone(&flush_fatal),
+            closed: Arc::new(AtomicBool::new(false)),
+            sweeper,
+            registry,
+            seal_lock,
         })
     }
 
-    /// Background thread that flushes frozen memtables to disk
-    fn background_flusher(
-        frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
-        version_manager: Arc<VersionManager>,
-        compaction_manager: Option<Arc<Mutex<CompactionManager>>>,
-        manifest: Option<Arc<Mutex<ManifestWriter>>>,
-        shutdown: Arc<AtomicBool>,
-        base_path: Arc<PathBuf>,
-        _flush_rx: Receiver<()>,
-        registry: Option<Arc<SegmentRegistry>>,
-        sweeper: Arc<FlushSweeper>,
-    ) {
+    /// Background thread that flushes frozen memtables to disk via the
+    /// seal (§16 — the ONE flush lifecycle: create pair → tree fsync →
+    /// manifest commit_burst → version → reclaim signal → register →
+    /// cleanup → notify).
+    fn background_flusher(env: FlushEnv, shutdown: Arc<AtomicBool>, _flush_rx: Receiver<()>) {
         while !shutdown.load(Ordering::Relaxed) {
-            // Check if we need to flush
-            let frozen_count = frozen_memtables.read().len();
-            let should_flush = frozen_count > 0;
-
-            if should_flush {
-                // Flush all available frozen memtables in this iteration to
-                // drain the queue faster when writers are outpacing the flusher.
-                loop {
-                    let memtable_to_flush = {
-                        let frozen = frozen_memtables.read();
-                        if frozen.is_empty() {
-                            break;
-                        }
-                        frozen[0].clone()
-                    };
-
-                    // Generate unique Segment ID
-                    let segment_id = version_manager.next_segment_id();
-
-                    // An empty memtable must not become a segment: an empty
-                    // flush registers a degenerate ["",""] key range that
-                    // poisons compaction hull planning (slices inherit a
-                    // sub-serialized bound) and point-lookup pruning. Drop it.
-                    if memtable_to_flush.size() == 0 {
-                        let mut frozen = frozen_memtables.write();
-                        if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable_to_flush) {
-                            frozen.remove(0);
-                        }
-                        continue;
-                    }
-
-                    // Build path: base_path/segments/<id>/
-                    let segment_path = base_path.join("segments").join(segment_id.to_string());
-
-                    // NOTE: We intentionally do NOT stall the flusher when L0 is full.
-                    // The flusher must always drain frozen memtables to prevent
-                    // unbounded memory growth. Write backpressure is handled by
-                    // the frozen memtable limit in the write path (DbInner::batch).
-
-                    // Flush memtable to disk
-                    match flush_memtable(
-                        memtable_to_flush.clone(),
-                        segment_path.clone(),
-                        segment_id,
-                    ) {
-                        | Ok((segment, min_key, max_key)) => {
-                            // Create KeyRange before moving min/max into manifest edit
-                            let key_range =
-                                KeyRange::new(min_key.clone(), max_key.clone(), segment_id);
-
-                            // Log to manifest BEFORE updating version (write-ahead).
-                            // An append error is fatal to this flush: the segment
-                            // must not become visible while its edit is not in the
-                            // manifest — GC would then reclaim the WAL and the data
-                            // would be lost on restart. Leave the memtable queued
-                            // for a retry.
-                            let manifest_ok = if let Some(ref manifest_writer) = manifest {
-                                let edit = VersionEdit::AddL0Segment {
-                                    segment_id,
-                                    key_range: (min_key, max_key),
-                                    size: segment.size_in_bytes(),
-                                };
-
-                                // Acquire lock ONCE and hold it for all operations
-                                let mut manifest_guard = manifest_writer.lock();
-                                match manifest_guard.append_edit(&edit) {
-                                    // Durability of this edit is the
-                                    // sweeper's job (manifest sync before the
-                                    // memtable's WAL generation is
-                                    // reclaimed); the flusher only buffers.
-                                    | Ok(()) => true,
-                                    | Err(e) => {
-                                        tracing::error!(error = ?e, "Failed to write to manifest; skipping version update for this flush");
-                                        false
-                                    },
-                                }
-                            } else {
-                                // no manifest ⇒ nothing durable to protect
-                                true
-                            };
-                            if !manifest_ok {
-                                break;
-                            }
-
-                            // Register the new L0 Segment with VersionManager
-                            version_manager.update(|version| {
-                                version.add_to_l0(segment.clone(), key_range);
-                            });
-
-                            // WAL GC moved behind the sweeper (SM-S): the
-                            // sealed segment is enqueued and the flusher
-                            // moves on; the sweeper fsyncs the segment tree,
-                            // syncs the manifest edit, and only then
-                            // reclaims the memtable's WAL generation — so
-                            // reclaim can never outpace the durability of
-                            // the data or its manifest reference.
-                            sweeper.enqueue(memtable_to_flush.id(), segment_path.clone());
-
-                            // Register the segment with the registry for lifecycle tracking
-                            if let Some(ref reg) = registry {
-                                reg.register(segment, segment_path.clone());
-                                let (deleted, bytes_freed) = reg.cleanup();
-                                if deleted > 0 {
-                                    tracing::info!(
-                                        segments_deleted = deleted,
-                                        bytes_freed = bytes_freed,
-                                        "Cleaned up obsolete segments after flush"
-                                    );
-                                }
-                            }
-
-                            // Only remove if this memtable is still at the front
-                            // (another thread may have already removed it)
-                            let mut frozen = frozen_memtables.write();
-                            if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable_to_flush) {
-                                frozen.remove(0);
-                            }
-
-                            tracing::info!(
-                                segment_id = segment_id,
-                                memtable_id = memtable_to_flush.id(),
-                                "Flushed memtable to L0 Segment"
-                            );
-
-                            // Notify compaction manager that a new L0 file was created
-                            if let Some(ref manager) = compaction_manager {
-                                manager.lock().notify_flush();
-                            }
-                        },
-                        | Err(e) => {
-                            tracing::error!(
-                                error = ?e,
-                                segment_id = segment_id,
-                                memtable_id = memtable_to_flush.id(),
-                                "Failed to flush memtable to disk - keeping in memory"
-                            );
-                            // Stop trying to flush this batch on error
-                            break;
-                        },
-                    }
-                }
-            } else {
-                // No flush needed - sleep briefly
+            let frozen_count = env.frozen.read().len();
+            if frozen_count == 0 {
                 thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            // Drain everything sealable this iteration, under the seal
+            // lock (R9-4 — sync()/shutdown seal cannot double-seal). A
+            // poisoned manifest terminates the seal loop with the fatal
+            // flag set — the frozen queue grows, writers surface the error,
+            // shutdown reports it (R7-5: poisoning is a fatal, observable
+            // state; fail-fast retries would spin the queue forever).
+            let _seal_guard = env.seal_lock.lock();
+            loop {
+                if env.fatal.load(Ordering::Acquire) {
+                    break;
+                }
+                let memtable_to_seal = {
+                    let frozen = env.frozen.read();
+                    if frozen.is_empty() {
+                        break;
+                    }
+                    frozen[0].clone()
+                };
+                match seal_memtable(&env, Arc::clone(&memtable_to_seal)) {
+                    | Ok(()) => {},
+                    | Err(SealError::Fatal(e)) => {
+                        tracing::error!(
+                            error = ?e,
+                            "manifest poisoned; flusher stops sealing — writes will fail fast, shutdown surfaces this"
+                        );
+                        env.fatal.store(true, Ordering::Release);
+                        break;
+                    },
+                    | Err(SealError::Transient(e)) => {
+                        // leave the memtable queued; retry after a backstop
+                        tracing::error!(
+                            error = ?e,
+                            memtable_id = memtable_to_seal.id(),
+                            "seal failed transiently; retrying"
+                        );
+                        thread::sleep(Duration::from_millis(20));
+                        break;
+                    },
+                }
             }
         }
     }
@@ -703,7 +660,7 @@ impl DbStorageState {
     pub fn should_stall_writes(&self) -> bool {
         self.compaction_manager
             .as_ref()
-            .map(|m| m.lock().should_stall_writes())
+            .map(|m| m.should_stall_writes())
             .unwrap_or(false)
     }
 
@@ -751,6 +708,17 @@ impl DbStorageState {
         self.num_memtable_limit
     }
 
+    /// True once the manifest writer poisoned itself and the flusher stopped
+    /// sealing (writers surface a storage error — §15.3).
+    pub fn flush_fatal(&self) -> bool {
+        self.flush_fatal.load(Ordering::Acquire)
+    }
+
+    /// True once shutdown() began (R11-4): stall waits exit with an error.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// This generates a new memtable and swaps the existing one.
     ///
     /// The old memtable is frozen and added to the queue. The background
@@ -783,13 +751,13 @@ impl DbStorageState {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn compact(&self) {
         if let Some(ref manager) = self.compaction_manager {
-            manager.lock().compact();
+            manager.compact();
         }
     }
 
     /// Returns compaction statistics
     pub fn compaction_stats(&self) -> Option<crate::compaction::CompactionStats> {
-        self.compaction_manager.as_ref().map(|m| m.lock().stats())
+        self.compaction_manager.as_ref().map(|m| m.stats())
     }
 
     /// Returns version statistics (L0 segments, total size, etc.)
@@ -799,12 +767,20 @@ impl DbStorageState {
 
     /// Performs an orderly shutdown of the database storage layer.
     ///
-    /// 1. Freezes the current memtable and waits for background flusher to
-    /// drain
-    /// 2. Shuts down the compaction manager
-    /// 3. Syncs manifest to disk
-    /// 4. Runs final segment cleanup
+    /// 1. Freezes the current memtable (WAL rotation tail closes)
+    /// 2. Drains the WAL committer
+    /// 3. Joins flusher + sweeper
+    /// 4. WAL off: seals every frozen memtable — with WAL off a memtable's
+    ///    only durability is its flush, so the seal completes a flush
+    ///    already owed (§16). WAL on: NO seal — the WAL replays every acked
+    ///    write at next open; sealing would only create a second recovery
+    ///    copy.
+    /// 5. Drops the compaction manager, syncs the manifest (poison-inert).
     pub fn shutdown(&mut self) -> Result<(), crate::errs::CesiumError> {
+        // R11-4: the closed flag goes up FIRST so parked writers unblock
+        // with an error instead of polling forever while the joins run.
+        self.closed.store(true, Ordering::Release);
+
         // 1. Freeze current memtable FIRST: this sets the final WAL rotation
         // flag so the committer's drain closes the tail
         // file for the last generation.
@@ -818,9 +794,8 @@ impl DbStorageState {
         }
 
         // 3. Signal shutdown so the flusher stops, then join. The sweeper
-        // joins after it: it drains every enqueued job (tree fsync →
-        // manifest sync → WAL reclaim) before exiting, so nothing sealed
-        // is left un-attested.
+        // joins after it: it drains every enqueued job (reclaim) before
+        // exiting.
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = self.flusher_thread.take() {
             let _ = handle.join();
@@ -829,124 +804,287 @@ impl DbStorageState {
             let _ = handle.join();
         }
 
-        // 4. Drain any remaining frozen memtables ourselves (GC included;
-        // the committer is down, so its liveness guard no longer defers)
-        self.drain_frozen_memtables();
-
-        // 5. Drop compaction manager (joins bg_thread + executor)
+        // 5. Drop compaction manager FIRST (R11-6: joins bg_thread +
+        // executor — "shutdown stops admission" precedes the seal so the
+        // seal's notify_flush cannot admit fresh sessions mid-shutdown).
         self.compaction_manager.take();
 
-        // 6. Sync manifest to ensure all edits are persisted
+        // 4. The WAL-off shutdown seal (§16/R5-2): self-contained (tree
+        // fsync + commit_burst under the writer lock), needs neither the
+        // sweeper nor the WAL committer — both are down.
+        let wal_on = self.wal.is_some();
+        if !wal_on {
+            let result = self.seal_all_frozen();
+            if let Err(e) = result {
+                tracing::error!(error = ?e, "shutdown seal failed (WAL off)");
+                return Err(e);
+            }
+        }
+
+        // 6. Sync manifest to ensure all edits are persisted. Poison-inert
+        // (§15.3): a poisoned writer syncs nothing and fails fast.
         if let Some(ref manifest) = self.manifest &&
             let Err(e) = manifest.lock().sync()
         {
             tracing::error!(error = ?e, "Failed to sync manifest during shutdown");
+            return Err(CesiumError::ManifestError(e));
+        }
+        if self.flush_fatal.load(Ordering::Acquire) {
+            return Err(CesiumError::ManifestError(crate::errs::ManifestError::Poisoned));
         }
 
         Ok(())
     }
 
-    /// Syncs all data to disk by freezing the current memtable and flushing
-    /// all frozen memtables directly.
+    /// Syncs all data to disk by freezing the current memtable and sealing
+    /// all frozen memtables through the one flush lifecycle (§16).
     pub fn sync(&mut self) -> Result<(), crate::errs::CesiumError> {
         // Freeze current memtable to ensure all in-memory data gets flushed
         self.new_memtable();
 
-        // Flush all frozen memtables directly (don't wait for bg flusher)
-        self.drain_frozen_memtables();
+        self.seal_all_frozen()?;
 
         // Sync manifest to ensure all version edits are persisted
         if let Some(ref manifest) = self.manifest &&
             let Err(e) = manifest.lock().sync()
         {
             tracing::error!(error = ?e, "Failed to sync manifest during sync()");
+            return Err(CesiumError::ManifestError(e));
         }
 
         Ok(())
     }
 
-    /// Drains all frozen memtables by flushing them to disk inline.
-    fn drain_frozen_memtables(&mut self) {
+    /// Seals every frozen memtable through [`seal_memtable`] (the shutdown
+    /// and sync() path). A poisoned manifest terminates with a fatal error.
+    fn seal_all_frozen(&mut self) -> Result<(), crate::errs::CesiumError> {
         let base_path = match &self.base_path {
             | Some(p) => p.clone(),
-            | None => return,
+            | None => return Ok(()),
         };
-
+        // R9-9: the REAL sweeper (WAL generations of sync()-sealed
+        // memtables are reclaimed — HIGHWATER advances) and the REAL
+        // registry (sync-path segments register — U6 parity at open).
+        let env = FlushEnv {
+            frozen: Arc::clone(&self.frozen_memtables),
+            version_manager: Arc::clone(&self.version_manager),
+            compaction_manager: self.compaction_manager.clone(),
+            manifest: self.manifest.clone(),
+            base_path,
+            registry: self.registry.clone(),
+            sweeper: Arc::clone(&self.sweeper),
+            wal: self.wal.clone(),
+            fatal: Arc::clone(&self.flush_fatal),
+            seal_lock: Arc::clone(&self.seal_lock),
+        };
+        // R9-4: exclude the flusher while this drain runs.
+        let _seal_guard = env.seal_lock.lock();
         loop {
+            if env.fatal.load(Ordering::Acquire) {
+                return Err(CesiumError::ManifestError(
+                    crate::errs::ManifestError::Poisoned,
+                ));
+            }
             let memtable = {
-                let frozen = self.frozen_memtables.read();
+                let frozen = env.frozen.read();
                 if frozen.is_empty() {
                     break;
                 }
                 frozen[0].clone()
             };
-
-            let segment_id = self.version_manager.next_segment_id();
-            let segment_path = base_path.join("segments").join(segment_id.to_string());
-
-            match flush_memtable(memtable.clone(), segment_path.clone(), segment_id) {
-                | Ok((segment, min_key, max_key)) => {
-                    // Create KeyRange before moving min/max into manifest edit
-                    let key_range = KeyRange::new(min_key.clone(), max_key.clone(), segment_id);
-
-                    // Log to manifest BEFORE updating version (write-ahead);
-                    // an append error skips the version update so the segment
-                    // never becomes visible without its edit
-                    let manifest_ok = if let Some(ref manifest_writer) = self.manifest {
-                        let edit = VersionEdit::AddL0Segment {
-                            segment_id,
-                            key_range: (min_key, max_key),
-                            size: segment.size_in_bytes(),
-                        };
-
-                        // Store result to drop lock before checking entry_count
-                        let result = manifest_writer.lock().append_edit(&edit);
-                        match result {
-                            | Ok(()) => {
-                                // Sync manifest every 10 edits for durability
-                                if manifest_writer.lock().entry_count() % 10 == 0 {
-                                    let _ = manifest_writer.lock().sync();
-                                }
-                                true
-                            },
-                            | Err(e) => {
-                                tracing::error!(error = ?e, "Failed to write to manifest during drain; skipping version update");
-                                false
-                            },
-                        }
-                    } else {
-                        true
-                    };
-                    if !manifest_ok {
-                        break;
-                    }
-
-                    // Register the new L0 Segment with VersionManager
-                    self.version_manager.update(|version| {
-                        version.add_to_l0(segment.clone(), key_range);
-                    });
-
-                    // WAL GC — same shared helper the
-                    // background flusher uses, so sync()/shutdown() drains
-                    // reclaim WAL files too
-                    if let Some(ref wal) = self.wal {
-                        wal.gc_after_flush(memtable.id(), &segment_path);
-                    }
-
-                    // Only remove if this memtable is still at the front
-                    // (another thread may have already removed it)
-                    let mut frozen = self.frozen_memtables.write();
-                    if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable) {
-                        frozen.remove(0);
-                    }
+            match seal_memtable(&env, memtable) {
+                | Ok(()) => {},
+                | Err(SealError::Fatal(e)) => {
+                    env.fatal.store(true, Ordering::Release);
+                    return Err(CesiumError::ManifestError(e));
                 },
-                | Err(e) => {
-                    tracing::error!(error = ?e, "Failed to flush memtable during drain");
-                    break;
+                | Err(SealError::Transient(e)) => {
+                    return Err(CesiumError::FsError(FsError::IoError(std::io::Error::other(
+                        format!("seal failed: {e}"),
+                    ))));
                 },
             }
         }
+        Ok(())
     }
+}
+
+/// Everything the seal needs, shared by the flusher thread and the
+/// sync()/shutdown seal paths (§16: one flush, one lifecycle). `seal_lock`
+/// serializes the two callers (R9-4): the flusher does not hold the state
+/// mutex, so without it a user sync() during active flushing double-seals
+/// the same memtable at two ids.
+struct FlushEnv {
+    frozen: Arc<RwLock<Vec<Arc<Memtable>>>>,
+    version_manager: Arc<VersionManager>,
+    compaction_manager: Option<Arc<CompactionManager>>,
+    manifest: Option<Arc<Mutex<ManifestWriter>>>,
+    base_path: Arc<PathBuf>,
+    registry: Option<Arc<SegmentRegistry>>,
+    sweeper: Arc<FlushSweeper>,
+    wal: Option<Arc<WalManager>>,
+    fatal: Arc<AtomicBool>,
+    seal_lock: Arc<Mutex<()>>,
+}
+
+enum SealError {
+    /// poisoned manifest (or anything unrecoverable): stop sealing
+    Fatal(crate::errs::ManifestError),
+    /// retryable (device hiccup): the memtable stays queued
+    Transient(crate::errs::SegmentError),
+}
+
+/// The seal (§16, A5): the ONE flush lifecycle, run for a background flush,
+/// a sync()-triggered flush, and the WAL-off shutdown seal alike:
+///
+/// 1. empty-memtable guard (exists once, here — R1-14);
+/// 2. create the segment pair;
+/// 3. segment-tree fsync — the seal OWNS it (R7-4), gated on the WAL's
+///    attest requirement (the Off-tier skip is unchanged);
+/// 4. manifest add via `commit_burst` (one sync, truncating containment —
+///    R5-8's rollback: on ANY failure the created pair is self-deleted);
+/// 5. one atomic version update;
+/// 6. the sweeper's reclaim signal — ONLY after the burst is durable, so
+///    reclaim can never precede durability (R3-7);
+/// 7. registry register → cleanup-eligible → notify_flush.
+///
+/// Flush counters book on seal success only (R2-4 — record_flush is called
+/// inside flush_memtable, which the retry re-runs at a new id, so a failed
+/// attempt never books).
+fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealError> {
+    // An empty memtable must not become a segment: an empty flush registers
+    // a degenerate ["",""] key range that poisons compaction hull planning
+    // and point-lookup pruning. Drop it (the §15.4 rule, flush producer).
+    if memtable.size() == 0 {
+        let mut frozen = env.frozen.write();
+        if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable) {
+            frozen.remove(0);
+        }
+        return Ok(());
+    }
+
+    let segment_id = env.version_manager.next_segment_id();
+    let segment_path = env
+        .base_path
+        .join("segments")
+        .join(segment_id.to_string());
+
+    // 2. create the pair. A failure here leaves a PARTIAL dir on disk
+    // (R9-10) — self-delete before returning, or the retry at a new id
+    // resurrects R1-4's orphan factory one step earlier than the other
+    // rollback sites.
+    let (segment, min_key, max_key) =
+        match flush_memtable(memtable.clone(), segment_path.clone(), segment_id) {
+            | Ok(v) => v,
+            | Err(e) => {
+                // R10-6: partially written device bytes book before the
+                // self-delete (the on-disk pair is incomplete, but the IO
+                // happened).
+                crate::stats::record_shadow(
+                    crate::stats::ShadowProducer::Flush,
+                    segment_path
+                        .join(segment_id.to_string())
+                        .metadata()
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+                let _ = std::fs::remove_dir_all(&segment_path);
+                return Err(SealError::Transient(e));
+            },
+        };
+
+    // 3. tree fsync — the seal owns it; only when a WAL exists and attests
+    if let Some(ref wal) = env.wal {
+        if wal.flush_attest_required() {
+            if let Err(e) = crate::wal::fsync_segment_tree(&segment_path, wal.io()) {
+                // rollback (R5-8): the pair is a shadow — book its bytes
+                // (R10-6: this path booked nothing) and self-delete.
+                crate::stats::record_shadow(
+                    crate::stats::ShadowProducer::Flush,
+                    segment.size_in_bytes(),
+                );
+                let _ = std::fs::remove_dir_all(&segment_path);
+                return Err(SealError::Transient(crate::errs::SegmentError::IoError(e)));
+            }
+        }
+    }
+
+    // 4. manifest add via commit_burst (one sync under one lock)
+    let key_range = KeyRange::new(min_key.clone(), max_key.clone(), segment_id);
+    if let Some(ref manifest_writer) = env.manifest {
+        let edit = VersionEdit::AddL0Segment {
+            segment_id,
+            key_range: (min_key, max_key),
+            size: segment.size_in_bytes(),
+        };
+        if let Err(e) = manifest_writer.lock().commit_burst(std::slice::from_ref(&edit)) {
+            // rollback (R5-8): self-delete the created pair and book its
+            // bytes to shadow under the flush tag (R6-4c); the retry
+            // re-runs the seal at a new id ONLY while the writer is
+            // unpoisoned — a poisoned writer is the fatal path.
+            crate::stats::record_shadow(
+                crate::stats::ShadowProducer::Flush,
+                segment.size_in_bytes(),
+            );
+            let _ = std::fs::remove_dir_all(&segment_path);
+            return match e {
+                crate::errs::ManifestError::Poisoned => Err(SealError::Fatal(e)),
+                other => Err(SealError::Transient(
+                    crate::errs::SegmentError::IoError(std::io::Error::other(other.to_string())),
+                )),
+            };
+        }
+    }
+
+    // 5. one atomic version update
+    env.version_manager.update(|version| {
+        version.add_to_l0(segment.clone(), key_range);
+    });
+
+    // 6. reclaim signal — post-commit only (R3-7/R7-4)
+    env.sweeper
+        .enqueue(memtable.id(), segment_path.clone());
+
+    // R9-12/R2-4: flush counters book on SEAL SUCCESS only — the historical
+    // site was inside flush_memtable, before the tree-fsync and commit_burst
+    // failure points (rolled-back seals booked, and re-booked on retry).
+    // The durability decision (burst + version) is done; registration is
+    // bookkeeping.
+    crate::stats::record_flush(segment.size_in_bytes());
+
+    // 7. register → cleanup-eligible
+    if let Some(ref reg) = env.registry {
+        reg.register(segment, segment_path.clone());
+        let (deleted, bytes_freed) = reg.cleanup();
+        if deleted > 0 {
+            tracing::info!(
+                segments_deleted = deleted,
+                bytes_freed = bytes_freed,
+                "Cleaned up obsolete segments after flush"
+            );
+        }
+    }
+
+    // Only remove if this memtable is still at the front (another thread
+    // may have already removed it)
+    let mut frozen = env.frozen.write();
+    if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable) {
+        frozen.remove(0);
+    }
+
+
+    tracing::info!(
+        segment_id = segment_id,
+        memtable_id = memtable.id(),
+        "Sealed memtable to L0 Segment"
+    );
+
+    // Notify compaction manager that a new L0 file was created
+    if let Some(ref manager) = env.compaction_manager {
+        manager.notify_flush();
+    }
+
+    Ok(())
 }
 
 impl Drop for DbStorageState {
@@ -1087,11 +1225,11 @@ mod tests {
         let custom_memtable_limit = 8;
 
         let state = DbStorageBuilder::new()
-            .block_size(custom_block_size)
-            .target_segment_size(custom_segment_size)
             .num_memtable_limit(custom_memtable_limit)
             .build()
             .unwrap();
+        let _ = custom_block_size;
+        let _ = custom_segment_size;
 
         // verify state is created successfully
         let current = state.lock().current_memtable();
@@ -1101,8 +1239,6 @@ mod tests {
     #[test]
     fn test_storage_builder_chain() {
         let state = DbStorageBuilder::new()
-            .block_size(4096)
-            .target_segment_size(8192)
             .num_memtable_limit(6)
             .build()
             .unwrap();
@@ -1127,21 +1263,139 @@ mod tests {
     }
 }
 
-/// Orphan sweep (design M2c): with a fully clean manifest replay, any
-/// segment directory under `base_path/segments/` or `base_path/L*/segments/`
-/// not referenced by the recovered version is an orphan (a compaction that
-/// never committed). Quarantine by renaming into `base_path/orphans/` —
-/// recovery evidence preserved, never destroyed during degraded states.
-/// Returns the number of dirs moved.
+/// Quarantine grace window (A9/D5): quarantined dirs are deleted at a later
+/// CLEAN open only after this many hours in quarantine. Deletion under a
+/// degraded replay destroys recovery material, so a persistently-degraded
+/// deployment grows quarantine by construction — the cost is bounded,
+/// visible disk growth surfaced in `orphan_dirs`/`orphan_bytes`.
+const ORPHAN_GRACE_HOURS: u64 = 48;
+
+/// Every surviving segment dir: `segments/*` and `L*/segments/*`.
+fn segment_dirs(base_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base_path.join("segments")) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                out.push(e.path());
+            }
+        }
+    }
+    for level in 1..=7u8 {
+        let dir = base_path.join(format!("L{level}")).join("segments");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Block-truth size of a directory tree: Σ `st_blocks * 512` over its files
+/// (R6-14: quarantined dirs are not open Segments — `size_in_bytes` is
+/// unavailable, and `st_size` lies on sparse preallocations).
+fn dir_block_bytes(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_block_bytes(&p);
+            } else if let Ok(m) = std::fs::metadata(&p) {
+                total += m.blocks() * 512;
+            }
+        }
+    }
+    total
+}
+
+/// The open-time orphan sweep (A9/D5, supersedes the WAL-gated M2c sweep):
+///
+/// 1. AGE: at a CLEAN open, quarantined dirs whose hour prefix is older
+///    than [`ORPHAN_GRACE_HOURS`] are deleted (recovery material is only
+///    destroyed by a healthy open). Aged entries must parse
+///    `<unix_hours>-<id>` (R7-11); non-parsing entries are left alone and
+///    counted.
+/// 2. CENSUS: every quarantined dir counts into `orphan_dirs`/`orphan_bytes`
+///    (block truth) — the operator alarm is the orphan_bytes slope.
+/// 3. QUARANTINE: under ANY replay quality, every unreferenced segment dir
+///    renames into `orphans/<unix_hours>-<id>.<n>` — the name is
+///    collision-uniquified (R5-6), and a rename failure is a HARD open
+///    error: warn-and-continue is exactly how a collidable stale dir
+///    survives in place.
+///
+/// Returns the swept ids (for segment-id init) and the census.
 fn orphan_sweep(
     base_path: &Path,
     version_manager: &VersionManager,
-) -> usize {
-    use std::collections::HashSet;
+    replay_clean: bool,
+) -> Result<SweepResult, CesiumError> {
+    let orphans_dir = base_path.join("orphans");
+    std::fs::create_dir_all(&orphans_dir)
+        .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
 
-    // collect referenced segment ids from the recovered version
+    let now_hours = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 3600)
+        .unwrap_or(0);
+    let min_parseable = |name: &str| -> Option<(u64, u64)> {
+        // `<unix_hours>-<id>` or `<unix_hours>-<id>.<n>` (old plain `<id>`
+        // entries are tolerated with hour = now, never aged)
+        let (h, rest) = name.split_once('-')?;
+        let hours = h.parse::<u64>().ok()?;
+        let id = rest.split('.').next()?.parse::<u64>().ok()?;
+        Some((hours, id))
+    };
+
+    // 1. aging deletion — only a healthy open may destroy recovery material
+    let mut deleted = 0usize;
+    let mut orphan_ids: Vec<u64> = Vec::new();
+    let mut orphan_dirs_count = 0u64;
+    let mut orphan_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&orphans_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let (hours, id) = match min_parseable(&name) {
+                | Some(v) => v,
+                | None => {
+                    orphan_dirs_count += 1;
+                    orphan_bytes += dir_block_bytes(&path);
+                    continue;
+                },
+            };
+            if replay_clean && now_hours.saturating_sub(hours) > ORPHAN_GRACE_HOURS {
+                match std::fs::remove_dir_all(&path) {
+                    | Ok(()) => {
+                        deleted += 1;
+                        continue;
+                    },
+                    | Err(err) => {
+                        tracing::warn!(dir = %path.display(), error = ?err, "orphan aging deletion failed; keeping entry");
+                    },
+                }
+            }
+            orphan_ids.push(id);
+            orphan_dirs_count += 1;
+            orphan_bytes += dir_block_bytes(&path);
+        }
+    }
+
+    // 2. census + persist (record_orphans sets both counters atomically)
+    crate::stats::record_orphans(orphan_dirs_count, orphan_bytes);
+    if deleted > 0 {
+        tracing::info!(deleted, "orphan aging deletion complete (clean replay)");
+    }
+
+    // 3. quarantine every unreferenced segment dir
     let version = version_manager.current();
-    let mut referenced: HashSet<u64> = HashSet::new();
+    let mut referenced: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for range in &version.l0_key_ranges {
         referenced.insert(range.segment_id);
     }
@@ -1151,58 +1405,59 @@ fn orphan_sweep(
         }
     }
 
-    let orphans_dir = base_path.join("orphans");
     let mut swept = 0usize;
-
-    // scan candidates: segments/*/ and L*/segments/*/ — never orphans/
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(base_path.join("segments")) {
-        for e in entries.flatten() {
-            if e.path().is_dir() {
-                candidate_dirs.push(e.path());
-            }
-        }
-    }
-    for level in 1..=7u8 {
-        let dir = base_path.join(format!("L{level}")).join("segments");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if e.path().is_dir() {
-                    candidate_dirs.push(e.path());
-                }
-            }
-        }
-    }
-
-    std::fs::create_dir_all(&orphans_dir).ok();
-
-    for dir in candidate_dirs {
-        // dir names are numeric segment ids; non-numeric names are skipped
+    let mut surviving_max: u64 = 0;
+    for dir in segment_dirs(base_path) {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let Ok(id) = name.parse::<u64>() else {
             continue;
         };
+        surviving_max = surviving_max.max(id);
         if referenced.contains(&id) {
             continue;
         }
-        // quarantine: move to orphans/<id>
-        let dest = orphans_dir.join(name);
-        if dest.exists() {
-            // already swept in a previous (crashed) run
-            continue;
+        // collision-uniquified destination (R5-6): never silently skip
+        let mut dest = orphans_dir.join(format!("{now_hours}-{id}"));
+        let mut n = 0u32;
+        while dest.exists() {
+            n += 1;
+            dest = orphans_dir.join(format!("{now_hours}-{id}.{n}"));
         }
-        match std::fs::rename(&dir, &dest) {
-            | Ok(()) => swept += 1,
-            | Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = ?e, "orphan sweep: rename failed");
-            },
-        }
+        std::fs::rename(&dir, &dest).map_err(|e| {
+            CesiumError::InitializationError(format!(
+                "orphan sweep: failed to quarantine {} (open refused — \
+                 a collidable stale dir must never survive in place): {e}",
+                dir.display()
+            ))
+        })?;
+        swept += 1;
+        orphan_ids.push(id);
+        orphan_dirs_count += 1;
+        orphan_bytes += dir_block_bytes(&dest);
     }
+    crate::stats::record_orphans(orphan_dirs_count, orphan_bytes);
     if swept > 0 {
-        // persist the moves: fsync the wal-adjacent filesystem tree
         let _ = std::fs::File::open(&orphans_dir).and_then(|f| f.sync_all());
+        tracing::info!(swept, clean = replay_clean, "orphan sweep complete");
     }
-    swept
+
+    Ok(SweepResult {
+        swept,
+        deleted,
+        orphan_ids,
+        surviving_max,
+    })
+}
+
+struct SweepResult {
+    #[allow(dead_code)]
+    swept: usize,
+    #[allow(dead_code)]
+    deleted: usize,
+    /// ids parsed from quarantined names — id-init takes the max (R7-11)
+    orphan_ids: Vec<u64>,
+    #[allow(dead_code)]
+    surviving_max: u64,
 }

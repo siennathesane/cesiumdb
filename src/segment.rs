@@ -361,6 +361,12 @@ impl Segment {
         self.key_writer.lock().is_none()
     }
 
+    /// Read-only key-side mmap handle, for the compaction fence walk
+    /// (fence.rs). None while the segment is still open for writes.
+    pub(crate) fn key_map(&self) -> Option<Arc<Map>> {
+        self.key_handle.clone()
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn write(&self, key: &[u8], val: &[u8]) -> Result<(), SegmentError> {
         

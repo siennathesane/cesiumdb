@@ -226,9 +226,12 @@ impl ManifestReader {
                     .l0_key_ranges
                     .iter()
                     .any(|r| r.segment_id == segment_id),
-                | Some(lvl) => version
-                    .levels
-                    .get(lvl as usize)
+                // levels[] is indexed by level_num - 1 (R3-3: the historical
+                // `get(lvl as usize)` checked one level too high, making the
+                // integrity check dead code for every Leveled level)
+                | Some(lvl) => lvl
+                    .checked_sub(1)
+                    .and_then(|idx| version.levels.get(idx as usize))
                     .is_some_and(|l| l.key_ranges.iter().any(|r| r.segment_id == segment_id)),
             };
             if live {

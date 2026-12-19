@@ -16,79 +16,18 @@ use crate::keypair::{KeyBytes, ValueBytes};
 use crate::scan::OwnedSegmentIterator;
 use crate::segment::Segment;
 
-/// Compaction strategy for a level
-///
-/// Different levels can use different strategies to optimize for
-/// different workload patterns.
+/// The ONE compaction strategy (U1, COMPACTION_DATAFLOW §19): every level
+/// is Leveled. The Tiered/Universal variants are deleted — compile-enforced
+/// unification; no fourth strategy can appear outside the crate.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CompactionStrategy {
-    /// Tiered compaction (Cassandra-style)
-    ///
-    /// Best for write-heavy workloads. Lower write amplification but
-    /// higher read and space amplification.
-    ///
-    /// Files at the same level can have overlapping key ranges.
-    /// Compaction merges multiple sorted runs into a single run.
-    Tiered {
-        /// Size ratio between adjacent tiers (typically 4-10)
-        size_ratio: f64,
-        /// Minimum number of files to trigger compaction
-        min_merge_width: usize,
-        /// Maximum number of files to merge at once
-        max_merge_width: usize,
-    },
-
-    /// Leveled compaction (RocksDB/LevelDB-style)
-    ///
-    /// Best for read-heavy workloads. Better read performance and
-    /// space amplification, but higher write amplification.
-    ///
-    /// Files within a level have non-overlapping key ranges.
-    /// Compaction merges one file from Ln with overlapping files in Ln+1.
-    Leveled {
-        /// Size multiplier between levels (typically 10)
-        fanout: u32,
-        /// Target number of files per level
-        target_file_count: usize,
-    },
-
-    /// Universal compaction (size-tiered)
-    ///
-    /// Simplified strategy for smaller datasets or specific use cases.
-    /// Merges files of similar size.
-    Universal {
-        /// Maximum allowed space amplification (typically 1.5-2.0)
-        max_size_amplification: f64,
-        /// Size ratio for merging (typically 1.0)
-        size_ratio: f64,
-    },
-}
+pub struct CompactionStrategy;
 
 impl CompactionStrategy {
-    /// Returns the default strategy for L0 (tiered)
-    pub fn default_l0() -> Self {
-        Self::Tiered {
-            size_ratio: 4.0,
-            min_merge_width: 4,
-            max_merge_width: 10,
-        }
-    }
-
-    /// Returns the default strategy for deep levels (leveled)
-    pub fn default_leveled() -> Self {
-        Self::Leveled {
-            fanout: 10,
-            target_file_count: 10,
-        }
-    }
-
-    /// Returns whether this strategy allows overlapping files within a level
-    pub fn allows_overlaps(&self) -> bool {
-        matches!(self, Self::Tiered { .. } | Self::Universal { .. })
-    }
+    /// The single live strategy.
+    pub const LEVELED: CompactionStrategy = CompactionStrategy;
 }
 
-/// A key range within a level
+/// A key range within a level/// A key range within a level
 ///
 /// Used for fast lookups to determine which segments might contain a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,27 +109,9 @@ impl LevelStats {
     /// Calculates the score for this level (higher = more urgent to compact)
     ///
     /// Score > 1.0 means the level should be compacted
-    pub fn score(&self, max_size: u64, strategy: &CompactionStrategy) -> f64 {
-        match strategy {
-            | CompactionStrategy::Tiered { .. } => {
-                // Score based on number of files and size ratio
-                let size_score = self.total_size as f64 / max_size as f64;
-                let file_score = self.num_segments as f64 / 10.0;
-                size_score.max(file_score)
-            },
-            | CompactionStrategy::Leveled { .. } => {
-                // Simple size-based scoring
-                self.total_size as f64 / max_size as f64
-            },
-            | CompactionStrategy::Universal {
-                max_size_amplification,
-                ..
-            } => {
-                // Score based on space amplification
-                let space_amp = self.total_size as f64 / max_size as f64;
-                space_amp / max_size_amplification
-            },
-        }
+    pub fn score(&self, max_size: u64, _strategy: &CompactionStrategy) -> f64 {
+        // Leveled scoring: simple size ratio (the only strategy)
+        self.total_size as f64 / max_size as f64
     }
 }
 
@@ -253,21 +174,25 @@ impl Level {
     ///
     /// Updates key ranges and statistics.
     pub fn add_segment(&mut self, segment: Arc<Segment>, key_range: KeyRange) {
+        // INV8 (§15.1): disjointness is enforced at the install funnel and
+        // at replay; this debug_assert fires only on a check bug.
+        debug_assert!(
+            !self.key_ranges.iter().any(|r| r.overlaps(&key_range)),
+            "add_segment: overlapping range installed into a leveled level"
+        );
         self.stats.total_size += segment.size_in_bytes();
         self.stats.num_segments += 1;
 
         self.segments.push(segment);
         self.key_ranges.push(key_range);
 
-        // For leveled strategies the run must be in key order — the point
-        // lookup binary search reads `key_ranges` sorted. Segments are
-        // sorted in lockstep: the two arrays are parallel, and any mismatch
-        // makes `remove_segment` pair a segment with the wrong range (a
-        // live segment loses its range and point lookups miss its keys
-        // while scans, which iterate segments, still see them).
-        if !self.strategy.allows_overlaps() {
-            self.sort_run();
-        }
+        // The run must be in key order — the point lookup binary search
+        // reads `key_ranges` sorted. Segments are sorted in lockstep: the
+        // two arrays are parallel, and any mismatch makes `remove_segment`
+        // pair a segment with the wrong range (a live segment loses its
+        // range and point lookups miss its keys while scans, which iterate
+        // segments, still see them).
+        self.sort_run();
     }
 
     /// Sorts `key_ranges` into key order and permutes `segments` in
@@ -420,9 +345,8 @@ impl Level {
     /// arrival. A short scan (a seek plus a few nexts) therefore touches one
     /// segment instead of every segment in the level.
     ///
-    /// Only valid for levels whose ranges are disjoint and sorted
-    /// (`!strategy.allows_overlaps()`); overlap-allowed levels must open
-    /// every segment.
+    /// Only valid for Leveled levels (every level is — U1): ranges are
+    /// disjoint and sorted.
     pub fn scan(&self, lower: Bound<KeyBytes>, upper: Bound<KeyBytes>) -> LevelScanIterator {
         let start = match &lower {
             | Bound::Unbounded => 0,
@@ -599,7 +523,7 @@ impl VersionSet {
         for level_num in 1..=num_levels as u8 {
             levels.push(Level::new(
                 level_num,
-                CompactionStrategy::default_leveled(),
+                CompactionStrategy::LEVELED,
                 Self::max_size_for_level(level_num),
                 Self::target_file_size_for_level(level_num),
             ));
@@ -684,25 +608,6 @@ impl VersionSet {
         }
     }
 
-    /// Finds the level with the highest compaction score
-    ///
-    /// Returns (level_num, score) or None if no level needs compaction
-    pub fn pick_compaction_level(&self) -> Option<(u8, f64)> {
-        // Check L0 file count (special case)
-        const L0_COMPACTION_TRIGGER: usize = 4;
-        if self.l0.len() >= L0_COMPACTION_TRIGGER {
-            let score = self.l0.len() as f64 / L0_COMPACTION_TRIGGER as f64;
-            return Some((0, score));
-        }
-
-        // Check L1+ by size
-        self.levels
-            .iter()
-            .map(|level| (level.level_num, level.score()))
-            .filter(|(_, score)| *score > 1.0)
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-    }
-
     /// Creates a new version set with an incremented sequence number
     pub fn next_version(&self) -> Self {
         Self {
@@ -743,7 +648,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut level = Level::new(
             1,
-            CompactionStrategy::default_leveled(),
+            CompactionStrategy::LEVELED,
             u64::MAX,
             64 * 1024 * 1024,
         );
@@ -915,7 +820,7 @@ mod tests {
     fn test_level_add_remove() {
         let level = Level::new(
             1,
-            CompactionStrategy::default_leveled(),
+            CompactionStrategy::LEVELED,
             1024 * 1024,
             64 * 1024,
         );
@@ -937,14 +842,8 @@ mod tests {
 
         // Check that strategies are set correctly (all leveled for read optimization)
         for level in &version.levels {
-            assert_eq!(level.strategy, CompactionStrategy::default_leveled());
+            assert_eq!(level.strategy, CompactionStrategy::LEVELED);
         }
-    }
-
-    #[test]
-    fn test_compaction_strategy_allows_overlaps() {
-        assert!(CompactionStrategy::default_l0().allows_overlaps());
-        assert!(!CompactionStrategy::default_leveled().allows_overlaps());
     }
 
     #[test]

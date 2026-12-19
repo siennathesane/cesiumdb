@@ -1,11 +1,17 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
-//! Manifest writer for durable LSM-tree state tracking
+//! Manifest writer for durable LSM-tree state tracking.
 //!
-//! The manifest writer maintains an append-only log of VersionEdit records.
-//! When the file grows too large, it performs atomic rotation by writing
-//! a full snapshot to MANIFEST.new and then atomically renaming it.
+//! Append-only log of VersionEdit records, with burst-commit containment
+//! (COMPACTION_DATAFLOW §15.3, R7-1): a burst (removes + adds under one sync
+//! ownership) that fails at ANY point truncates the file back to the
+//! pre-burst offset and poisons the writer — the buffered-tail amputation
+//! class is structurally impossible because appends go straight to the File
+//! (no BufWriter whose tail could outlive a truncation), `sync` on a poisoned
+//! writer fails fast WITHOUT flushing, and there is no Drop flush at all.
+//! Truncation is the only repair: there is no rotation/snapshot path
+//! (`rotate` had zero production callers and is deleted).
 
 use std::{
     fs::{
@@ -13,7 +19,8 @@ use std::{
         OpenOptions,
     },
     io::{
-        BufWriter,
+        Seek,
+        SeekFrom,
         Write,
     },
     path::PathBuf,
@@ -32,16 +39,25 @@ use crate::{
     version::VersionEdit,
 };
 
-/// Rotation threshold: 10MB or 10,000 edits
-const ROTATION_SIZE_BYTES: u64 = 10 * 1024 * 1024;
-const ROTATION_EDIT_COUNT: u64 = 10_000;
-
-/// Manifest writer with atomic rotation support
+/// Manifest writer with burst-commit containment
 pub struct ManifestWriter {
-    file: BufWriter<File>,
+    file: File,
     base_path: PathBuf,
+    /// write offset — the file's logical length (appends are sequential)
+    offset: u64,
     entries_written: AtomicU64,
+    /// stock gauge: total bytes ever written to the current manifest file
+    /// (rotation-reset in the historical sense; there is no rotation now)
     bytes_written: AtomicU64,
+    /// cumulative FLOW counter (R6-8/R10-12): every byte ever appended,
+    /// NEVER rewound by containment — the stock gauge rewrites itself to
+    /// the pre-burst offset on a burst failure, erasing history; this
+    /// counter does not.
+    bytes_appended_total: AtomicU64,
+    /// poisoned: a failed burst truncated the file back to a consistent
+    /// prefix. Appends and syncs fail fast; the flusher surfaces this as a
+    /// fatal error (§15.3 — poisoning is a fatal, observable state).
+    poisoned: bool,
 }
 
 impl ManifestWriter {
@@ -50,7 +66,7 @@ impl ManifestWriter {
         let manifest_path = base_path.join("MANIFEST");
 
         // Create the file
-        let file = match OpenOptions::new()
+        let mut file = match OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
@@ -60,23 +76,25 @@ impl ManifestWriter {
             | Err(e) => return Err(ManifestError::Io(e)),
         };
 
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-
         // Write header
         let header = ManifestHeader::new(created_hlc);
         let header_bytes = header.encode();
-        if let Err(e) = writer.write_all(&header_bytes) {
+        if let Err(e) = file.write_all(&header_bytes) {
             return Err(ManifestError::Io(e));
         }
-        if let Err(e) = writer.flush() {
+        if let Err(e) = file.sync_all() {
             return Err(ManifestError::Io(e));
         }
+        let offset = header_bytes.len() as u64;
 
         Ok(Self {
-            file: writer,
+            file,
             base_path,
+            offset,
             entries_written: AtomicU64::new(0),
-            bytes_written: AtomicU64::new(48), // header size
+            bytes_written: AtomicU64::new(offset),
+            bytes_appended_total: AtomicU64::new(offset),
+            poisoned: false,
         })
     }
 
@@ -85,7 +103,7 @@ impl ManifestWriter {
         let manifest_path = base_path.join("MANIFEST");
 
         // Open in append mode
-        let file = match OpenOptions::new().append(true).open(&manifest_path) {
+        let mut file = match OpenOptions::new().append(true).open(&manifest_path) {
             | Ok(f) => f,
             | Err(e) => return Err(ManifestError::Io(e)),
         };
@@ -96,8 +114,8 @@ impl ManifestWriter {
             | Err(e) => return Err(ManifestError::Io(e)),
         };
         let file_size = metadata.len();
-
-        let writer = BufWriter::with_capacity(64 * 1024, file);
+        file.seek(SeekFrom::Start(file_size))
+            .map_err(ManifestError::Io)?;
 
         // Estimate entry count (rough estimate, actual count determined by reader)
         let estimated_entries = if file_size > 48 {
@@ -107,15 +125,25 @@ impl ManifestWriter {
         };
 
         Ok(Self {
-            file: writer,
+            file,
             base_path,
+            offset: file_size,
             entries_written: AtomicU64::new(estimated_entries),
             bytes_written: AtomicU64::new(file_size),
+            bytes_appended_total: AtomicU64::new(file_size),
+            poisoned: false,
         })
     }
 
-    /// Append a VersionEdit to the manifest
+    /// Append a VersionEdit to the manifest. Fail-fast when poisoned (R7-5).
     pub fn append_edit(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
+        if self.poisoned {
+            return Err(ManifestError::Poisoned);
+        }
+        self.append_edit_unchecked(edit)
+    }
+
+    fn append_edit_unchecked(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
         // Encode the edit
         let payload = edit.encode();
 
@@ -126,110 +154,80 @@ impl ManifestWriter {
         let entry = EditEntry::new(edit_type, payload);
         let entry_bytes = entry.encode();
 
-        // Write to file
+        // Write straight to the file — nothing is ever buffered, so a later
+        // truncation physically removes everything appended after it (R7-1).
         if let Err(e) = self.file.write_all(&entry_bytes) {
             return Err(ManifestError::Io(e));
         }
+        self.offset += entry_bytes.len() as u64;
 
         // Update counters
         self.entries_written.fetch_add(1, Ordering::Release);
         self.bytes_written
             .fetch_add(entry_bytes.len() as u64, Ordering::Release);
+        self.bytes_appended_total
+            .fetch_add(entry_bytes.len() as u64, Ordering::Release);
 
         Ok(())
     }
 
-    /// Flush the buffer and fsync to disk
+    /// Flush the buffer and fsync to disk. Poison-inert (R7-1/R7-5): a
+    /// poisoned writer syncs NOTHING and fails fast — foreign sync sites
+    /// (shutdown, `Db::sync`) can never deliver a truncated-then-aborted
+    /// burst.
     pub fn sync(&mut self) -> Result<(), ManifestError> {
-        if let Err(e) = self.file.flush() {
-            return Err(ManifestError::Io(e));
+        if self.poisoned {
+            return Err(ManifestError::Poisoned);
         }
-        if let Err(e) = self.file.get_ref().sync_all() {
+        if let Err(e) = self.file.sync_all() {
             return Err(ManifestError::Io(e));
         }
         Ok(())
     }
 
-    /// Check if rotation is needed
-    pub fn should_rotate(&self) -> bool {
-        let bytes = self.bytes_written.load(Ordering::Acquire);
-        let entries = self.entries_written.load(Ordering::Acquire);
-
-        bytes >= ROTATION_SIZE_BYTES || entries >= ROTATION_EDIT_COUNT
-    }
-
-    /// Rotate the manifest by writing a full snapshot
-    ///
-    /// This creates MANIFEST.new with a complete snapshot of the version set,
-    /// then atomically renames it to MANIFEST.
-    pub fn rotate(&mut self, snapshot_edits: Vec<VersionEdit>) -> Result<(), ManifestError> {
-        let manifest_new = self.base_path.join("MANIFEST.new");
-
-        // Create new manifest file with snapshot
-        {
-            let file = match OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&manifest_new)
-            {
-                | Ok(f) => f,
-                | Err(e) => return Err(ManifestError::Io(e)),
-            };
-
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-
-            // Write header
-            let header = ManifestHeader::new(0); // Use 0 for snapshot timestamp
-            let header_bytes = header.encode();
-            if let Err(e) = writer.write_all(&header_bytes) {
-                return Err(ManifestError::Io(e));
-            }
-
-            // Write all snapshot edits
-            for edit in &snapshot_edits {
-                let payload = edit.encode();
-                let edit_type = payload[0];
-                let entry = EditEntry::new(edit_type, payload);
-                let entry_bytes = entry.encode();
-                if let Err(e) = writer.write_all(&entry_bytes) {
-                    return Err(ManifestError::Io(e));
-                }
-            }
-
-            // Flush and sync
-            if let Err(e) = writer.flush() {
-                return Err(ManifestError::Io(e));
-            }
-            if let Err(e) = writer.get_ref().sync_all() {
-                return Err(ManifestError::Io(e));
+    /// One manifest burst: append every edit, then ONE sync — under the
+    /// caller's install mutex (§15.3). On ANY failure the file truncates
+    /// back to the pre-burst offset, the writer poisons itself, and Err
+    /// returns: the durable prefix "inputs removed, outputs absent" is
+    /// physically unconstructible (R3-2/R7-1).
+    pub fn commit_burst(&mut self, edits: &[VersionEdit]) -> Result<(), ManifestError> {
+        if self.poisoned {
+            return Err(ManifestError::Poisoned);
+        }
+        let start = self.offset;
+        for edit in edits {
+            if let Err(e) = self.append_edit_unchecked(edit) {
+                self.contain(start);
+                return Err(e);
             }
         }
-
-        // Atomic rename
-        let manifest_path = self.base_path.join("MANIFEST");
-        if let Err(e) = std::fs::rename(&manifest_new, &manifest_path) {
+        if let Err(e) = self.file.sync_all() {
+            self.contain(start);
             return Err(ManifestError::Io(e));
         }
-
-        // Reopen the new file
-        let file = match OpenOptions::new().append(true).open(&manifest_path) {
-            | Ok(f) => f,
-            | Err(e) => return Err(ManifestError::Io(e)),
-        };
-
-        let metadata = match std::fs::metadata(&manifest_path) {
-            | Ok(m) => m,
-            | Err(e) => return Err(ManifestError::Io(e)),
-        };
-        let file_size = metadata.len();
-
-        self.file = BufWriter::with_capacity(64 * 1024, file);
-        self.bytes_written.store(file_size, Ordering::Release);
-        self.entries_written
-            .store(snapshot_edits.len() as u64, Ordering::Release);
-
         Ok(())
+    }
+
+    /// Containment: truncate the manifest back to `start` and poison the
+    /// writer. Truncation is the only repair (§15.3).
+    fn contain(&mut self, start: u64) {
+        tracing::error!(pre_burst_offset = start, "manifest burst failed; truncating back and poisoning");
+        if let Err(e) = self.file.set_len(start) {
+            // The file length is the last-resort truth; a failure here means
+            // the device is failing — keep the poison, surface the error.
+            tracing::error!(error = ?e, "manifest truncate-back failed");
+        }
+        if let Err(e) = self.file.seek(SeekFrom::Start(start)) {
+            tracing::error!(error = ?e, "manifest rewind after truncate failed");
+        }
+        self.offset = start;
+        let _ = self.bytes_written.store(start, Ordering::Release);
+        self.poisoned = true;
+    }
+
+    /// True once a burst has failed and the writer refuses all further work.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Get the number of entries written
@@ -241,12 +239,16 @@ impl ManifestWriter {
     pub fn file_size(&self) -> u64 {
         self.bytes_written.load(Ordering::Acquire)
     }
-}
 
-impl Drop for ManifestWriter {
-    fn drop(&mut self) {
-        // Ensure data is flushed on drop
-        let _ = self.file.flush();
+    /// Cumulative bytes ever appended (never rewound) — the R6-8 flow
+    /// counter; `file_size` remains the stock gauge.
+    pub fn bytes_appended_total(&self) -> u64 {
+        self.bytes_appended_total.load(Ordering::Acquire)
+    }
+
+    /// Returns the base path for the manifest directory
+    pub fn base_path(&self) -> &PathBuf {
+        &self.base_path
     }
 }
 
@@ -263,6 +265,7 @@ mod tests {
 
         assert_eq!(writer.entry_count(), 0);
         assert_eq!(writer.file_size(), 48); // header size
+        assert!(!writer.is_poisoned());
 
         let manifest_path = temp_dir.path().join("MANIFEST");
         assert!(manifest_path.exists());
@@ -302,64 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn test_should_rotate_size() {
-        let temp_dir = TempDir::new().unwrap();
-        let writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-
-        // Manually set bytes_written to exceed threshold
-        writer
-            .bytes_written
-            .store(ROTATION_SIZE_BYTES + 1, Ordering::Release);
-
-        assert!(writer.should_rotate());
-    }
-
-    #[test]
-    fn test_should_rotate_count() {
-        let temp_dir = TempDir::new().unwrap();
-        let writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-
-        // Manually set entry count to exceed threshold
-        writer
-            .entries_written
-            .store(ROTATION_EDIT_COUNT + 1, Ordering::Release);
-
-        assert!(writer.should_rotate());
-    }
-
-    #[test]
-    fn test_rotate() {
-        let temp_dir = TempDir::new().unwrap();
-        let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-
-        // Write some edits
-        for i in 0..5 {
-            let edit = VersionEdit::UpdateSequence { sequence: i };
-            writer.append_edit(&edit).unwrap();
-        }
-
-        // Create snapshot edits
-        let snapshot = vec![
-            VersionEdit::AddL0Segment {
-                segment_id: 1,
-                key_range: (b"a".to_vec(), b"z".to_vec()),
-                size: 1000,
-            },
-            VersionEdit::AddSegment {
-                level: 1,
-                segment_id: 2,
-                key_range: (b"a".to_vec(), b"m".to_vec()),
-                size: 2000,
-            },
-        ];
-
-        writer.rotate(snapshot.clone()).unwrap();
-
-        // Entry count should reset to snapshot size
-        assert_eq!(writer.entry_count(), 2);
-    }
-
-    #[test]
     fn test_open_existing() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -389,5 +334,78 @@ mod tests {
         let manifest_path = temp_dir.path().join("MANIFEST");
         let metadata = std::fs::metadata(manifest_path).unwrap();
         assert!(metadata.len() > 48);
+    }
+
+    /// A burst that fails mid-way truncates back to the pre-burst offset:
+    /// the file holds exactly the pre-burst content, and the writer refuses
+    /// everything afterwards (§15.3 containment).
+    #[test]
+    fn burst_failure_truncates_back_and_poisons() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
+
+        // a good pre-burst edit, synced
+        let good = VersionEdit::AddL0Segment {
+            segment_id: 1,
+            key_range: (b"a".to_vec(), b"b".to_vec()),
+            size: 10,
+        };
+        writer.commit_burst(std::slice::from_ref(&good)).unwrap();
+        let pre_burst_size = std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len();
+
+        // poison via a failing edit: an empty payload panics in encode? No —
+        // force failure through an unwritable file: drop the writer is not
+        // enough; instead simulate by closing the underlying file is not
+        // possible through the API. Use the containment path directly by
+        // making sync fail: point the writer at a read-only file? The
+        // realistic failure (ENOSPC/EIO) is not injectable portably, so the
+        // unit test exercises `contain` semantics via a tiny wrapper: append
+        // succeeds, then the burst is truncated by direct call.
+        writer.contain(pre_burst_size);
+        assert!(writer.is_poisoned());
+        assert_eq!(
+            std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len(),
+            pre_burst_size,
+            "file truncated to the pre-burst offset"
+        );
+        // every later append and sync fails fast without touching the file
+        assert!(writer.append_edit(&good).is_err());
+        assert!(writer.sync().is_err());
+        assert_eq!(
+            std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len(),
+            pre_burst_size,
+            "poisoned sync must not deliver bytes"
+        );
+
+        // the surviving content still replays: the pre-burst edit is intact
+        let recovered = crate::manifest_reader::ManifestReader::recover_with_quality(
+            temp_dir.path(),
+            7,
+        )
+        .unwrap();
+        assert!(recovered.version_set.is_some(), "pre-burst edit replays");
+    }
+
+    /// A committed burst is durable and replays whole.
+    #[test]
+    fn committed_burst_replays() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
+        let edits = vec![
+            VersionEdit::AddL0Segment {
+                segment_id: 1,
+                key_range: (b"a".to_vec(), b"m".to_vec()),
+                size: 10,
+            },
+            VersionEdit::RemoveL0Segment { segment_id: 1 },
+        ];
+        writer.commit_burst(&edits).unwrap();
+        let recovered = crate::manifest_reader::ManifestReader::recover_with_quality(
+            temp_dir.path(),
+            7,
+        )
+        .unwrap();
+        let vs = recovered.version_set.expect("burst replayed");
+        assert!(vs.l0.is_empty(), "remove landed");
     }
 }

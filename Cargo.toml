@@ -3,7 +3,7 @@ name = "cesiumdb"
 description = "Blazing fast, persistent key-value store for Rust"
 license = "GPL-3.0"
 repository = "https://github.com/siennathesane/cesiumdb"
-authors = ["Sienna Meridian Satterwhite <sienna@r3t.io>"]
+authors = ["Sienna Meridian Satterwhite <sienna@linux.com>"]
 version = "0.2.2"
 edition = "2024"
 
@@ -71,10 +71,6 @@ name = "segment"
 harness = false
 required-features = ["benchmarks"]
 
-[[bench]]
-name = "compaction"
-harness = false
-required-features = ["benchmarks"]
 
 [package.metadata.docs.rs]
 rustc-args = ["-C", "target-feature=+aes,+sse2"]

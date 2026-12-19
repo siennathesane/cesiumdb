@@ -66,7 +66,6 @@ struct Args {
     memtable_size: u64,
     max_memtables: u64,
     target_segment_size: u64,
-    target_file_size_multiplier: u64,
     l0_trigger: usize,
     l0_stop: usize,
     max_background_jobs: usize,
@@ -92,7 +91,6 @@ impl Default for Args {
             memtable_size: 64 * 1024 * 1024,
             max_memtables: 8,
             target_segment_size: 64 * 1024 * 1024,
-            target_file_size_multiplier: 1,
             l0_trigger: 8,
             l0_stop: 16,
             max_background_jobs: 8,
@@ -159,9 +157,6 @@ fn parse_args() -> Args {
             },
             | "--target_segment_size" => {
                 args.target_segment_size = parse(get_val(&mut value, &mut i));
-            },
-            | "--target_file_size_multiplier" => {
-                args.target_file_size_multiplier = parse(get_val(&mut value, &mut i));
             },
             | "--l0_trigger" => args.l0_trigger = parse(get_val(&mut value, &mut i)) as usize,
             | "--l0_stop" => args.l0_stop = parse(get_val(&mut value, &mut i)) as usize,
@@ -455,16 +450,12 @@ fn open_db(args: &Args) -> Arc<Db> {
     let mut opts = DbOptions::default();
     opts.data_dir(PathBuf::from(&args.db))
         .memtable_size(args.memtable_size)
-        .max_memtables(args.max_memtables)
-        .target_segment_size(args.target_segment_size)
-        .target_file_size_multiplier(args.target_file_size_multiplier);
+        .max_memtables(args.max_memtables);
 
     let mut scheduler = cesiumdb::compaction::SchedulerConfig::default();
     scheduler.l0_compaction_trigger = args.l0_trigger;
     scheduler.l0_stop_writes_trigger = args.l0_stop;
-    scheduler.max_concurrent_jobs = args.max_background_jobs;
     scheduler.target_segment_size = args.target_segment_size;
-    scheduler.target_file_size_multiplier = args.target_file_size_multiplier;
     opts.scheduler_config(scheduler);
 
     match args.wal_mode.as_str() {
@@ -772,15 +763,25 @@ fn run_stats(db: &Arc<Db>, user_bytes: u64) {
         println!("compact_write_bytes: {}", compact_written);
         println!("total_write_bytes: {}", total_written);
         println!(
+            "shadow_bytes: session={} flush={} (device bytes never installed — excluded from WA)",
+            io.shadow_bytes.0, io.shadow_bytes.1
+        );
+        // Identity gate (§17.6/R6-6): the printed row IS the counter
+        // arithmetic — zero tolerance by construction; the WA denominator
+        // deliberately excludes manifest IO, dir metadata, fsync/journal
+        // writes, unlink discards, prealloc churn, and quarantine renames
+        // (the enumerated device-slip classes of S6).
+        println!(
             "write_amp: {:.3} x",
             total_written as f64 / user_bytes as f64
         );
+        // R2-7: a row prints on r>0 OR w>0 — the skip(1) filter made L0's
+        // read row unprintable.
         let levels: Vec<String> = io
             .compact_by_level
             .iter()
             .enumerate()
-            .skip(1)
-            .filter(|(_, (_, w))| *w > 0)
+            .filter(|(_, (r, w))| *r > 0 || *w > 0)
             .map(|(lvl, (r, w))| format!("L{lvl}:r{r}/w{w}"))
             .collect();
         println!("compact_write_by_level: {}", levels.join(" "));

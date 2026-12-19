@@ -8,30 +8,19 @@
 use std::{
     ops::Bound,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{
-            AtomicU64,
-            Ordering,
-        },
-    },
+    sync::Arc,
 };
 
 use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
-    compact::compact_raw,
     compact::compact_raw_chopped,
     compaction::{
         SegmentRegistry,
-        SubcompactionJob,
-        SubcompactionPlanner,
         job::{
-            CompactionInput,
             CompactionJob,
             CompactionJobType,
-            CompactionOutput,
         },
     },
     errs::SegmentError,
@@ -62,8 +51,11 @@ pub enum ExecutorError {
     #[error("No input segments")]
     NoInputSegments,
 
-    #[error("Flush jobs are handled by the background flusher, not the compaction executor")]
-    FlushNotRouted,
+    #[error("Install rejected: outputs violate level disjointness (INV8)")]
+    OverlapRejected,
+
+    #[error("Slice cancelled by session abort/reaper")]
+    Cancelled,
 }
 
 /// Result of a compaction job execution
@@ -77,19 +69,14 @@ pub struct CompactionResult {
     /// Segments that were compacted (to be deleted)
     pub inputs_to_delete: Vec<u64>,
 
-    /// Bytes read
+    /// Bytes read (total, and the source / base-level split for per-level
+    /// attribution — D7/R6-10; R10-5)
     pub bytes_read: u64,
+    pub bytes_read_source: u64,
+    pub bytes_read_base: u64,
 
     /// Bytes written
     pub bytes_written: u64,
-}
-
-/// Result of a single subcompaction partition
-struct SubcompactionResult {
-    segment: Arc<Segment>,
-    key_range: KeyRange,
-    bytes_read: u64,
-    bytes_written: u64,
 }
 
 /// Compaction executor
@@ -100,6 +87,13 @@ struct SubcompactionResult {
 pub struct SliceOutputs {
     pub outputs: Vec<(Arc<Segment>, KeyRange)>,
     pub bytes_read: u64,
+    /// of `bytes_read`, what was read from the SOURCE level and from the
+    /// base level, with those levels — per-level attribution (D7/R6-10;
+    /// R10-5: a level merge's source is Ln, not L0)
+    pub bytes_read_source: u64,
+    pub source_level: u8,
+    pub bytes_read_base: u64,
+    pub base_level: u8,
     pub bytes_written: u64,
 }
 
@@ -116,41 +110,30 @@ pub struct CompactionExecutor {
     /// Segment registry for reference tracking and file deletion
     registry: Arc<SegmentRegistry>,
 
-    /// Subcompaction planner for splitting large compactions
-    subcompaction_planner: SubcompactionPlanner,
-
-    /// Cumulative bytes read by compaction jobs
-    bytes_read: AtomicU64,
-
-    /// Cumulative bytes written by compaction jobs
-    bytes_written: AtomicU64,
+    /// The INSTALL mutex (§15.1): serializes every producer's install —
+    /// check → burst → sync → version update — across ALL levels. Every
+    /// LEVEL-mutating producer (session installs) runs its version update
+    /// inside this mutex, so the disjointness check runs against a version
+    /// that cannot move under it (no TOCTOU — R7-2). DC-2: the flush seal's
+    /// L0 add runs OUTSIDE (add-only to overlap-tolerant L0; final sets are
+    /// order-independent — INV8's argument is unaffected).
+    install: Mutex<()>,
 }
 
 impl CompactionExecutor {
-    pub fn with_planner(
+    pub fn new(
         version_manager: Arc<VersionManager>,
         base_path: PathBuf,
         manifest: Option<Arc<Mutex<ManifestWriter>>>,
         registry: Arc<SegmentRegistry>,
-        subcompaction_planner: SubcompactionPlanner,
     ) -> Self {
         Self {
             version_manager,
             manifest,
             base_path,
             registry,
-            subcompaction_planner,
-            bytes_read: AtomicU64::new(0),
-            bytes_written: AtomicU64::new(0),
+            install: Mutex::new(()),
         }
-    }
-
-    /// Returns cumulative compaction I/O stats: (bytes_read, bytes_written)
-    pub fn compaction_io(&self) -> (u64, u64) {
-        (
-            self.bytes_read.load(Ordering::Relaxed),
-            self.bytes_written.load(Ordering::Relaxed),
-        )
     }
 
     /// Checks whether all input segments for a job still exist in the
@@ -215,92 +198,18 @@ impl CompactionExecutor {
                     inputs_ok && next_ok
                 }
             },
-            | _ => true,
         }
     }
 
-    /// Executes a compaction job
-    ///
-    /// This is the main entry point for running a compaction.
-    /// It:
-    /// 1. Validates the job is still valid
-    /// 2. Executes the appropriate compaction type
-    /// 3. Updates the version set atomically
-    pub fn execute(&self, job: &CompactionJob) -> Result<CompactionResult, ExecutorError> {
-        // Execute based on job type
-        let result = match job.job_type {
-            | CompactionJobType::TrivialMove => match self.execute_trivial_move(job) {
-                | Ok(v) => v,
-                | Err(e) => return Err(e),
-            },
-            | CompactionJobType::Flush => {
-                // Flushes go through the background flusher in state.rs, not the executor
-                return Err(ExecutorError::FlushNotRouted);
-            },
-            | CompactionJobType::L0Compaction | CompactionJobType::LevelCompaction => {
-                match self.execute_merge_compaction(job) {
-                    | Ok(v) => v,
-                    | Err(e) => return Err(e),
-                }
-            },
-            | CompactionJobType::Manual => match self.execute_merge_compaction(job) {
-                | Ok(v) => v,
-                | Err(e) => return Err(e),
-            },
-        };
-
-        // Validate that the compaction result is still safe to install.
-        // L0 compactions are serialized, so new flushes cannot invalidate
-        // our inputs; we only need to validate level / manual jobs.
-        match job.job_type {
-            | CompactionJobType::L0Compaction => {
-                // L0 jobs are serialized — inputs are guaranteed to still
-                // be present because no other compaction can remove them.
-            },
-            | CompactionJobType::LevelCompaction |
-            CompactionJobType::Manual |
-            CompactionJobType::TrivialMove => {
-                if !self.inputs_still_valid(job) {
-                    return Err(ExecutorError::VersionChanged);
-                }
-            },
-            | _ => {},
-        }
-
-        // Update version set
-        if let Err(e) = self.install_compaction_result(job, &result) {
-            return Err(e);
-        }
-
-        // Record compaction I/O for throughput metrics
-        match job.job_type {
-            | CompactionJobType::L0Compaction |
-            CompactionJobType::LevelCompaction |
-            CompactionJobType::Manual => {
-                self.bytes_read
-                    .fetch_add(result.bytes_read, Ordering::Relaxed);
-                self.bytes_written
-                    .fetch_add(result.bytes_written, Ordering::Relaxed);
-            },
-            | _ => {},
-        }
-
-        // Clean up obsolete segments
-        let (deleted, bytes_freed) = self.registry.cleanup();
-        if deleted > 0 {
-            tracing::info!(
-                job_id = job.id,
-                segments_deleted = deleted,
-                bytes_freed = bytes_freed,
-                "Cleaned up obsolete segments after compaction"
-            );
-        }
-
-        Ok(result)
-    }
-
-    /// Executes a trivial move (just metadata update, no I/O)
-    fn execute_trivial_move(&self, job: &CompactionJob) -> Result<CompactionResult, ExecutorError> {
+    /// Executes the slice step of a TRIVIAL-MOVE session (§13.1): the
+    /// rename loop, no merge, no I/O. Dest dirs are unreferenced shadows
+    /// until the version update; a partial rename is NOT rolled back in
+    /// place — the abandoned dest dirs are shadows the next open's sweep
+    /// quarantines, exactly like a merge abort (one recovery story).
+    pub(crate) fn execute_trivial_move_slice(
+        &self,
+        job: &CompactionJob,
+    ) -> Result<Vec<(Arc<Segment>, KeyRange)>, ExecutorError> {
         if job.input.segments.is_empty() {
             return Err(ExecutorError::NoInputSegments);
         }
@@ -337,222 +246,28 @@ impl CompactionExecutor {
             }
         }
 
-        // For trivial move, output segments are the same as input segments
-        let output_segments = job.input.segments.clone();
-
-        let output_ranges = vec![job.input.key_range.clone()];
-
-        let inputs_to_delete = job.input.segments.iter().map(|s| s.id()).collect();
-
-        Ok(CompactionResult {
-            output_segments,
-            output_ranges,
-            inputs_to_delete,
-            bytes_read: 0,
-            bytes_written: 0,
-        })
-    }
-
-    /// Executes a merge compaction (L0→L1 or Ln→Ln+1)
-    fn execute_merge_compaction(
-        &self,
-        job: &CompactionJob,
-    ) -> Result<CompactionResult, ExecutorError> {
-        if job.input.segments.is_empty() {
-            return Err(ExecutorError::NoInputSegments);
-        }
-
-        // Check if this job should be split into parallel subcompactions
-        if let Some(subjobs) = self.subcompaction_planner.split(job)
-            && subjobs.len() > 1 {
-                return self.execute_subcompactions(job, subjobs);
-            }
-
-        self.execute_single_merge(job)
-    }
-
-    /// Executes a single merge compaction without splitting.
-    fn execute_single_merge(&self, job: &CompactionJob) -> Result<CompactionResult, ExecutorError> {
-        // Collect all input segments
-        let mut all_inputs = job.input.segments.clone();
-        if let Some(ref next_level) = job.next_level_input {
-            all_inputs.extend(next_level.segments.clone());
-        }
-
-        // Create readers and raw iterators for all input segments
-        let readers: Vec<_> = match all_inputs
+        // For trivial move, output segments are the same as input segments,
+        // paired with their input ranges (relocated, not rewritten).
+        let output_ranges: Vec<KeyRange> = job
+            .input
+            .segments
             .iter()
-            .map(|seg| seg.reader())
-            .collect::<Result<Vec<_>, _>>()
-        {
-            | Ok(v) => v,
-            | Err(e) => return Err(ExecutorError::SegmentError(e)),
-        };
-
-        let iterators: Vec<_> = readers
-            .into_iter()
-            .map(|reader| reader.scan_raw(Bound::Unbounded, Bound::Unbounded))            .collect();
-
-        let segment_id = job.allocated_segment_ids[0];
-        let output_dir = self
-            .base_path
-            .join(format!("L{}", job.output.level))
-            .join("segments")
-            .join(segment_id.to_string());
-
-        let compact_output = match compact_raw(iterators, output_dir, segment_id) {
-            | Ok(v) => v,
-            | Err(e) => return Err(ExecutorError::SegmentError(e)),
-        };
-
-        let bytes_read = job.total_input_size();
-        let bytes_written = compact_output.segment.size_in_bytes();
-
-        let output_range =
-            KeyRange::new(compact_output.min_key, compact_output.max_key, segment_id);
-
-        let inputs_to_delete: Vec<u64> = all_inputs.iter().map(|s| s.id()).collect();
-
-        Ok(CompactionResult {
-            output_segments: vec![compact_output.segment],
-            output_ranges: vec![output_range],
-            inputs_to_delete,
-            bytes_read,
-            bytes_written,
-        })
-    }
-
-    /// Executes a set of subcompactions in parallel, then aggregates results.
-    fn execute_subcompactions(
-        &self,
-        job: &CompactionJob,
-        subjobs: Vec<SubcompactionJob>,
-    ) -> Result<CompactionResult, ExecutorError> {
-        let num_subs = subjobs.len();
-        tracing::info!(
-            job_id = job.id,
-            num_subcompactions = num_subs,
-            "Executing subcompactions"
-        );
-
-        // Allocate segment IDs for each subcompaction output.
-        // Sub-0 uses the pre-allocated ID; additional IDs come from the version
-        // manager.
-        let mut segment_ids = vec![job.allocated_segment_ids[0]];
-        for _ in 1..num_subs {
-            segment_ids.push(self.version_manager.next_segment_id());
-        }
-
-        // Run subcompactions in parallel using scoped threads.
-        let results: Vec<Result<SubcompactionResult, ExecutorError>> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = subjobs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, subjob)| {
-                        let segment_id = segment_ids[idx];
-                        scope.spawn(move || self.execute_single_subcompaction(&subjob, segment_id))
-                    })
-                    .collect();
-
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-
-        // Aggregate outputs
-        let mut output_segments = Vec::with_capacity(num_subs);
-        let mut output_ranges = Vec::with_capacity(num_subs);
-        let mut total_bytes_read = 0u64;
-        let mut total_bytes_written = 0u64;
-
-        for result in results {
-            let sub = result?;
-            output_segments.push(sub.segment);
-            output_ranges.push(sub.key_range);
-            total_bytes_read += sub.bytes_read;
-            total_bytes_written += sub.bytes_written;
-        }
-
-        // Inputs to delete are the same as the parent job
-        let mut all_inputs = job.input.segments.clone();
-        if let Some(ref next_level) = job.next_level_input {
-            all_inputs.extend(next_level.segments.clone());
-        }
-        let inputs_to_delete: Vec<u64> = all_inputs.iter().map(|s| s.id()).collect();
-
-        Ok(CompactionResult {
-            output_segments,
-            output_ranges,
-            inputs_to_delete,
-            bytes_read: total_bytes_read,
-            bytes_written: total_bytes_written,
-        })
-    }
-
-    /// Executes a single subcompaction — one key-range partition of a larger
-    /// job.
-    fn execute_single_subcompaction(
-        &self,
-        subjob: &SubcompactionJob,
-        segment_id: u64,
-    ) -> Result<SubcompactionResult, ExecutorError> {
-        // Collect all input segments for this subcompaction
-        let mut all_inputs = subjob.input.segments.clone();
-        if let Some(ref next_level) = subjob.next_level_input {
-            all_inputs.extend(next_level.segments.clone());
-        }
-
-        // Create bounded readers — each subcompaction only reads keys in its range
-        let readers: Vec<_> = match all_inputs
-            .iter()
-            .map(|seg| seg.reader())
-            .collect::<Result<Vec<_>, _>>()
-        {
-            | Ok(v) => v,
-            | Err(e) => return Err(ExecutorError::SegmentError(e)),
-        };
-
-        let start_bound = Bound::Included(subjob.key_range.start.as_slice());
-        let end_bound = if subjob.is_last {
-            // the parent range's upper edge key belongs to the last subjob —
-            // an unconditional Excluded here dropped every split merge's top
-            // key while its inputs were consumed
-            Bound::Included(subjob.key_range.end.as_slice())
-        } else {
-            Bound::Excluded(subjob.key_range.end.as_slice())
-        };
-
-        let iterators: Vec<_> = readers
-            .into_iter()
-            .map(|reader| reader.scan_raw(start_bound, end_bound))
+            .map(|segment| {
+                KeyRange::new(
+                    job.input.key_range.start.clone(),
+                    job.input.key_range.end.clone(),
+                    segment.id(),
+                )
+            })
             .collect();
-
-        let output_dir = self
-            .base_path
-            .join(format!("L{}", subjob.output.level))
-            .join("segments")
-            .join(segment_id.to_string());
-
-        let compact_output = match compact_raw(iterators, output_dir, segment_id) {
-            | Ok(v) => v,
-            | Err(e) => return Err(ExecutorError::SegmentError(e)),
-        };
-
-        let bytes_read = subjob.input.total_size +
-            subjob
-                .next_level_input
-                .as_ref()
-                .map(|i| i.total_size)
-                .unwrap_or(0);
-        let bytes_written = compact_output.segment.size_in_bytes();
-
-        let key_range = KeyRange::new(compact_output.min_key, compact_output.max_key, segment_id);
-
-        Ok(SubcompactionResult {
-            segment: compact_output.segment,
-            key_range,
-            bytes_read,
-            bytes_written,
-        })
+        let outputs = job
+            .input
+            .segments
+            .iter()
+            .cloned()
+            .zip(output_ranges.into_iter())
+            .collect();
+        Ok(outputs)
     }
 
     /// Executes one range-bounded slice of a session WITHOUT installing:
@@ -565,76 +280,71 @@ impl CompactionExecutor {
     /// The engine commits all slices' outputs in one
     /// `install_compaction_result` when the last slice lands
     /// (design §3.3: all-or-nothing session commit).
+    ///
+    /// `allocated` is the slice's recorder: the pre-allocated first id is
+    /// recorded at entry (R6-3 — the first dir is created before the merge
+    /// loop and never passes the chop closure) and every chop roll records
+    /// at allocation (§13's one timing rule). `cancel` is polled before each
+    /// roll creation; a cancelled slice stops with `Cancelled` (R7-7).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_slice(
         &self,
-        l0_segments: &[Arc<crate::segment::Segment>],
-        l1_segments: &[Arc<crate::segment::Segment>],
+        // the SOURCE-level segments (L0 for an L0 session, Ln for a level
+        // merge — R10-5: reads book at the level they were read FROM)
+        source_segments: &[Arc<crate::segment::Segment>],
+        source_level: u8,
+        base_segments: &[Arc<crate::segment::Segment>],
+        base_level: u8,
         output_level: u8,
         start: &[u8],
         end: &[u8],
         is_last: bool,
         segment_id: u64,
         output_target_size: u64,
+        allocated: &crate::compaction::recorder::RollRecorder,
+        cancel: &crate::compaction::recorder::CancelFlag,
     ) -> Result<SliceOutputs, ExecutorError> {
         let range = crate::levels::KeyRange::new(start.to_vec(), end.to_vec(), segment_id);
-        // construct directly: the slice range bounds the merge; total_size
-        // feeds the slice's bytes_read accounting — whole-segment size, same
-        // basis the plain path reports for a full compaction.
-        let input = CompactionInput {
-            level: 0,
-            segments: l0_segments.to_vec(),
-            key_range: range.clone(),
-            total_size: l0_segments.iter().map(|s| s.size_in_bytes()).sum(),
-        };
-        let next = CompactionInput {
-            level: output_level,
-            segments: l1_segments.to_vec(),
-            key_range: range.clone(),
-            total_size: l1_segments.iter().map(|s| s.size_in_bytes()).sum(),
-        };
-        let subjob = SubcompactionJob {
-            parent_id: 0,
-            index: 0,
-            is_last,
-            key_range: range,
-            input,
-            next_level_input: Some(next),
-            output: CompactionOutput::new(output_level, output_target_size),
-        };
-        let mut all_inputs = subjob.input.segments.clone();
-        if let Some(ref next_level) = subjob.next_level_input {
-            all_inputs.extend(next_level.segments.clone());
-        }
 
         // Bounded readers — the slice only reads keys in its range
-        let readers: Vec<_> = match all_inputs
+        let readers: Vec<_> = match source_segments
             .iter()
+            .chain(base_segments.iter())
             .map(|seg| seg.reader())
             .collect::<Result<Vec<_>, _>>()
         {
             | Ok(v) => v,
             | Err(e) => return Err(ExecutorError::SegmentError(e)),
         };
-        let start_bound = Bound::Included(subjob.key_range.start.as_slice());
+        let start_bound = Bound::Included(range.start.as_slice());
         let end_bound = if is_last {
             // the hull's upper edge key belongs to the last slice
             // (partition_hull: [cursor, hi] inclusive)
-            Bound::Included(subjob.key_range.end.as_slice())
+            Bound::Included(range.end.as_slice())
         } else {
-            Bound::Excluded(subjob.key_range.end.as_slice())
+            Bound::Excluded(range.end.as_slice())
         };
         let iterators: Vec<_> = readers
             .into_iter()
             .map(|reader| reader.scan_raw(start_bound, end_bound))
             .collect();
 
-        let bytes_read = subjob.input.total_size +
-            subjob
-                .next_level_input
-                .as_ref()
-                .map(|i| i.total_size)
-                .unwrap_or(0);
+        // R2-1 fix (§17.1): per-slice read booking = the slice's ACTUAL
+        // range bytes from the input fence tables — key side block-granular,
+        // value side from the back-pointer block spans, BOTH sides counted
+        // (same basis as bytes_written). The historical whole-input-set
+        // total overbooked k-slice sessions k×.
+        let mut bytes_read_source: u64 = 0;
+        for seg in source_segments {
+            let (k, v) = crate::fence::fence_for(seg).range_bytes(start, end);
+            bytes_read_source += k + v;
+        }
+        let mut bytes_read_base: u64 = 0;
+        for seg in base_segments {
+            let (k, v) = crate::fence::fence_for(seg).range_bytes(start, end);
+            bytes_read_base += k + v;
+        }
+        let bytes_read = bytes_read_source + bytes_read_base;
         // 0 target = no chopping (single whole-range output, legacy shape)
         let chop = if output_target_size == 0 {
             u64::MAX
@@ -646,15 +356,20 @@ impl CompactionExecutor {
             iterators,
             &|id| {
                 base_path
-                    .join(format!("L{}", subjob.output.level))
+                    .join(format!("L{}", output_level))
                     .join("segments")
                     .join(id.to_string())
             },
             || self.version_manager.next_segment_id(),
             segment_id,
             chop,
+            Some(allocated),
+            Some(cancel),
         )
-        .map_err(ExecutorError::SegmentError)?;
+        .map_err(|e| match e {
+            | SegmentError::Cancelled => ExecutorError::Cancelled,
+            | other => ExecutorError::SegmentError(other),
+        })?;
 
         let bytes_written: u64 = outputs.iter().map(|o| o.segment.size_in_bytes()).sum();
         let outs = outputs
@@ -667,6 +382,10 @@ impl CompactionExecutor {
         Ok(SliceOutputs {
             outputs: outs,
             bytes_read,
+            bytes_read_source,
+            source_level,
+            bytes_read_base,
+            base_level,
             bytes_written,
         })
     }
@@ -678,6 +397,8 @@ impl CompactionExecutor {
         job: &CompactionJob,
         outputs: &[(Arc<Segment>, KeyRange)],
         bytes_read: u64,
+        bytes_read_source: u64,
+        bytes_read_base: u64,
         bytes_written: u64,
     ) -> Result<(), ExecutorError> {
         let result = CompactionResult {
@@ -697,137 +418,178 @@ impl CompactionExecutor {
                 .map(|s| s.id())
                 .collect(),
             bytes_read,
+            bytes_read_source,
+            bytes_read_base,
             bytes_written,
         };
         self.install_compaction_result(job, &result)
     }
 
-    /// Installs compaction result into the version set
+    /// Installs compaction result into the version set — the ONE install
+    /// funnel (U5, §15): under the INSTALL mutex, in order
+    ///
+    /// 1. empty-output parity (§15.4): degenerate `["",""]` outputs are
+    ///    never installed;
+    /// 2. validity (§15.5): every install runs `inputs_still_valid`;
+    /// 3. disjointness (§15.1/INV8): outputs pairwise disjoint AND disjoint
+    ///    from the target level's surviving ranges — checked PRE-append
+    ///    against a version that cannot move;
+    /// 4. manifest burst (§15.3): removes + adds via `commit_burst` (removes
+    ///    fail the install exactly like adds — R1-9), one sync, truncating
+    ///    containment on failure;
+    /// 5. one atomic version update.
+    ///
+    /// Any failure before the version update is `Err` — the caller's abort
+    /// path marks outputs and releases inputs; the manifest is untouched
+    /// (burst containment) or holds a complete synced burst only.
     fn install_compaction_result(
         &self,
         job: &CompactionJob,
         result: &CompactionResult,
     ) -> Result<(), ExecutorError> {
-        // Log to manifest BEFORE updating version (write-ahead). The whole
-        // burst must land: any append error aborts the install BEFORE the
-        // version moves, and the burst is fsynced before the version update
-        // — otherwise a crash could durably hold a prefix (inputs removed,
-        // outputs never installed) and replay would amputate the compaction.
-        let install_failed = std::sync::atomic::AtomicBool::new(false);
-        if let Some(ref manifest_writer) = self.manifest {
-            // Log removals
-            match job.job_type {
-                | CompactionJobType::L0Compaction => {
-                    // Remove L0 inputs
-                    for segment_id in job.input.segments.iter().map(|s| s.id()) {
-                        let edit = VersionEdit::RemoveL0Segment { segment_id };
-                        if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                            tracing::error!(error = ?e, "Failed to log RemoveL0Segment to manifest");
-                        }
-                    }
-                    // Remove L1 inputs (if any overlap)
-                    if let Some(ref next) = job.next_level_input {
-                        for segment_id in next.segments.iter().map(|s| s.id()) {
-                            let edit = VersionEdit::RemoveSegment {
-                                level: next.level,
-                                segment_id,
-                            };
-                            if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                                tracing::error!(error = ?e, "Failed to log RemoveSegment to manifest");
-                            }
-                        }
-                    }
-                },
-                | CompactionJobType::LevelCompaction | CompactionJobType::TrivialMove => {
-                    // Remove from source level
-                    for segment_id in job.input.segments.iter().map(|s| s.id()) {
-                        let edit = VersionEdit::RemoveSegment {
-                            level: job.input.level,
-                            segment_id,
-                        };
-                        if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                            tracing::error!(error = ?e, "Failed to log RemoveSegment to manifest");
-                        }
-                    }
+        let _install = self.install.lock();
 
-                    // Also remove from next level if present
-                    if let Some(ref next_input) = job.next_level_input {
-                        for segment_id in next_input.segments.iter().map(|s| s.id()) {
-                            let edit = VersionEdit::RemoveSegment {
-                                level: next_input.level,
-                                segment_id,
-                            };
-                            if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                                tracing::error!(error = ?e, "Failed to log RemoveSegment to manifest");
-                            }
-                        }
-                    }
-                },
-                | _ => {},
-            }
+        // R9-17: the funnel registers/deletes at L{n}/segments (or segments/
+        // for level 0) — a level-0-targeting session would write one path and
+        // register another. No producer emits it; make it loud if one ever
+        // appears.
+        debug_assert!(
+            job.output.level >= 1 || result.output_segments.is_empty(),
+            "install funnel: level-0 session outputs would split the path scheme"
+        );
 
-            // Log additions
-            if job.output.level == 0 {
-                // Add to L0
-                for (segment, range) in result
-                    .output_segments
-                    .iter()
-                    .zip(result.output_ranges.iter())
-                {
-                    let edit = VersionEdit::AddL0Segment {
-                        segment_id: segment.id(),
-                        key_range: (range.start.to_vec(), range.end.to_vec()),
-                        size: segment.size_in_bytes(),
-                    };
-                    if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                        tracing::error!(error = ?e, "Failed to log AddL0Segment to manifest");
-                        install_failed.store(true, std::sync::atomic::Ordering::Release);
+        // §15.4: empty-output parity for every producer — the degenerate
+        // ["",""] range (empty or all-tombstone output) installs nowhere.
+        let outputs: Vec<(&Arc<Segment>, &KeyRange)> = result
+            .output_segments
+            .iter()
+            .zip(result.output_ranges.iter())
+            .filter(|(_, r)| !(r.start.is_empty() && r.end.is_empty()))
+            .collect();
+
+        // §15.5: no stale-snapshot install for ANY job type.
+        if !self.inputs_still_valid(job) {
+            return Err(ExecutorError::VersionChanged);
+        }
+
+        // §15.1: disjointness pre-append (INV8). L0 is overlap-tolerant by
+        // design; every leveled target is checked.
+        if job.output.level >= 1 {
+            let version = self.version_manager.current();
+            let out_level_idx = job.output.level as usize - 1;
+            let survivors: Vec<&KeyRange> = version
+                .levels
+                .get(out_level_idx)
+                .map(|l| {
+                    l.key_ranges
+                        .iter()
+                        .filter(|r| !result.inputs_to_delete.contains(&r.segment_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (i, (_s, r)) in outputs.iter().enumerate() {
+                for survivor in &survivors {
+                    if r.overlaps(survivor) {
+                        tracing::error!(
+                            output_level = job.output.level,
+                            output_segment = r.segment_id,
+                            survivor_segment = survivor.segment_id,
+                            "INSTALL REJECTED: output overlaps a surviving range"
+                        );
+                        return Err(ExecutorError::OverlapRejected);
                     }
                 }
-            } else {
-                // Add to Ln
-                for (segment, range) in result
-                    .output_segments
-                    .iter()
-                    .zip(result.output_ranges.iter())
-                {
-                    let edit = VersionEdit::AddSegment {
-                        level: job.output.level,
-                        segment_id: segment.id(),
-                        key_range: (range.start.to_vec(), range.end.to_vec()),
-                        size: segment.size_in_bytes(),
-                    };
-                    if let Err(e) = manifest_writer.lock().append_edit(&edit) {
-                        tracing::error!(error = ?e, "Failed to log AddSegment to manifest");
-                        install_failed.store(true, std::sync::atomic::Ordering::Release);
+                for (_s2, r2) in outputs.iter().skip(i + 1) {
+                    if r.overlaps(r2) {
+                        tracing::error!(
+                            output_level = job.output.level,
+                            a = r.segment_id,
+                            b = r2.segment_id,
+                            "INSTALL REJECTED: outputs overlap each other"
+                        );
+                        return Err(ExecutorError::OverlapRejected);
                     }
                 }
-            }
-
-            // Fsync the commit point: the whole burst (removes then adds)
-            // becomes durable atomically-ish; replay can never observe a
-            // prefix that removes inputs without installing outputs
-            // (design M0/§3.3: durability before the version moves).
-            if install_failed.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(ExecutorError::IoError(std::io::Error::other(
-                    "manifest append failed; compaction install aborted before version update",
-                )));
-            }
-            if let Err(e) = manifest_writer.lock().sync() {
-                return Err(ExecutorError::Manifest(e));
             }
         }
 
+        // Build the burst: removes for every input, then adds for every
+        // (non-degenerate) output. Both arms fail the install (R1-9).
+        let mut edits: Vec<VersionEdit> = Vec::new();
+        match job.job_type {
+            | CompactionJobType::L0Compaction => {
+                for segment_id in job.input.segments.iter().map(|s| s.id()) {
+                    edits.push(VersionEdit::RemoveL0Segment { segment_id });
+                }
+                if let Some(ref next) = job.next_level_input {
+                    for segment_id in next.segments.iter().map(|s| s.id()) {
+                        edits.push(VersionEdit::RemoveSegment {
+                            level: next.level,
+                            segment_id,
+                        });
+                    }
+                }
+            },
+            | CompactionJobType::LevelCompaction | CompactionJobType::TrivialMove => {
+                for segment_id in job.input.segments.iter().map(|s| s.id()) {
+                    edits.push(VersionEdit::RemoveSegment {
+                        level: job.input.level,
+                        segment_id,
+                    });
+                }
+                if let Some(ref next_input) = job.next_level_input {
+                    for segment_id in next_input.segments.iter().map(|s| s.id()) {
+                        edits.push(VersionEdit::RemoveSegment {
+                            level: next_input.level,
+                            segment_id,
+                        });
+                    }
+                }
+            },
+        }
+        for (segment, range) in outputs.iter() {
+            if job.output.level == 0 {
+                edits.push(VersionEdit::AddL0Segment {
+                    segment_id: segment.id(),
+                    key_range: (range.start.to_vec(), range.end.to_vec()),
+                    size: segment.size_in_bytes(),
+                });
+            } else {
+                edits.push(VersionEdit::AddSegment {
+                    level: job.output.level,
+                    segment_id: segment.id(),
+                    key_range: (range.start.to_vec(), range.end.to_vec()),
+                    size: segment.size_in_bytes(),
+                });
+            }
+        }
+
+        // The burst: appends + ONE sync under one lock, truncating
+        // containment on failure (R3-2/R7-1).
+        if let Some(ref manifest_writer) = self.manifest {
+            manifest_writer
+                .lock()
+                .commit_burst(&edits)
+                .map_err(ExecutorError::Manifest)?;
+        }
+
+        // The version moved only after the burst is durable.
+        let outputs_to_install: Vec<(&Arc<Segment>, &KeyRange)> = outputs;
         self.version_manager.update(|version| {
             // Remove input segments
             match job.job_type {
                 | CompactionJobType::L0Compaction => {
-                    // Remove L0 inputs
                     let l0_ids: std::collections::HashSet<u64> =
                         job.input.segments.iter().map(|s| s.id()).collect();
                     version.l0.retain(|s| !l0_ids.contains(&s.id()));
+                    // R9-5: the parallel ranges array must lose the same
+                    // entries — stale ranges shielded consumed inputs from
+                    // every later orphan sweep (a permanent cross-restart
+                    // disk ratchet).
+                    version
+                        .l0_key_ranges
+                        .retain(|r| !l0_ids.contains(&r.segment_id));
 
-                    // Remove L1 inputs (if any overlap)
                     if let Some(ref next) = job.next_level_input {
                         let l1_idx = next.level as usize - 1;
                         if l1_idx < version.levels.len() {
@@ -838,15 +600,12 @@ impl CompactionExecutor {
                     }
                 },
                 | CompactionJobType::LevelCompaction | CompactionJobType::TrivialMove => {
-                    // Remove from source level
                     let level_idx = job.input.level as usize - 1;
                     if level_idx < version.levels.len() {
                         for seg in &job.input.segments {
                             version.levels[level_idx].remove_segment(seg.id());
                         }
                     }
-
-                    // Also remove from next level if present
                     if let Some(ref next_input) = job.next_level_input {
                         let next_level_idx = next_input.level as usize - 1;
                         if next_level_idx < version.levels.len() {
@@ -856,53 +615,47 @@ impl CompactionExecutor {
                         }
                     }
                 },
-                | _ => {},
             }
 
             // Add output segments to target level
             if job.output.level == 0 {
-                // Add to L0 with key ranges
-                for (segment, range) in result
-                    .output_segments
-                    .iter()
-                    .zip(result.output_ranges.iter())
-                {
-                    version.add_to_l0(segment.clone(), range.clone());
+                for (segment, range) in outputs_to_install.iter() {
+                    version.add_to_l0((*segment).clone(), (*range).clone());
                 }
             } else {
-                // Add to Ln
                 let output_level_idx = job.output.level as usize - 1;
                 if output_level_idx < version.levels.len() {
-                    for (segment, range) in result
-                        .output_segments
-                        .iter()
-                        .zip(result.output_ranges.iter())
-                    {
+                    for (segment, range) in outputs_to_install.iter() {
                         version.levels[output_level_idx]
-                            .add_segment(segment.clone(), range.clone());
+                            .add_segment((*segment).clone(), (*range).clone());
                     }
                 }
             }
         });
 
-        // Engine-level I/O accounting, keyed by this job's levels. Both the
-        // plain execute path and session installs funnel through here, so
-        // this is the one place every installed compaction is counted.
-        crate::stats::record_compaction(
-            job.input.level,
-            job.output.level,
-            result.bytes_read,
-            result.bytes_written,
-        );
-
+        // Engine-level I/O accounting — the SINGLE funnel (D7/D7b/R6-10):
+        // reads attributed to the level they were read FROM (L0 side and
+        // base-level side separately), writes to the output level. The
+        // per-level table is reconstructible from these three calls.
+        // R10-5: reads book at the level they were read FROM — the split's
+        // own levels, not a hardcoded L0.
+        let source_read_level = job.input.level;
+        let base_read_level = job
+            .next_level_input
+            .as_ref()
+            .map(|n| n.level)
+            .unwrap_or(job.input.level);
+        debug_assert_eq!(source_read_level, job.input.level);
+        let _ = source_read_level;
+        crate::stats::record_compaction(job.input.level, job.output.level, result.bytes_read_source, 0);
+        crate::stats::record_compaction(base_read_level, job.output.level, result.bytes_read_base, 0);
+        crate::stats::record_compaction(job.input.level, job.output.level, 0, result.bytes_written);
 
         // Mark input segments for deletion (merge compactions only)
         // Trivial moves reuse the same segments in a different level,
         // so they must NOT be marked for deletion.
         match job.job_type {
-            | CompactionJobType::L0Compaction |
-            CompactionJobType::LevelCompaction |
-            CompactionJobType::Manual => {
+            | CompactionJobType::L0Compaction | CompactionJobType::LevelCompaction => {
                 for id in &result.inputs_to_delete {
                     self.registry.mark_for_deletion(*id);
                 }
@@ -917,7 +670,6 @@ impl CompactionExecutor {
         match job.job_type {
             | CompactionJobType::L0Compaction |
             CompactionJobType::LevelCompaction |
-            CompactionJobType::Manual |
             CompactionJobType::TrivialMove => {
                 for segment in &result.output_segments {
                     let path = if job.output.level == 0 {
@@ -933,7 +685,6 @@ impl CompactionExecutor {
                     self.registry.register(segment.clone(), path);
                 }
             },
-            | _ => {},
         }
 
         Ok(())
@@ -942,23 +693,14 @@ impl CompactionExecutor {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use bytes::Bytes;
     use tempfile::TempDir;
 
-    use super::*;
     use crate::{
         compact::flush_memtable,
-        compaction::{
-            job::{
-                CompactionInput,
-                CompactionOutput,
-            },
-            subcompaction::SubcompactionConfig,
-        },
-        hlc::{
-            HLC,
-            HybridLogicalClock,
-        },
+        compaction::job::CompactionOutput,
+        hlc::HybridLogicalClock,
         keypair::{
             DEFAULT_NS,
             KeyBytes,
@@ -970,23 +712,17 @@ mod tests {
 
     #[test]
     fn test_trivial_move_no_inputs() {
-        use crate::compaction::job::{
-            CompactionInput,
-            CompactionOutput,
-        };
-
         let temp_dir = TempDir::new().unwrap();
         let vm = Arc::new(VersionManager::new(7));
         let registry = Arc::new(SegmentRegistry::new(temp_dir.path().to_path_buf()));
-        let executor = CompactionExecutor::with_planner(
+        let executor = CompactionExecutor::new(
             vm,
             temp_dir.path().to_path_buf(),
             None,
             registry,
-            SubcompactionPlanner::new(),
         );
 
-        let input = CompactionInput {
+        let input = crate::compaction::job::CompactionInput {
             level: 1,
             segments: vec![], // Empty
             key_range: KeyRange::new(vec![], vec![], 0),
@@ -1004,78 +740,64 @@ mod tests {
             vec![],
         );
 
-        let result = executor.execute_trivial_move(&job);
+        let result = executor.execute_trivial_move_slice(&job);
         assert!(result.is_err());
         if let Err(e) = result {
             assert!(matches!(e, ExecutorError::NoInputSegments));
         }
     }
 
+    /// A real L0→L1 merge flows through `execute_slice` — the ONE merge
+    /// implementation (U2; the plain `execute` path is deleted) — and its
+    /// install moves the version: inputs leave L0, the (chopped) output
+    /// lands in L1, and GC deletes the inputs once refs drop.
     #[test]
-    fn test_merge_compaction_deletes_input_files() {
+    fn slice_merge_deletes_input_files() {
         let temp_dir = TempDir::new().unwrap();
         let base_path = temp_dir.path().to_path_buf();
+        use crate::hlc::HLC;
         let clock = HybridLogicalClock::new();
 
-        // Create two L0 segments by flushing memtables
-        let l0_path = base_path.join("segments");
+        let mk = |id: u64, from: usize, to: usize| {
+            let memtable = Arc::new(Memtable::new(id, 1024 * 1024));
+            for i in from..to {
+                let key = KeyBytes::new(
+                    DEFAULT_NS,
+                    Bytes::from(format!("key_{:02}", i)),
+                    clock.time(),
+                );
+                let val = ValueBytes::new(DEFAULT_NS, Bytes::from(format!("value_{:02}", i)));
+                memtable.put(key, val).unwrap();
+            }
+            memtable.freeze();
+            let path = base_path.join("segments").join(id.to_string());
+            flush_memtable(memtable, path, id).unwrap()
+        };
+        let (segment1, lo1, hi1) = mk(1, 0, 10);
+        let (segment2, _lo2, hi2) = mk(3, 10, 20);
 
-        // Segment 1: keys "a" through "j"
-        let memtable1 = Arc::new(Memtable::new(1, 1024 * 1024));
-        for i in 0..10 {
-            let key = KeyBytes::new(
-                DEFAULT_NS,
-                Bytes::from(format!("key_{:02}", i)),
-                clock.time(),
-            );
-            let val = ValueBytes::new(DEFAULT_NS, Bytes::from(format!("value_{:02}", i)));
-            memtable1.put(key, val).unwrap();
-        }
-        memtable1.freeze();
-        let seg1_path = l0_path.join("1");
-        let (segment1, min_key1, max_key1) =
-            flush_memtable(memtable1, seg1_path.clone(), 1).unwrap();
-
-        // Segment 2: keys "k" through "t"
-        let memtable2 = Arc::new(Memtable::new(2, 1024 * 1024));
-        for i in 10..20 {
-            let key = KeyBytes::new(
-                DEFAULT_NS,
-                Bytes::from(format!("key_{:02}", i)),
-                clock.time(),
-            );
-            let val = ValueBytes::new(DEFAULT_NS, Bytes::from(format!("value_{:02}", i)));
-            memtable2.put(key, val).unwrap();
-        }
-        memtable2.freeze();
-        let seg2_path = l0_path.join("3");
-        let (segment2, min_key2, max_key2) =
-            flush_memtable(memtable2, seg2_path.clone(), 3).unwrap();
-
-        // Set up version manager with the L0 segments
         let version_manager = Arc::new(VersionManager::new(7));
-        let key_range1 = KeyRange::new(min_key1, max_key1, segment1.id());
-        let key_range2 = KeyRange::new(min_key2, max_key2, segment2.id());
         version_manager.update(|version| {
-            version.add_to_l0(segment1.clone(), key_range1.clone());
-            version.add_to_l0(segment2.clone(), key_range2.clone());
+            version.add_to_l0(
+                Arc::clone(&segment1),
+                KeyRange::new(lo1.clone(), hi1.clone(), segment1.id()),
+            );
+            version.add_to_l0(
+                Arc::clone(&segment2),
+                KeyRange::new(lo1.clone(), hi2.clone(), segment2.id()),
+            );
         });
 
-        // Create registry and register both segments
         let registry = Arc::new(SegmentRegistry::new(base_path.clone()));
-        registry.register(segment1.clone(), seg1_path.clone());
-        registry.register(segment2.clone(), seg2_path.clone());
+        registry.register(Arc::clone(&segment1), base_path.join("segments").join("1"));
+        registry.register(Arc::clone(&segment2), base_path.join("segments").join("3"));
 
-        // Extract IDs and sizes before moving segments into job
         let seg1_id = segment1.id();
-        let _seg2_id = segment2.id();
         let total_size = segment1.size_in_bytes() + segment2.size_in_bytes();
-
-        // Build compaction input (this moves the Arcs)
-        let input = CompactionInput {
+        let input = crate::compaction::job::CompactionInput {
             level: 0,
-            segments: vec![segment1, segment2],
-            key_range: KeyRange::new(key_range1.start.clone(), key_range2.end.clone(), seg1_id),
+            segments: vec![Arc::clone(&segment1), Arc::clone(&segment2)],
+            key_range: KeyRange::new(lo1.clone(), hi2.clone(), seg1_id),
             total_size,
         };
 
@@ -1086,59 +808,153 @@ mod tests {
             input,
             None,
             output,
-            vec![5], // Pre-allocated output segment ID
+            vec![5],
         );
 
-        // Create executor with a planner that won't split (high threshold)
-        let executor = CompactionExecutor::with_planner(
+        let executor = CompactionExecutor::new(
             Arc::clone(&version_manager),
             base_path.clone(),
             None,
             Arc::clone(&registry),
-            crate::compaction::SubcompactionPlanner::with_config(SubcompactionConfig {
-                min_size_for_split: u64::MAX,
-                ..Default::default()
-            }),
         );
 
-        let result = executor.execute(&job).unwrap();
+        let recorder = crate::compaction::recorder::RollRecorder::new();
+        let cancel = crate::compaction::recorder::new_cancel();
+        let result = executor
+            .execute_slice(
+                &job.input.segments.clone(),
+                0,
+                &[],
+                1,
+                1,
+                &lo1,
+                &hi2,
+                true,
+                5,
+                64 * 1024 * 1024,
+                &recorder,
+                &cancel,
+            )
+            .unwrap();
 
-        // Verify output segment was created
-        assert_eq!(result.output_segments.len(), 1);
-        let output_segment = &result.output_segments[0];
-        assert_eq!(output_segment.id(), 5);
+        assert!(!result.outputs.is_empty());
+        let outputs = result.outputs.clone();
+        executor
+            .install_session_outputs(&job, &outputs, result.bytes_read, result.bytes_read_source, result.bytes_read_base, result.bytes_written)
+            .unwrap();
 
-        // Verify output directory exists
+        // output directory exists at L1
         let output_path = base_path.join("L1").join("segments").join("5");
+        assert!(output_path.exists(), "output segment directory should exist");
+
+        // version moved: L0 empty, L1 has the output
+        let version = version_manager.current();
+        assert_eq!(version.l0.len(), 0);
         assert!(
-            output_path.exists(),
-            "output segment directory should exist"
+            version.levels[0]
+                .segments
+                .iter()
+                .any(|s| s.id() == 5)
         );
 
-        // Drop the job (which holds input segment Arcs) so registry can clean up
+        // inputs marked; once refs drop, GC deletes them
         drop(job);
-
-        // Run cleanup again now that all external references are dropped
+        drop(segment1);
+        drop(segment2);
         let (deleted, _bytes_freed) = registry.cleanup();
         assert_eq!(deleted, 2, "both input segments should be deleted");
-
-        // Verify input directories were deleted
-        assert!(
-            !seg1_path.exists(),
-            "input segment 1 directory should be deleted"
-        );
-        assert!(
-            !seg2_path.exists(),
-            "input segment 2 directory should be deleted"
-        );
-
-        // Verify registry state
-        assert_eq!(registry.live_count(), 1); // Only output segment
+        assert!(!base_path.join("segments").join("1").exists());
+        assert!(!base_path.join("segments").join("3").exists());
+        assert_eq!(registry.live_count(), 1);
         assert_eq!(registry.pending_deletion_count(), 0);
+    }
 
-        // Verify version set was updated
-        let version = version_manager.current();
-        assert_eq!(version.l0.len(), 0); // L0 should be empty
-        assert!(version.levels[0].segments.iter().any(|s| s.id() == 5)); // L1 should have output
+    /// §21 Invariant P: every session output except ONE tail per slice
+    /// meets the chop target. Sub-target outputs are slice tails, full
+    /// stop — the M10 tiny-output explosion (median 12 KB L7 segments) is
+    /// unconstructible through the merge path.
+    #[test]
+    fn packing_invariant_all_but_tail_meet_chop_target() {
+        let temp_dir = TempDir::new().unwrap();
+        let base_path = temp_dir.path().to_path_buf();
+        let vm = Arc::new(VersionManager::new(7));
+        let registry = Arc::new(SegmentRegistry::new(base_path.clone()));
+        let executor = CompactionExecutor::new(
+            Arc::clone(&vm),
+            base_path.clone(),
+            None,
+            Arc::clone(&registry),
+        );
+
+        // ~3 chop-targets of payload spread over several L0 segments
+        let chop: u64 = 256 * 1024;
+        let mut segments = Vec::new();
+        let mut lo = None;
+        let mut hi = None;
+        for seg_i in 0..6u64 {
+            let memtable = Arc::new(Memtable::new(seg_i + 1, u64::MAX));
+            for i in 0..4000u64 {
+                let user = format!("s{seg_i}user{:017}", i);
+                let key = KeyBytes::new(
+                    DEFAULT_NS,
+                    Bytes::from(user),
+                    1_000_000u128 + seg_i as u128 * 100_000 + i as u128,
+                );
+                let val = ValueBytes::new(DEFAULT_NS, Bytes::from(vec![7u8; 100]));
+                memtable.put(key, val).unwrap();
+            }
+            memtable.freeze();
+            let (seg, l, h) = flush_memtable(
+                memtable,
+                base_path.join("segments").join(format!("{}", seg_i + 1)),
+                seg_i + 1,
+            )
+            .unwrap();
+            if lo.is_none() {
+                lo = Some(l.clone());
+            }
+            hi = Some(h);
+            segments.push(seg);
+        }
+        let lo = lo.unwrap();
+        let hi = hi.unwrap();
+
+        let recorder = crate::compaction::recorder::RollRecorder::new();
+        let cancel = crate::compaction::recorder::new_cancel();
+        let result = executor
+            .execute_slice(
+                &segments,
+                0,
+                &[],
+                1,
+                1,
+                &lo,
+                &hi,
+                true,
+                900,
+                chop,
+                &recorder,
+                &cancel,
+            )
+            .unwrap();
+
+        assert!(
+            result.outputs.len() >= 2,
+            "fixture must produce multiple chops (got {})",
+            result.outputs.len()
+        );
+        // file size ≈ payload + index/metadata overhead; every roll except
+        // the last closed at >= chop payload bytes
+        for (i, (seg, _r)) in result.outputs.iter().enumerate() {
+            let is_tail = i == result.outputs.len() - 1;
+            if !is_tail {
+                assert!(
+                    seg.size_in_bytes() >= chop * 9 / 10,
+                    "non-tail output {} below the chop target: {} bytes",
+                    i,
+                    seg.size_in_bytes()
+                );
+            }
+        }
     }
 }

@@ -85,6 +85,7 @@ bench_pub_mod!(compact);
 
 bench_pub_mod!(compaction);
 pub mod errs;
+mod fence;
 mod hash;
 pub mod hlc;
 mod index;
@@ -149,6 +150,41 @@ pub use wal::{
     WalMetricsSnapshot,
     WalSyncMode,
 };
+
+/// Test/diagnostic census of the on-disk manifest: `(l0_ids, l0_ranges,
+/// level_ids)`. Hidden from docs; used by shutdown-census and recovery
+/// integration tests.
+#[doc(hidden)]
+pub fn manifest_census(
+    path: &std::path::Path,
+) -> Result<
+    (
+        std::collections::BTreeSet<u64>,
+        Vec<(Vec<u8>, Vec<u8>)>,
+        Vec<(u8, Vec<u64>)>,
+    ),
+    CesiumError,
+> {
+    let recovered =
+        manifest_reader::ManifestReader::recover_with_quality(path, state::DEFAULT_NUM_LEVELS)
+            .map_err(|e| CesiumError::ManifestError(e))?;
+    let mut l0_ids = std::collections::BTreeSet::new();
+    let mut l0_ranges = Vec::new();
+    let mut level_ids: Vec<(u8, Vec<u64>)> = Vec::new();
+    if let Some(vs) = recovered.version_set {
+        for r in &vs.l0_key_ranges {
+            l0_ids.insert(r.segment_id);
+            l0_ranges.push((r.start.clone(), r.end.clone()));
+        }
+        for level in &vs.levels {
+            let ids: Vec<u64> = level.key_ranges.iter().map(|r| r.segment_id).collect();
+            if !ids.is_empty() {
+                level_ids.push((level.level_num, ids));
+            }
+        }
+    }
+    Ok((l0_ids, l0_ranges, level_ids))
+}
 
 /// The core CesiumDB API. Use this to create or open a database, and perform
 /// point lookups and batch operations.
@@ -326,8 +362,12 @@ impl Db {
     /// - Optimizing read performance
     /// - Forcing cleanup of old versions
     pub fn compact(&self) -> Result<(), CesiumError> {
-        let guard = self.inner.state.lock();
-        guard.compact();
+        // R11-3: clone the manager out — the state mutex (which every
+        // writer takes) must never be held across a manual compaction pass.
+        let manager = self.inner.state.lock().compaction_manager.clone();
+        if let Some(ref manager) = manager {
+            manager.compact();
+        }
         Ok(())
     }
 

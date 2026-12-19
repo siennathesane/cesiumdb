@@ -94,9 +94,8 @@ impl Autoconfigurator {
         let descent = CoordinateDescent::new(space);
 
         // Baseline configuration
-        let mut baseline_storage = DbStorageBuilder::new();
+        let baseline_storage = DbStorageBuilder::new();
         let baseline_scheduler = SchedulerConfig::default();
-        baseline_storage.target_segment_size = baseline_scheduler.target_segment_size;
         let baseline = ConfigPoint {
             storage: baseline_storage,
             scheduler: baseline_scheduler,
@@ -190,14 +189,11 @@ impl Autoconfigurator {
 [storage]
 memtable_size = {memtable_size}
 max_memtables = {max_memtables}
-target_segment_size = {storage_target_segment_size}
-max_concurrent_jobs = {max_concurrent_jobs}
 
 [scheduler]
 l0_compaction_trigger = {l0_trigger}
 l0_stop_writes_trigger = {l0_stop}
 target_segment_size = {scheduler_target_segment_size}
-target_file_size_multiplier = {target_file_size_multiplier}
 score_threshold = {score_threshold}
 "#,
             baseline = baseline_score.raw,
@@ -205,12 +201,9 @@ score_threshold = {score_threshold}
             improvement = improvement_pct,
             memtable_size = best.storage.memtable_size,
             max_memtables = best.storage.num_memtable_limit,
-            storage_target_segment_size = best.storage.target_segment_size,
-            max_concurrent_jobs = best.scheduler.max_concurrent_jobs,
             l0_trigger = best.scheduler.l0_compaction_trigger,
             l0_stop = best.scheduler.l0_stop_writes_trigger,
             scheduler_target_segment_size = best.scheduler.target_segment_size,
-            target_file_size_multiplier = best.scheduler.target_file_size_multiplier,
             score_threshold = best.scheduler.score_threshold,
         );
         fs::write(&config_path, toml)?;
@@ -236,8 +229,6 @@ score_threshold = {score_threshold}
         opts.data_dir(db_path.clone())
             .memtable_size(point.storage.memtable_size)
             .max_memtables(point.storage.num_memtable_limit)
-            .target_segment_size(point.storage.target_segment_size)
-            .target_file_size_multiplier(point.scheduler.target_file_size_multiplier)
             .scheduler_config(point.scheduler.clone());
 
         let db = Db::open(opts).unwrap();

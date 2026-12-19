@@ -107,6 +107,12 @@ impl SegmentRegistry {
         self.pending_deletion.read().len()
     }
 
+    /// True when the id sits in the pending-deletion set (test + DIAG use).
+    #[cfg(test)]
+    pub fn is_marked(&self, segment_id: u64) -> bool {
+        self.pending_deletion.read().contains(&segment_id)
+    }
+
     /// Attempts to delete segments pending deletion
     ///
     /// A segment can be deleted if:
@@ -122,45 +128,63 @@ impl SegmentRegistry {
     ///
     /// Returns `(segments_deleted, bytes_freed)`.
     pub fn cleanup(&self) -> (usize, u64) {
-        let mut pending = self.pending_deletion.write();
-        let mut segments = self.segments.write();
+        // R9-11/R3-9: the registry locks guard ONLY the collection — the
+        // `remove_dir_all` unlink runs OUTSIDE them (a cold unlink held
+        // both write locks stalls every register, mark, and get for the
+        // unlink's duration — a multi-second global stall).
+        let victims: Vec<(u64, Arc<Segment>, PathBuf)> = {
+            let mut pending = self.pending_deletion.write();
+            let mut segments = self.segments.write();
 
-        // While we hold segments.write(), no get() can clone Arcs
-        let to_delete: Vec<u64> = pending
-            .iter()
-            .filter(|id| {
-                segments
-                    .get(id)
-                    .map(|(seg, _)| Arc::strong_count(seg) == 1)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
+            // While we hold segments.write(), no get() can clone Arcs.
+            // Pending ids absent from the segments map name already-deleted
+            // dirs (zombified entries — R5-10): evicted, never counted.
+            let mut zombies: Vec<u64> = Vec::new();
+            let collected: Vec<(u64, Arc<Segment>, PathBuf)> = pending
+                .iter()
+                .filter_map(|id| match segments.get(id) {
+                    | Some((seg, path)) if Arc::strong_count(seg) == 1 => {
+                        Some((*id, Arc::clone(seg), path.clone()))
+                    },
+                    | Some(_) => None,
+                    | None => {
+                        zombies.push(*id);
+                        None
+                    },
+                })
+                .collect();
+            for id in zombies {
+                pending.remove(&id);
+            }
+            for (id, _, _) in &collected {
+                pending.remove(id);
+                segments.remove(id);
+            }
+            collected
+        };
 
+        let count = victims.len();
         let mut bytes_freed: u64 = 0;
-        for id in &to_delete {
-            pending.remove(id);
-            if let Some((segment, path)) = segments.remove(id) {
-                bytes_freed += segment.size_in_bytes();
-                // Arc drops here, unmapping the file safely
-                drop(segment);
-                // Delete the physical files
-                if path.exists() {
-                    if let Err(e) = std::fs::remove_dir_all(&path) {
-                        tracing::error!(
-                            segment_id = id,
-                            path = ?path,
-                            error = ?e,
-                            "Failed to delete segment directory"
-                        );
-                    } else {
-                        tracing::debug!(segment_id = id, path = ?path, "Deleted segment directory");
-                    }
+        for (id, segment, path) in victims {
+            bytes_freed += segment.size_in_bytes();
+            // Arc drops here, unmapping the file safely
+            drop(segment);
+            // Delete the physical files — OUTSIDE the registry locks
+            if path.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&path) {
+                    tracing::error!(
+                        segment_id = id,
+                        path = ?path,
+                        error = ?e,
+                        "Failed to delete segment directory"
+                    );
+                } else {
+                    tracing::debug!(segment_id = id, path = ?path, "Deleted segment directory");
                 }
             }
         }
 
-        (to_delete.len(), bytes_freed)
+        (count, bytes_freed)
     }
 
     /// Forces removal of a segment from the registry

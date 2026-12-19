@@ -1206,15 +1206,11 @@ impl WalManager {
                     continue;
                 }
 
-                Self::process_group(
-                    &shared,
-                    &mut state,
-                    staging,
-                    written_slots,
-                    rotate_to,
-                    force_fsync || drain_now || shutdown_now,
-                    drain_now || shutdown_now,
-                );
+                // ONE process_group call per group (D6/R2-5): the
+                // historical double call phantom-counted a group per
+                // rotation and issued a second real fdatasync whenever the
+                // force flag was set (2× device latency on sync_tail and
+                // shutdown drains).
                 Self::process_group(
                     &shared,
                     &mut state,

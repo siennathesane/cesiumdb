@@ -1475,7 +1475,7 @@ fn spawn_sustained_reporter(
                         (
                             stats.queued_jobs,
                             stats.in_progress_jobs,
-                            stats.workload_pattern,
+                            format!("sessions={}", stats.in_progress_jobs),
                             jobs,
                             read,
                             written,

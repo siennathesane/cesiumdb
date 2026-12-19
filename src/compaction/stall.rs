@@ -28,13 +28,6 @@ pub struct StallMetrics {
     pub frozen_events: AtomicU64,
     pub frozen_ns_total: AtomicU64,
     pub frozen_writers: AtomicU64,
-
-    /// Writer demand (COMPACTION_UNIFICATION §4): bytes submitted, counted
-    /// PRE-delay at the top of `batch()` — deliberately upstream of the
-    /// slowdown actuator so the controller never observes its own braking.
-    /// Display/telemetry only: it drives no controller output.
-    pub demand_bytes: AtomicU64,
-    pub demand_ops: AtomicU64,
 }
 
 impl StallMetrics {
@@ -58,10 +51,6 @@ impl StallMetrics {
         }
     }
 
-    pub fn record_demand(&self, ops: u64, bytes: u64) {
-        self.demand_ops.fetch_add(ops, Ordering::Relaxed);
-        self.demand_bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +94,6 @@ pub struct StallSnapshot {
     pub frozen_events: u64,
     pub frozen_ns_total: u64,
     pub frozen_writers: u64,
-    pub demand_bytes: u64,
-    pub demand_ops: u64,
 }
 
 impl StallMetrics {
@@ -118,8 +105,6 @@ impl StallMetrics {
             frozen_events: self.frozen_events.load(Ordering::Relaxed),
             frozen_ns_total: self.frozen_ns_total.load(Ordering::Relaxed),
             frozen_writers: self.frozen_writers.load(Ordering::Relaxed),
-            demand_bytes: self.demand_bytes.load(Ordering::Relaxed),
-            demand_ops: self.demand_ops.load(Ordering::Relaxed),
         }
     }
 }
@@ -147,13 +132,4 @@ mod tests {
         assert_eq!(s.frozen_writers, 0);
     }
 
-    #[test]
-    fn demand_is_counted() {
-        let m = StallMetrics::default();
-        m.record_demand(3, 900);
-        m.record_demand(2, 100);
-        let s = m.snapshot();
-        assert_eq!(s.demand_ops, 5);
-        assert_eq!(s.demand_bytes, 1000);
     }
-}

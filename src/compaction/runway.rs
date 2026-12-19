@@ -106,7 +106,7 @@ mod tests {
         };
         CompactionJob::new(
             id,
-            crate::compaction::CompactionJobType::Flush,
+            crate::compaction::CompactionJobType::LevelCompaction,
             input,
             None,
             crate::compaction::job::CompactionOutput::new(1, 1024),

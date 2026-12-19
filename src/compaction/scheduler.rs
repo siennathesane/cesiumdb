@@ -31,7 +31,6 @@ use crate::{
         CompactionOutput,
     },
     levels::{
-        CompactionStrategy,
         KeyRange,
         VersionSet,
     },
@@ -47,17 +46,9 @@ pub struct SchedulerConfig {
     /// Stop writes when L0 reaches this many files
     pub l0_stop_writes_trigger: usize,
 
-    /// Target size for output segments (bytes)
+    /// Target size for output segments (bytes) — the chop target the
+    /// partitioner and chop sites read (§22: the only sizing knob)
     pub target_segment_size: u64,
-
-    /// Multiplier for target segment size per level.
-    ///
-    /// Level N target size = `target_segment_size * multiplier^(N-1)`.
-    /// Default is 1 (same size for all levels).
-    pub target_file_size_multiplier: u64,
-
-    /// Maximum number of concurrent compaction jobs
-    pub max_concurrent_jobs: usize,
 
     /// Minimum score to trigger a compaction
     ///
@@ -71,25 +62,18 @@ impl Default for SchedulerConfig {
             l0_compaction_trigger: 8, // Smaller batches for faster, more frequent compactions
             l0_stop_writes_trigger: 16, // Stall writes if L0 gets too far ahead
             target_segment_size: 64 * 1024 * 1024, // 64 MB
-            target_file_size_multiplier: 1,
-            max_concurrent_jobs: 8,
             score_threshold: 1.0,
         }
     }
 }
 
 impl SchedulerConfig {
-    /// Computes the target segment size for a given output level.
-    ///
-    /// Level 1 uses `target_segment_size` directly.
-    /// Each subsequent level multiplies by `target_file_size_multiplier`.
-    pub fn target_segment_size_for_level(&self, level: u8) -> u64 {
-        if level <= 1 || self.target_file_size_multiplier <= 1 {
-            return self.target_segment_size;
-        }
-        let exponent = (level - 1) as u32;
+    /// Outputs roll at the base (un-multiplied) target at EVERY level
+    /// (§19/R8-7: `target_file_size_multiplier` is deleted — rocks keeps
+    /// bottom-level files at the base size, and small disjoint outputs are
+    /// what keep levels partitionable for later sessions' hull splitting).
+    pub fn target_segment_size_for_level(&self, _level: u8) -> u64 {
         self.target_segment_size
-            .saturating_mul(self.target_file_size_multiplier.saturating_pow(exponent))
     }
 }
 
@@ -99,6 +83,11 @@ impl SchedulerConfig {
 pub struct CompactionScheduler {
     /// Configuration
     config: SchedulerConfig,
+
+    /// Manual-pass force flag (R8-10): set by `Db::compact()`, bypasses
+    /// `score_threshold` AND the L0 trigger — "compact everything
+    /// compactable now". Cleared when the pass ends.
+    force: std::sync::atomic::AtomicBool,
 
     /// Monotonic job ID counter
     next_job_id: AtomicU64,
@@ -115,10 +104,16 @@ impl CompactionScheduler {
     pub fn with_config(config: SchedulerConfig, version_manager: Arc<VersionManager>) -> Self {
         Self {
             config,
+            force: std::sync::atomic::AtomicBool::new(false),
             next_job_id: AtomicU64::new(0),
             last_compacted: RwLock::new(HashMap::new()),
             version_manager,
         }
+    }
+
+    /// Arms/disarms the manual-pass force flag (R8-10).
+    pub fn set_force(&self, on: bool) {
+        self.force.store(on, std::sync::atomic::Ordering::Release);
     }
 
     /// Picks the next compaction job to run
@@ -136,7 +131,8 @@ impl CompactionScheduler {
     /// `in_flight` set.  L0 compactions are limited to at most one.
     /// Level compactions on different levels (or non-overlapping
     /// segments within a leveled level) may be returned together.
-    pub fn pick_compactions(
+    // U1 (§11): pub(crate) — no silent fourth caller outside the crate.
+    pub(crate) fn pick_compactions(
         &self,
         version: &VersionSet,
         in_flight: &HashSet<u64>,
@@ -146,10 +142,9 @@ impl CompactionScheduler {
 
         // 1. Collect all trivial moves that don't conflict
         for level in &version.levels {
+            // A7: trivial moves stay barred from the bottom level (no next
+            // level exists).
             if level.level_num as usize >= version.num_levels() - 1 {
-                continue;
-            }
-            if level.strategy.allows_overlaps() {
                 continue;
             }
             let next_level_num = level.level_num + 1;
@@ -201,8 +196,10 @@ impl CompactionScheduler {
             }
         }
 
-        // 2. At most one L0 compaction
-        if version.l0.len() >= self.config.l0_compaction_trigger {
+        // 2. At most one L0 compaction. Under FORCE (manual pass) the
+        // trigger is bypassed — "compact everything compactable now".
+        let force = self.force.load(std::sync::atomic::Ordering::Acquire);
+        if force || version.l0.len() >= self.config.l0_compaction_trigger {
             let l0_conflicts = version.l0.iter().any(|s| in_flight.contains(&s.id()));
             if !l0_conflicts
                 && let Some(job) = self.create_l0_compaction(version) {
@@ -221,12 +218,18 @@ impl CompactionScheduler {
                 }
         }
 
-        // 3. Level compactions — try every level above threshold, sorted by score
+        // 3. Level compactions — try every level above threshold, sorted by
+        // score. A7: the BOTTOM level never self-triggers (no next level
+        // exists to merge into; an L8 fabrication is unconstructible — the
+        // explicit arm in create_level_compaction is the tested backstop).
+        let bottom = version.levels.last().map(|l| l.level_num);
         let mut level_scores: Vec<_> = version
             .levels
             .iter()
+            .filter(|l| Some(l.level_num) != bottom)
             .map(|l| (l.level_num, l.score()))
-            .filter(|(_, s)| *s > self.config.score_threshold)
+            // Under FORCE the score threshold is bypassed (R8-10).
+            .filter(|(_, s)| force || *s > self.config.score_threshold)
             .collect();
         level_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -304,39 +307,36 @@ impl CompactionScheduler {
         let output_level = self.base_level(version);
         let target_level = &version.levels[output_level as usize - 1];
 
-        // Include overlapping base-level segments only when the level uses
-        // leveled compaction. Tiered levels allow overlapping files, so the
-        // merge should just take the L0 segments without rewriting them.
-        let next_level_input = match target_level.strategy {
-            | CompactionStrategy::Leveled { .. } => {
-                let overlapping = target_level
-                    .segments
-                    .iter()
-                    .filter(|seg| {
-                        if let Some(range) = target_level
-                            .key_ranges
-                            .iter()
-                            .find(|r| r.segment_id == seg.id())
-                        {
-                            input.key_range.overlaps(range)
-                        } else {
-                            false
-                        }
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+        // U1: every level is Leveled — the merge ALWAYS carries its
+        // overlapping base-level segments (the `_ => None` escape that
+        // silently skipped merges is deleted with the strategy variants).
+        let next_level_input = {
+            let overlapping = target_level
+                .segments
+                .iter()
+                .filter(|seg| {
+                    if let Some(range) = target_level
+                        .key_ranges
+                        .iter()
+                        .find(|r| r.segment_id == seg.id())
+                    {
+                        input.key_range.overlaps(range)
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect::<Vec<_>>();
 
-                if overlapping.is_empty() {
-                    None
-                } else {
-                    Some(CompactionInput::with_key_range(
-                        output_level,
-                        overlapping,
-                        &target_level.key_ranges,
-                    ))
-                }
-            },
-            | _ => None,
+            if overlapping.is_empty() {
+                None
+            } else {
+                Some(CompactionInput::with_key_range(
+                    output_level,
+                    overlapping,
+                    &target_level.key_ranges,
+                ))
+            }
         };
 
         // Output segments roll at the plain target size, not the multiplied
@@ -392,10 +392,11 @@ impl CompactionScheduler {
             .unwrap_or_else(|| version.levels.last().map(|l| l.level_num).unwrap_or(1))
     }
 
-    /// Creates a level compaction job
-    ///
-    /// For leveled levels: uses round-robin selection with overlap checking.
-    /// For tiered levels: compacts ALL segments in the level at once.
+    /// Creates a level compaction job: round-robin selection with overlap
+    /// checking (the only strategy — U1). A7/R4-2: the BOTTOM level never
+    /// self-triggers — this explicit, tested arm is what makes R4-2's
+    /// >64 TB L8 fabrication (a manifest write, silent version skip, inputs
+    /// deleted) unconstructible.
     fn create_level_compaction(
         &self,
         version: &VersionSet,
@@ -406,172 +407,103 @@ impl CompactionScheduler {
             return None;
         }
 
+        // A7: no merge OUT of the bottom level, ever.
+        if Some(level_num) == version.levels.last().map(|l| l.level_num) {
+            return None;
+        }
+
         let level = &version.levels[level_idx];
 
         if level.segments.is_empty() {
             return None;
         }
 
-        match level.strategy {
-            | CompactionStrategy::Tiered { .. } | CompactionStrategy::Universal { .. } => {
-                // Tiered/Universal: compact ALL segments in the level
-                let input = CompactionInput::with_key_range(
-                    level_num,
-                    level.segments.clone(),
-                    &level.key_ranges,
-                );
+        // Leveled: round-robin + overlap checking
+        let segment = {
+            let last_compacted = self.last_compacted.read();
+            let last_id = last_compacted.get(&level_num).copied();
 
-                let next_level_num = level_num + 1;
-                let next_level_idx = next_level_num as usize - 1;
-
-                // For tiered output levels, we don't need to include next-level
-                // segments since overlaps are allowed.
-                let next_level_input = if next_level_idx < version.levels.len() {
-                    let next_level = &version.levels[next_level_idx];
-                    match next_level.strategy {
-                        | CompactionStrategy::Leveled { .. } => {
-                            // If next level is leveled, find overlapping segments
-                            let overlapping = next_level
-                                .segments
-                                .iter()
-                                .filter(|seg| {
-                                    if let Some(range) = next_level
-                                        .key_ranges
-                                        .iter()
-                                        .find(|r| r.segment_id == seg.id())
-                                    {
-                                        input.key_range.overlaps(range)
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>();
-
-                            if overlapping.is_empty() {
-                                None
-                            } else {
-                                Some(CompactionInput::with_key_range(
-                                    next_level_num,
-                                    overlapping,
-                                    &next_level.key_ranges,
-                                ))
-                            }
-                        },
-                        | _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                let output = CompactionOutput::new(
-                    next_level_num,
-                    self.config.target_segment_size_for_level(next_level_num),
-                );
-                let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
-                let num_output_segments = 1;
-                let allocated_ids: Vec<u64> = (0..num_output_segments)
-                    .map(|_| self.version_manager.next_segment_id())
-                    .collect();
-
-                Some(CompactionJob::new(
-                    job_id,
-                    CompactionJobType::LevelCompaction,
-                    input,
-                    next_level_input,
-                    output,
-                    allocated_ids,
-                ))
-            },
-            | CompactionStrategy::Leveled { .. } => {
-                // Leveled: round-robin + overlap checking
-                let segment = {
-                    let last_compacted = self.last_compacted.read();
-                    let last_id = last_compacted.get(&level_num).copied();
-
-                    match last_id {
-                        | Some(id) => level
-                            .segments
-                            .iter()
-                            .find(|s| s.id() > id)
-                            .unwrap_or(&level.segments[0])
-                            .clone(),
-                        | None => level.segments[0].clone(),
-                    }
-                };
-
-                {
-                    let mut last_compacted = self.last_compacted.write();
-                    last_compacted.insert(level_num, segment.id());
-                }
-                let segment_range = match level
-                    .key_ranges
+            match last_id {
+                | Some(id) => level
+                    .segments
                     .iter()
-                    .find(|r| r.segment_id == segment.id())
-                {
-                    | Some(r) => r,
-                    | None => return None,
-                };
+                    .find(|s| s.id() > id)
+                    .unwrap_or(&level.segments[0])
+                    .clone(),
+                | None => level.segments[0].clone(),
+            }
+        };
 
-                let input =
-                    CompactionInput::with_key_range(level_num, vec![segment], &level.key_ranges);
-
-                let next_level_num = level_num + 1;
-                let next_level_idx = next_level_num as usize - 1;
-
-                let next_level_input = if next_level_idx < version.levels.len() {
-                    let next_level = &version.levels[next_level_idx];
-
-                    let overlapping = next_level
-                        .segments
-                        .iter()
-                        .filter(|seg| {
-                            if let Some(range) = next_level
-                                .key_ranges
-                                .iter()
-                                .find(|r| r.segment_id == seg.id())
-                            {
-                                segment_range.overlaps(range)
-                            } else {
-                                false
-                            }
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-
-                    if overlapping.is_empty() {
-                        None
-                    } else {
-                        Some(CompactionInput::with_key_range(
-                            next_level_num,
-                            overlapping,
-                            &next_level.key_ranges,
-                        ))
-                    }
-                } else {
-                    None
-                };
-
-                let output = CompactionOutput::new(
-                    next_level_num,
-                    self.config.target_segment_size_for_level(next_level_num),
-                );
-                let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
-                let num_output_segments = 1;
-                let allocated_ids: Vec<u64> = (0..num_output_segments)
-                    .map(|_| self.version_manager.next_segment_id())
-                    .collect();
-
-                Some(CompactionJob::new(
-                    job_id,
-                    CompactionJobType::LevelCompaction,
-                    input,
-                    next_level_input,
-                    output,
-                    allocated_ids,
-                ))
-            },
+        {
+            let mut last_compacted = self.last_compacted.write();
+            last_compacted.insert(level_num, segment.id());
         }
+        let segment_range = match level
+            .key_ranges
+            .iter()
+            .find(|r| r.segment_id == segment.id())
+        {
+            | Some(r) => r,
+            | None => return None,
+        };
+
+        let input =
+            CompactionInput::with_key_range(level_num, vec![segment], &level.key_ranges);
+
+        let next_level_num = level_num + 1;
+        let next_level_idx = next_level_num as usize - 1;
+
+        let next_level_input = if next_level_idx < version.levels.len() {
+            let next_level = &version.levels[next_level_idx];
+
+            let overlapping = next_level
+                .segments
+                .iter()
+                .filter(|seg| {
+                    if let Some(range) = next_level
+                        .key_ranges
+                        .iter()
+                        .find(|r| r.segment_id == seg.id())
+                    {
+                        segment_range.overlaps(range)
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+
+            if overlapping.is_empty() {
+                None
+            } else {
+                Some(CompactionInput::with_key_range(
+                    next_level_num,
+                    overlapping,
+                    &next_level.key_ranges,
+                ))
+            }
+        } else {
+            None
+        };
+
+        let output = CompactionOutput::new(
+            next_level_num,
+            self.config.target_segment_size_for_level(next_level_num),
+        );
+        let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
+        let num_output_segments = 1;
+        let allocated_ids: Vec<u64> = (0..num_output_segments)
+            .map(|_| self.version_manager.next_segment_id())
+            .collect();
+
+        Some(CompactionJob::new(
+            job_id,
+            CompactionJobType::LevelCompaction,
+            input,
+            next_level_input,
+            output,
+            allocated_ids,
+        ))
     }
 
     /// Returns the current configuration
@@ -591,7 +523,7 @@ mod tests {
         let scheduler =
             CompactionScheduler::with_config(SchedulerConfig::default(), version_manager);
         assert_eq!(scheduler.config.l0_compaction_trigger, 8);
-        assert_eq!(scheduler.config.max_concurrent_jobs, 8);
+        assert_eq!(scheduler.config.target_segment_size, 64 * 1024 * 1024);
     }
 
     #[test]
@@ -600,8 +532,6 @@ mod tests {
             l0_compaction_trigger: 8,
             l0_stop_writes_trigger: 16,
             target_segment_size: 128 * 1024 * 1024,
-            target_file_size_multiplier: 1,
-            max_concurrent_jobs: 8,
             score_threshold: 2.0,
         };
 
@@ -635,29 +565,31 @@ mod tests {
         assert_eq!(id2, id1 + 1);
     }
 
+    /// R8-7: the multiplier is deleted — outputs roll at the base target at
+    /// EVERY level (rocks keeps bottom-level files at the base size).
     #[test]
-    fn test_target_segment_size_for_level() {
+    fn test_target_segment_size_is_level_invariant() {
         let config = SchedulerConfig {
             target_segment_size: 64 * 1024 * 1024,
-            target_file_size_multiplier: 2,
-            ..Default::default()
-        };
-
-        assert_eq!(config.target_segment_size_for_level(1), 64 * 1024 * 1024);
-        assert_eq!(config.target_segment_size_for_level(2), 128 * 1024 * 1024);
-        assert_eq!(config.target_segment_size_for_level(3), 256 * 1024 * 1024);
-        assert_eq!(config.target_segment_size_for_level(4), 512 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_target_segment_size_multiplier_one() {
-        let config = SchedulerConfig {
-            target_segment_size: 64 * 1024 * 1024,
-            target_file_size_multiplier: 1,
             ..Default::default()
         };
 
         assert_eq!(config.target_segment_size_for_level(1), 64 * 1024 * 1024);
         assert_eq!(config.target_segment_size_for_level(5), 64 * 1024 * 1024);
+    }
+
+    /// A7/R4-2: the bottom level never self-triggers — the explicit arm is
+    /// what makes R4-2's L8 fabrication unconstructible.
+    #[test]
+    fn test_bottom_level_never_compacts() {
+        let version_manager = Arc::new(VersionManager::new(7));
+        let scheduler =
+            CompactionScheduler::with_config(SchedulerConfig::default(), version_manager);
+        let version = VersionSet::new(0, 7);
+        let bottom = version.levels.last().unwrap().level_num;
+        assert!(
+            scheduler.create_level_compaction(&version, bottom).is_none(),
+            "the bottom level never self-triggers (A7/R4-2)"
+        );
     }
 }

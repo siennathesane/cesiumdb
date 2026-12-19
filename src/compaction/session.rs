@@ -28,6 +28,8 @@
 //! Precondition: hull partitioning applies when L1 is Leveled
 //! (`next_level_input = Some`); tiered L1 keeps whole-job merges.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use smallvec::SmallVec;
 
@@ -320,6 +322,212 @@ fn midpoints(lo: &[u8], hi: &[u8], k: usize) -> Option<Vec<Bytes>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Computes the maximal slice partition for one L0 job (design §12 + §14):
+/// the hull partition, degenerate-split to `desired_k` when the hull yields
+/// a single slice, then the A3 clean-cut legalization — EVERY interior
+/// boundary (hull edges AND split midpoints) is verified against every
+/// input segment's fence table; an illegal boundary is snapped to the
+/// nearest clean fence boundary within ±25% of the slice span, else the
+/// adjacent slices coalesce. A version group or tombstone pair can never
+/// straddle a cut (kills R4-1); the hull is never violated — slices still
+/// tile `[hull_lo, hull_hi]`, only interior boundaries move.
+///
+/// The fence walk happens here, OUTSIDE the admission mutex (R7-3); the
+/// reshape closure the mutex uses is metadata-only (already-legalized
+/// slices, tail merge).
+pub(crate) fn plan_session_partition(
+    l0_ranges: &[KeyRange],
+    l1_ranges: &[(u64, KeyRange)],
+    inputs: &[Arc<crate::segment::Segment>],
+    desired_k: usize,
+) -> crate::compaction::admission::SessionPartition {
+    let mut maximal: SmallVec<[SliceSpec; MAX_INLINE_SLICES]> =
+        partition_hull(l0_ranges, l1_ranges);
+    // A degenerate hull — one slice spanning the whole range, typical on a
+    // fresh fill where L1 has no interior edges — serializes the entire
+    // backlog merge onto a single worker. Range-split it so the drain uses
+    // the pool (random keys make equal key-range splits approximately equal
+    // in entries).
+    if maximal.len() == 1 && l0_ranges.len() > 1 {
+        // R12-8: the historical MAX_INLINE_SLICES cap truncated §21's
+        // volume-sized k to ≤4 on the dominant fresh-fill shape; the
+        // SmallVec spills fine, and the documented k is the implemented k.
+        let k = desired_k.max(2);
+        if let Some(split) = split_slice_uniform(&maximal[0], k, l1_ranges) {
+            maximal = split.into_iter().collect();
+        }
+    }
+
+    // A3: legalize every interior boundary against all input fence tables.
+    let tables: Vec<(Arc<crate::fence::FenceTable>, Arc<crate::segment::Segment>)> = inputs
+        .iter()
+        .map(|seg| (crate::fence::fence_for(seg), Arc::clone(seg)))
+        .collect();
+    let legalized = legalize_cuts(maximal, &tables);
+    let maximal: SmallVec<[SliceSpec; MAX_INLINE_SLICES]> = legalized.into_iter().collect();
+
+    let shrink_from_vec: Vec<SliceSpec> = maximal.into_iter().collect();
+    let shrink_from: Vec<SliceSpec> = shrink_from_vec.clone();
+    crate::compaction::admission::SessionPartition {
+        reshape: Box::new(move |k: usize| {
+            if k >= shrink_from.len() {
+                return shrink_from.clone();
+            }
+            if k <= 1 {
+                // R9-6: ONE slice spanning the whole hull — the reshape
+                // contract (k slices tiling the hull) holds at every k; the
+                // historical fallback returned the FULL maximal partition
+                // and re-created the acquire-then-bounce wedge shape.
+                let mut ids: SmallVec<[u64; 8]> = SmallVec::new();
+                for s in &shrink_from {
+                    for id in &s.l1_segment_ids {
+                        if !ids.contains(id) {
+                            ids.push(*id);
+                        }
+                    }
+                }
+                return vec![SliceSpec {
+                    start: shrink_from[0].start.clone(),
+                    end: shrink_from.last().expect("non-empty").end.clone(),
+                    l1_segment_ids: ids,
+                    is_last: true,
+                }];
+            }
+            // first k-1 slices unchanged; the tail merges into one slice
+            // spanning [slices[k-1].start, hull_hi] — tiles the hull exactly
+            let mut out: Vec<SliceSpec> = shrink_from[..k - 1].to_vec();
+            let tail = &shrink_from[k - 1..];
+            let mut ids: SmallVec<[u64; 8]> = SmallVec::new();
+            for s in tail {
+                for id in &s.l1_segment_ids {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+            }
+            out.push(SliceSpec {
+                start: tail[0].start.clone(),
+                end: tail.last().expect("non-empty tail").end.clone(),
+                l1_segment_ids: ids,
+                is_last: true,
+            });
+            out
+        }),
+        maximal: shrink_from_vec,
+    }
+}
+
+/// A3 legalization (§14): for each interior boundary, check cleanliness
+/// against every input fence table. Repair ladder for an illegal boundary:
+/// snap to the nearest globally-clean fence boundary within ±25% of the
+/// local span (measured in reference-fence block units), else coalesce the
+/// two adjacent slices. The hull edges get exactly the same treatment
+/// (R8-2). Skipping the check is the one forbidden implementation.
+fn legalize_cuts(
+    slices: SmallVec<[SliceSpec; MAX_INLINE_SLICES]>,
+    tables: &[(Arc<crate::fence::FenceTable>, Arc<crate::segment::Segment>)],
+) -> Vec<SliceSpec> {
+    if slices.len() <= 1 || tables.is_empty() {
+        return slices.into_iter().collect();
+    }
+
+    // Candidate clean boundaries: union of every table's self-clean block
+    // boundaries, sorted, deduped. Global cleanliness is re-checked per
+    // candidate at snap time.
+    let mut candidates: Vec<Bytes> = Vec::new();
+    for (table, _seg) in tables {
+        candidates.extend(table.clean_boundaries().cloned());
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    // Reference measure: fence-block index in the widest table — a monotone
+    // proxy for key position, used for the ±25% span tolerance.
+    let reference = tables
+        .iter()
+        .map(|(t, _)| t.blocks.len())
+        .max()
+        .unwrap_or(0);
+    let measure = |key: &[u8]| -> usize {
+        tables
+            .iter()
+            .filter(|(t, _)| t.blocks.len() == reference)
+            .next()
+            .map(|(t, _)| t.blocks.partition_point(|b| b.first_key.as_ref() < key))
+            .unwrap_or(0)
+    };
+
+    let is_legal = |k: &[u8]| -> bool {
+        // GLOBAL check (§14): within-segment straddles via each table's
+        // fence, plus the cross-segment copy check for k's own prefix —
+        // version groups live across inputs (every producer dedups within
+        // a segment).
+        crate::fence::cut_clean_global(&tables, k)
+    };
+
+    let mut out: Vec<SliceSpec> = Vec::with_capacity(slices.len());
+    out.push(slices[0].clone());
+    for i in 1..slices.len() {
+        let boundary = slices[i].start.clone();
+        let prev = out.last_mut().expect("seeded");
+        // slices tile, so prev.end == boundary
+        if is_legal(&boundary) {
+            out.push(slices[i].clone());
+            continue;
+        }
+        // Repair ladder: snap within (prev.start, next.end) exclusive
+        let lo = prev.start.clone();
+        let hi = slices[i].end.clone();
+        let span = measure(&boundary).saturating_sub(measure(&lo));
+        let tolerance = (span / 4).max(1);
+        let mut snapped: Option<Bytes> = None;
+        let b_measure = measure(&boundary);
+        for cand in &candidates {
+            if cand.as_ref() > lo && cand.as_ref() < hi && is_legal(cand) {
+                let d = measure(cand).abs_diff(b_measure);
+                if d <= tolerance
+                    && snapped.as_ref().map_or(true, |best| {
+                        measure(cand).abs_diff(b_measure)
+                            < measure(best).abs_diff(b_measure)
+                    })
+                {
+                    snapped = Some(cand.clone());
+                }
+            }
+        }
+        match snapped {
+            | Some(cut) => {
+                // previous slice ends at the snapped cut; the slice
+                // restarts there (base-level sets are re-derived by
+                // overlap, unchanged)
+                prev.end = cut.clone();
+                let mut next = slices[i].clone();
+                next.start = cut;
+                out.push(next);
+            },
+            | None => {
+                // coalesce: the previous slice absorbs this one
+                prev.end = slices[i].end.clone();
+                prev.is_last = slices[i].is_last;
+                for id in &slices[i].l1_segment_ids {
+                    if !prev.l1_segment_ids.contains(id) {
+                        prev.l1_segment_ids.push(*id);
+                    }
+                }
+            },
+        }
+    }
+    // a coalesce chain can leave a stale is_last pattern: exactly the last
+    // slice carries it
+    for s in out.iter_mut() {
+        s.is_last = false;
+    }
+    if let Some(last) = out.last_mut() {
+        last.is_last = true;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +727,95 @@ mod tests {
             !slices.iter().any(|s| s.l1_segment_ids.contains(&53)),
             "seg53 is outside the hull: not part of this compaction"
         );
+    }
+
+    /// INV2 property test (§14): with cross-segment version groups,
+    /// tombstones, and two interleaved namespaces, NO legalized interior
+    /// boundary has a user-key group straddling it, and the slices still
+    /// tile the hull.
+    #[test]
+    fn legalized_partition_never_straddles_a_version_group() {
+        use std::sync::Arc as StdArc;
+
+        let dir = tempfile::tempdir().unwrap();
+        // xorshift64* deterministic RNG
+        let mut seeded: u64 = 0x9E3779B97F4A7C15;
+        let mut next = || {
+            seeded ^= seeded << 13;
+            seeded ^= seeded >> 7;
+            seeded ^= seeded << 17;
+            seeded
+        };
+        let mut segs: Vec<StdArc<crate::segment::Segment>> = Vec::new();
+        for s in 0..6u64 {
+            let mem = std::sync::Arc::new(crate::memtable::Memtable::new(100 + s, u64::MAX));
+            for _ in 0..800u64 {
+                let r = next();
+                let ns: u64 = r % 2;
+                let user = format!("user{:017}", (r >> 8) % 900);
+                let ts: u128 = 1_000 + ((r >> 4) % 5_000) as u128;
+                let key = crate::keypair::KeyBytes::new(ns, bytes::Bytes::from(user), ts);
+                let tomb = (r >> 20) % 4 == 0;
+                let val = if tomb {
+                    crate::keypair::ValueBytes::new_tombstone(ns)
+                } else {
+                    crate::keypair::ValueBytes::new(ns, bytes::Bytes::from(vec![7u8; 80]))
+                };
+                mem.put(key, val).unwrap();
+            }
+            let (seg, _lo, _hi) = crate::compact::flush_memtable(
+                mem,
+                dir.path().join(format!("prop-{s}")),
+                100 + s,
+            )
+            .expect("flush");
+            segs.push(seg);
+        }
+
+        let l0_ranges: Vec<KeyRange> = segs
+            .iter()
+            .map(|seg| {
+                let table = crate::fence::scan_fence(seg);
+                let lo = table
+                    .blocks
+                    .first()
+                    .map(|b| b.first_key.clone())
+                    .unwrap_or_default();
+                let hi = table
+                    .blocks
+                    .last()
+                    .map(|b| b.last_key.clone())
+                    .unwrap_or_default();
+                KeyRange::new(lo.to_vec(), hi.to_vec(), seg.id())
+            })
+            .collect();
+        let partition = plan_session_partition(&l0_ranges, &[], &segs, 4);
+        let maximal = &partition.maximal;
+        assert!(!maximal.is_empty());
+
+        let tables: Vec<(StdArc<crate::fence::FenceTable>, StdArc<crate::segment::Segment>)> =
+            segs
+                .iter()
+                .map(|s| {
+                    (
+                        crate::fence::fence_for(s),
+                        StdArc::clone(s),
+                    )
+                })
+                .collect();
+        for slice in maximal.iter().skip(1) {
+            let cut = slice.start.clone();
+            assert!(
+                crate::fence::cut_clean_global(&tables, &cut),
+                "legalized boundary must be globally clean"
+            );
+        }
+        for w in maximal.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "tiles without gaps");
+            assert!(!w[0].is_last);
+        }
+        assert!(maximal.last().map(|s| s.is_last).unwrap_or(false));
+        let _ = dir;
     }
 
     #[test]

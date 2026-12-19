@@ -194,40 +194,23 @@ impl DbInner {
                 }
             }
 
-            // Check L1-L7 sequentially from newest level to oldest.
+            // Check L1-L7 sequentially from newest level to oldest. Every
+            // level is Leveled (U1): key_ranges and segments are permuted in
+            // lockstep, so the range search lands on the segment directly —
+            // no by-id re-scan of the level.
             for level in &version.levels {
-                if level.strategy.allows_overlaps() {
-                    for segment in &level.segments {
-                        self.ln_reads.fetch_add(1, Ordering::Relaxed);
-                        match segment.get(&key_for_bloom) {
-                            | Ok(Some(val_bytes)) => {
-                                let val = ValueBytes::deserialize(val_bytes);
-                                if val.is_tombstone() {
-                                    return Ok(None);
-                                }
-                                return Ok(Some(val));
-                            },
-                            | Ok(None) => {},
-                            | Err(e) => return Err(CesiumError::SegmentError(e)),
-                        }
-                    }
-                } else {
-                    // key_ranges and segments are permuted in lockstep, so
-                    // the range search lands on the segment directly — no
-                    // by-id re-scan of the level.
-                    if let Some(segment) = level.find_segment_for_key(&key_for_bloom) {
-                        self.ln_reads.fetch_add(1, Ordering::Relaxed);
-                        match segment.get(&key_for_bloom) {
-                            | Ok(Some(val_bytes)) => {
-                                let val = ValueBytes::deserialize(val_bytes);
-                                if val.is_tombstone() {
-                                    return Ok(None);
-                                }
-                                return Ok(Some(val));
-                            },
-                            | Ok(None) => {},
-                            | Err(e) => return Err(CesiumError::SegmentError(e)),
-                        }
+                if let Some(segment) = level.find_segment_for_key(&key_for_bloom) {
+                    self.ln_reads.fetch_add(1, Ordering::Relaxed);
+                    match segment.get(&key_for_bloom) {
+                        | Ok(Some(val_bytes)) => {
+                            let val = ValueBytes::deserialize(val_bytes);
+                            if val.is_tombstone() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(val));
+                        },
+                        | Ok(None) => {},
+                        | Err(e) => return Err(CesiumError::SegmentError(e)),
                     }
                 }
             }
@@ -321,26 +304,12 @@ impl DbInner {
                         as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
             }
 
-            // Add segments from L1-L7. Overlap-allowed levels must open every
-            // segment; leveled levels contribute one lazy chaining iterator
-            // that opens each segment only when the scan reaches it.
+            // Add segments from L1-L7. Every level is Leveled (U1): one lazy
+            // chaining iterator that opens each segment only when the scan
+            // reaches it.
             for level in &version.levels {
-                if level.strategy.allows_overlaps() {
-                    for segment in &level.segments {
-                        let iter = match segment.scan(lower_key.clone(), upper_key.clone()) {
-                            | Ok(i) => i,
-                            | Err(e) => return Err(CesiumError::SegmentError(e)),
-                        };
-                        iters
-                            .push(Box::new(iter)
-                                as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
-                    }
-                } else {
-                    let iter = level.scan(lower_key.clone(), upper_key.clone());
-                    iters
-                        .push(Box::new(iter)
-                            as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
-                }
+                let iter = level.scan(lower_key.clone(), upper_key.clone());
+                iters.push(Box::new(iter) as Box<dyn Iterator<Item = (KeyBytes, ValueBytes)> + Send>);
             }
         }
 
@@ -420,7 +389,7 @@ impl DbInner {
         max_touched: &mut u64,
     ) -> Result<(), CesiumError> {
         while *offset < batch.len() {
-            self.wait_for_frozen_capacity();
+            self.wait_for_frozen_capacity()?;
 
             let new_mtable = {
                 let mut guard = self.state.lock();
@@ -597,34 +566,54 @@ impl DbInner {
 
     /// Block until frozen memtables are below the limit.
     /// This prevents unbounded memory growth when the flusher can't keep up.
-    pub(crate) fn wait_for_frozen_capacity(&self) {
+    /// A poisoned manifest makes the flusher stop sealing — the wait returns
+    /// a storage error instead of parking forever (§15.3, R7-5).
+    pub(crate) fn wait_for_frozen_capacity(&self) -> Result<(), CesiumError> {
         let limit = {
             let guard = self.state.lock();
             guard.memtable_limit()
         };
         // If limit is 0, disable backpressure (default behavior)
         if limit == 0 {
-            return;
+            return Ok(());
         }
         let frozen = {
             let guard = self.state.lock();
             guard.frozen_count()
         };
         if frozen < limit as usize {
-            return;
+            return Ok(());
         }
         let guard = self.stalls.enter(crate::compaction::stall::StallSource::Frozen);
         loop {
-            let frozen = {
+            let (frozen, fatal, closed) = {
                 let guard = self.state.lock();
-                guard.frozen_count()
+                (
+                    guard.frozen_count(),
+                    guard.flush_fatal(),
+                    guard.is_closed(),
+                )
             };
+            if closed {
+                // R11-4: close() permits concurrent writers — a writer
+                // parked at the frozen rail fails fast instead of polling
+                // forever after close returns.
+                drop(guard);
+                return Err(CesiumError::DatabaseClosed);
+            }
+            if fatal {
+                drop(guard);
+                return Err(CesiumError::ManifestError(
+                    crate::errs::ManifestError::Poisoned,
+                ));
+            }
             if frozen < limit as usize {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
         drop(guard);
+        Ok(())
     }
 
     pub(crate) fn version_stats(&self) -> VersionStats {

@@ -11,6 +11,8 @@ use crate::segment::BlockType;
 pub enum ManifestError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+    #[error("manifest writer poisoned by a failed burst; storage failure — reopen required")]
+    Poisoned,
     #[error("corrupted manifest header")]
     CorruptedHeader,
     #[error("invalid magic number: expected 0x43455349, got {0:#x}")]
@@ -32,6 +34,8 @@ pub enum ManifestError {
 
 #[derive(Error, Debug)]
 pub enum CesiumError {
+    #[error("database is closed; no further writes are accepted")]
+    DatabaseClosed,
     #[error("memtable error")]
     MemtableError(MemtableError),
     #[error("fs error")]
@@ -145,6 +149,10 @@ pub enum SegmentError {
     ReadOnly,
     #[error("invalid key format")]
     InvalidKey,
+    #[error("slice cancelled by session abort/reaper")]
+    Cancelled,
+    #[error("level disjointness violated (INV8): overlapping segment in leveled level")]
+    OverlapRejected,
     #[error("io error")]
     IoError(io::Error),
 }
