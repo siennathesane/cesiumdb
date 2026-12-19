@@ -7,6 +7,7 @@
 //! batch, and sync logic behind the public [`Db`] API.
 
 use std::{
+    ops::Bound,
     sync::{
         Arc,
         atomic::{
@@ -14,7 +15,7 @@ use std::{
             Ordering,
         },
     },
-    thread,
+    thread::sleep,
     time::Duration,
 };
 
@@ -24,6 +25,8 @@ use parking_lot::{
     RwLock,
 };
 use rayon::prelude::*;
+use smallvec::SmallVec;
+use tracing::error;
 
 use crate::{
     Batch::{
@@ -38,7 +41,10 @@ use crate::{
     ReadAmpStats,
     VersionStats,
     db::{
-        compaction::StallSource,
+        compaction::{
+            StallSnapshot,
+            StallSource,
+        },
         options::Batch,
         state::DbStorageState,
     },
@@ -47,9 +53,13 @@ use crate::{
         KeyBytes,
         ValueBytes,
     },
-    infra::errs::MemtableError as MtError,
+    infra::errs::{
+        ManifestError,
+        MemtableError as MtError,
+        SegmentError,
+    },
     memtable::Memtable,
-    merge,
+    merge::MergeIterator,
     metadata::version::VersionManager,
 };
 
@@ -141,8 +151,7 @@ impl DbInner {
 
             // Prepare key without timestamp for bloom filter checks.
             // Use SmallVec to avoid heap allocation for typical key sizes.
-            let mut key_for_bloom =
-                smallvec::SmallVec::<[u8; 64]>::with_capacity(8 + user_key.len());
+            let mut key_for_bloom = SmallVec::<[u8; 64]>::with_capacity(8 + user_key.len());
             key_for_bloom.extend_from_slice(&ns.to_le_bytes());
             key_for_bloom.extend_from_slice(user_key);
 
@@ -165,7 +174,7 @@ impl DbInner {
                     }
                 }
             } else {
-                let results: Vec<Result<Option<Bytes>, crate::infra::errs::SegmentError>> =
+                let results: Vec<Result<Option<Bytes>, SegmentError>> =
                     self.read_pool.install(|| {
                         version
                             .segments
@@ -199,11 +208,9 @@ impl DbInner {
     pub(crate) fn scan(
         &self,
         ns: u64,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
     ) -> Result<DbScanIterator, CesiumError> {
-        use std::ops::Bound;
-
         // Convert bounds to KeyBytes format (with namespace and timestamp)
         // For namespace isolation, we need to ensure we only scan within the
         // given namespace
@@ -286,7 +293,7 @@ impl DbInner {
         }
 
         // Create merge iterator
-        let merge_iter = merge::MergeIterator::new(iters);
+        let merge_iter = MergeIterator::new(iters);
 
         Ok(DbScanIterator {
             inner: merge_iter,
@@ -304,7 +311,6 @@ impl DbInner {
 
     /// Graded writer throttle: the compaction controller that published
     /// the slowdown is gone (compaction is being redesigned) — removed.
-
     /// Helper: write the remaining portion of a batch, swapping memtables as
     /// needed. Deduplicates the retry logic used by the partial-write,
     /// DataExceedsMaximum, and MemtableIsFrozen paths (
@@ -321,7 +327,10 @@ impl DbInner {
         max_touched: &mut u64,
     ) -> Result<(), CesiumError> {
         while *offset < batch.len() {
-            self.wait_for_frozen_capacity()?;
+            match self.wait_for_frozen_capacity() {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
 
             let new_mtable = {
                 let mut guard = self.state.lock();
@@ -365,8 +374,7 @@ impl DbInner {
         // batch shell lives on the stack and every remaining allocation in
         // the put path is the persisted copy (key/value bytes + memtable
         // entries), never transient scaffolding.
-        let mut _batch =
-            smallvec::SmallVec::<[(KeyBytes, ValueBytes); 4]>::with_capacity(ops.len().min(4));
+        let mut _batch = SmallVec::<[(KeyBytes, ValueBytes); 4]>::with_capacity(ops.len().min(4));
         for b in ops.iter() {
             match b {
                 | PutNs(ns, k, v, ts) => {
@@ -405,7 +413,10 @@ impl DbInner {
         let tag = mtable.id();
 
         if let Some(wal) = self.wal.as_ref() {
-            wal.append_batch(tag, &_batch)?;
+            match wal.append_batch(tag, &_batch) {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
         }
 
         // max_touched: the highest generation this batch's ops actually land
@@ -459,7 +470,10 @@ impl DbInner {
                 }
             },
         };
-        insert_result?;
+        match insert_result {
+            | Ok(()) => {},
+            | Err(e) => return Err(e),
+        }
 
         // duplicate-on-crossing: if the batch straddled a memtable
         // boundary, ops live in a generation newer than `tag`'s file. Append
@@ -470,7 +484,10 @@ impl DbInner {
         if max_touched > tag &&
             let Some(wal) = self.wal.as_ref()
         {
-            wal.append_batch(max_touched, &_batch)?;
+            match wal.append_batch(max_touched, &_batch) {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
             wal.metrics()
                 .duplicate_crossings
                 .fetch_add(1, Ordering::Relaxed);
@@ -483,10 +500,16 @@ impl DbInner {
         // WAL barrier first: make the tail durable before
         // the full flush; sync_wal() is the cheap public form of this.
         if let Some(wal) = self.wal.as_ref() {
-            wal.sync_tail()?;
+            match wal.sync_tail() {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
         }
         let mut guard = self.state.lock();
-        guard.sync()?;
+        match guard.sync() {
+            | Ok(()) => {},
+            | Err(e) => return Err(e),
+        }
         // Update cached curr_memtable to match the new empty memtable
         // created by sync(). Without this, db.get would continue reading
         // from the old (flushed) memtable via the stale cache.
@@ -526,18 +549,20 @@ impl DbInner {
                 // parked at the frozen rail fails fast instead of polling
                 // forever after close returns.
                 drop(guard);
+                error!("writer parked at the frozen rail failed fast: the database is closed");
                 return Err(CesiumError::DatabaseClosed);
             }
             if fatal {
                 drop(guard);
-                return Err(CesiumError::ManifestError(
-                    crate::infra::errs::ManifestError::Poisoned,
-                ));
+                error!(
+                    "writer parked at the frozen rail failed fast: the manifest writer is poisoned"
+                );
+                return Err(CesiumError::ManifestError(ManifestError::Poisoned));
             }
             if frozen < limit as usize {
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
+            sleep(Duration::from_millis(1));
         }
         drop(guard);
         Ok(())
@@ -555,7 +580,7 @@ impl DbInner {
         }
     }
 
-    pub(crate) fn stall_snapshot(&self) -> crate::db::compaction::StallSnapshot {
+    pub(crate) fn stall_snapshot(&self) -> StallSnapshot {
         self.stalls.snapshot()
     }
 

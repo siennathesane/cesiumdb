@@ -192,10 +192,6 @@ impl MetricsCollector {
         self.latency_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_error(&self) {
-        self.error_count.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn snapshot(&self) -> MetricsSnapshot {
         let get_count = self.get_count.load(Ordering::Relaxed);
         let put_count = self.put_count.load(Ordering::Relaxed);
@@ -941,9 +937,7 @@ impl Workload for DeleteHeavyWorkload {
 // ============================================================================
 
 #[derive(Debug)]
-struct WorkerStats {
-    ops_completed: u64,
-}
+struct WorkerStats {}
 
 fn spawn_workers(
     config: &SoakConfig,
@@ -972,9 +966,7 @@ fn spawn_workers(
                     iteration += 1;
                 }
 
-                WorkerStats {
-                    ops_completed: iteration,
-                }
+                WorkerStats {}
             })
         })
         .collect()

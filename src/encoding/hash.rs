@@ -88,10 +88,7 @@ impl BuildHasher for SeedableHasher {
 
 #[cfg(test)]
 mod tests {
-    use std::hash::{
-        Hash,
-        Hasher,
-    };
+    use std::hash::Hasher;
 
     use super::*;
 
@@ -217,15 +214,11 @@ mod tests {
 
         // hash using first instance
         let builder1 = SeedableHasher::new(seed);
-        let mut hasher1 = builder1.build_hasher();
-        test_value.hash(&mut hasher1);
-        let hash1 = hasher1.finish();
+        let hash1 = builder1.hash_one(&test_value);
 
         // hash using second instance (after "restart")
         let builder2 = SeedableHasher::new(seed);
-        let mut hasher2 = builder2.build_hasher();
-        test_value.hash(&mut hasher2);
-        let hash2 = hasher2.finish();
+        let hash2 = builder2.hash_one(&test_value);
 
         assert_eq!(
             hash1, hash2,

@@ -56,7 +56,7 @@ fn stability_mixed_debug_final_verify() {
     println!("Final expected count: {}", v.expected_key_count());
 
     // Final verification after all workers stopped
-    let sample_count = (500_000 / 100).max(100);
+    let sample_count = 500_000 / 100;
     let sample_ok = v.verify_random_sample(&db, sample_count);
     let deletes_ok = v.verify_deletes(&db);
 

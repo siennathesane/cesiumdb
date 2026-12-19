@@ -13,7 +13,11 @@
 //! code.
 
 use std::{
-    io::Write,
+    io::{
+        ErrorKind,
+        Read,
+        Write,
+    },
     path::{
         Path,
         PathBuf,
@@ -22,7 +26,18 @@ use std::{
 
 use super::{
     WalIo,
-    format,
+    format::{
+        Record,
+        WalOp,
+        corrupt_file_name,
+        decode_batch,
+        parse_file_name,
+        scan_file,
+    },
+};
+use crate::infra::errs::{
+    CesiumError,
+    WalError,
 };
 
 /// One recovered memtable generation's records, in file order.
@@ -30,7 +45,7 @@ use super::{
 pub struct RecoveryFile {
     pub memtable_id: u64,
     /// Decoded batches in order; each is replayed with `put_batch`.
-    pub batches: Vec<Vec<format::WalOp>>,
+    pub batches: Vec<Vec<WalOp>>,
 }
 
 /// Recovery outcome.
@@ -61,14 +76,17 @@ pub struct RecoveryStats {
 }
 
 /// Reads a whole file through the injectable I/O layer.
-fn read_file(io: &dyn WalIo, path: &Path) -> Result<Vec<u8>, crate::infra::errs::WalError> {
-    use std::io::Read;
-    let mut f = io
-        .open_read(path)
-        .map_err(crate::infra::errs::WalError::Io)?;
+fn read_file(io: &dyn WalIo, path: &Path) -> Result<Vec<u8>, WalError> {
+    let opened = io.open_read(path);
+    let mut f = match opened {
+        | Ok(f) => f,
+        | Err(e) => return Err(WalError::Io(e)),
+    };
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
-        .map_err(crate::infra::errs::WalError::Io)?;
+    match f.read_to_end(&mut buf) {
+        | Ok(_) => {},
+        | Err(e) => return Err(WalError::Io(e)),
+    }
     Ok(buf)
 }
 
@@ -76,10 +94,20 @@ fn read_file(io: &dyn WalIo, path: &Path) -> Result<Vec<u8>, crate::infra::errs:
 /// matches.
 fn list_files(io: &dyn WalIo, wal_dir: &Path) -> Vec<(u64, usize, PathBuf)> {
     let mut files = Vec::new();
-    let names = io.read_dir_names(wal_dir).unwrap_or_default();
+    let names = match io.read_dir_names(wal_dir) {
+        | Ok(names) => names,
+        | Err(_) => {
+            tracing::error!("wal recovery: read_dir failed; treating wal dir as empty");
+            Vec::new()
+        },
+    };
     for name in names {
-        if let Some((id, part)) = format::parse_file_name(&name) {
-            files.push((id, part.unwrap_or(0), wal_dir.join(&name)));
+        if let Some((id, part)) = parse_file_name(&name) {
+            let part = match part {
+                | Some(p) => p,
+                | None => 0,
+            };
+            files.push((id, part, wal_dir.join(&name)));
         }
     }
     files.sort();
@@ -94,7 +122,7 @@ pub fn recover(
     io: &dyn WalIo,
     wal_dir: &Path,
     high: u64,
-) -> Result<(Vec<RecoveryFile>, RecoveryStats), crate::infra::errs::CesiumError> {
+) -> Result<(Vec<RecoveryFile>, RecoveryStats), CesiumError> {
     let mut stats = RecoveryStats {
         high,
         ..Default::default()
@@ -114,11 +142,9 @@ pub fn recover(
                     stats.swept_files += 1;
                     swept = true;
                 },
-                | Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                | Err(e) if e.kind() == ErrorKind::NotFound => {},
                 | Err(e) => {
-                    return Err(crate::infra::errs::CesiumError::WalError(
-                        crate::infra::errs::WalError::Io(e),
-                    ));
+                    return Err(CesiumError::WalError(WalError::Io(e)));
                 },
             }
         } else {
@@ -126,8 +152,10 @@ pub fn recover(
         }
     }
     if swept {
-        io.fsync_dir(wal_dir)
-            .map_err(crate::infra::errs::WalError::Io)?;
+        match io.fsync_dir(wal_dir) {
+            | Ok(()) => {},
+            | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+        }
     }
 
     // replay the remaining parents in ascending order
@@ -138,24 +166,43 @@ pub fn recover(
     let mut idx = 0usize;
     while idx < kept.len() {
         let parent = kept[idx].0;
-        let mut batches: Vec<Vec<format::WalOp>> = Vec::new();
+        let mut batches: Vec<Vec<WalOp>> = Vec::new();
         // all parts of this parent
         while idx < kept.len() && kept[idx].0 == parent {
             let (_, part, path) = kept[idx].clone();
             max_parent_seen = max_parent_seen.max(parent);
-            let data = read_file(io, &path)?;
-            match format::scan_file(&path, &data, parent) {
+            let read = read_file(io, &path);
+            let data = match read {
+                | Ok(data) => data,
+                | Err(e) => return Err(From::from(e)),
+            };
+            match scan_file(&path, &data, parent) {
                 | Ok(scan) => {
                     for record in &scan.records {
-                        let format::Record::Batch(payload) = record;
-                        let ops = format::decode_batch(payload)?;
+                        let Record::Batch(payload) = record;
+                        let decoded = decode_batch(payload);
+                        let ops = match decoded {
+                            | Ok(ops) => ops,
+                            | Err(e) => return Err(From::from(e)),
+                        };
                         stats.batches += 1;
                         stats.ops += ops.len() as u64;
                         stats.bytes += payload.len() as u64;
                         batches.push(ops);
                     }
                     if scan.torn_tail {
-                        quarantine_tail(io, wal_dir, &path, parent, part, &data, scan.valid_end)?;
+                        match quarantine_tail(
+                            io,
+                            wal_dir,
+                            &path,
+                            parent,
+                            part,
+                            &data,
+                            scan.valid_end,
+                        ) {
+                            | Ok(()) => {},
+                            | Err(e) => return Err(e),
+                        }
                         stats.quarantined_files += 1;
                     }
                     last_file = Some((parent, part, path.clone(), scan.valid_end));
@@ -164,13 +211,13 @@ pub fn recover(
                     // header mismatch/bad magic: rename the whole file aside
                     // and skip — never replay a file whose header
                     // disagrees with its name
-                    let corrupt = wal_dir.join(format::corrupt_file_name(
-                        parent,
-                        (part != 0).then_some(part),
-                    ));
-                    let _ = io.rename(&path, &corrupt);
-                    io.fsync_dir(wal_dir)
-                        .map_err(crate::infra::errs::WalError::Io)?;
+                    let corrupt =
+                        wal_dir.join(corrupt_file_name(parent, (part != 0).then_some(part)));
+                    io.rename(&path, &corrupt);
+                    match io.fsync_dir(wal_dir) {
+                        | Ok(()) => {},
+                        | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+                    }
                     stats.quarantined_files += 1;
                 },
             }
@@ -199,9 +246,10 @@ pub fn recover(
     // high - 1 (the generation whose file was last reclaimed — exactly what
     // a pre-crash DB would have been on), and the first post-recovery swap
     // allocates exactly `high`, matching the GC cursor.
-    let live = files
-        .last()
-        .map_or(high.saturating_sub(1), |f| f.memtable_id);
+    let live = match files.last() {
+        | Some(f) => f.memtable_id,
+        | None => high.saturating_sub(1),
+    };
     stats.live_memtable_id = live;
     stats.next_memtable_id = stats
         .high
@@ -231,27 +279,32 @@ fn quarantine_tail(
     part: usize,
     data: &[u8],
     valid_end: u64,
-) -> Result<(), crate::infra::errs::CesiumError> {
-    let corrupt = wal_dir.join(format::corrupt_file_name(
-        parent,
-        (part != 0).then_some(part),
-    ));
+) -> Result<(), CesiumError> {
+    let corrupt = wal_dir.join(corrupt_file_name(parent, (part != 0).then_some(part)));
     // copy the discarded tail aside for forensics (best-effort), then
     // truncate + fsync the live file + the directory
-    if (valid_end as usize) < data.len() {
-        if let Ok(mut f) = io.open_corrupt(&corrupt) {
-            let _ = f.write_all(&data[valid_end as usize..]);
-            let _ = io.sync_data(&f);
-        }
+    if (valid_end as usize) < data.len() &&
+        let Ok(mut f) = io.open_corrupt(&corrupt)
+    {
+        let _ = f.write_all(&data[valid_end as usize..]);
+        let _ = io.sync_data(&f);
     }
-    let file = io
-        .open_rw(path, false)
-        .map_err(crate::infra::errs::WalError::Io)?;
-    io.set_len(&file, valid_end)
-        .map_err(crate::infra::errs::WalError::Io)?;
-    io.sync_data(&file)
-        .map_err(crate::infra::errs::WalError::Io)?;
-    io.fsync_dir(wal_dir)
-        .map_err(crate::infra::errs::WalError::Io)?;
+    let opened = io.open_rw(path, false);
+    let file = match opened {
+        | Ok(file) => file,
+        | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+    };
+    match io.set_len(&file, valid_end) {
+        | Ok(()) => {},
+        | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+    }
+    match io.sync_data(&file) {
+        | Ok(()) => {},
+        | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+    }
+    match io.fsync_dir(wal_dir) {
+        | Ok(()) => {},
+        | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+    }
     Ok(())
 }

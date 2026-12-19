@@ -4,10 +4,24 @@
 //! coordinate descent to converge on a global performance optimum.
 
 use std::{
-    fs,
+    env::temp_dir,
+    fs::{
+        create_dir_all,
+        write,
+    },
+    io::Error,
     path::PathBuf,
+    process::id,
 };
 
+use self::{
+    scoring::compute_score,
+    workload::{
+        run_mixed_benchmark,
+        run_read_benchmark,
+        run_write_benchmark,
+    },
+};
 use crate::{
     Db,
     DbOptions,
@@ -15,6 +29,7 @@ use crate::{
         compaction::SchedulerConfig,
         state::DbStorageBuilder,
     },
+    infra::errs::CesiumError,
 };
 
 mod scoring;
@@ -49,7 +64,9 @@ pub struct AutoconfigResult {
 #[derive(Debug, thiserror::Error)]
 pub enum AutoconfigError {
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] Error),
+    #[error("database error: {0}")]
+    Db(#[from] CesiumError),
     #[error("No valid configuration found")]
     NoValidConfig,
 }
@@ -85,7 +102,11 @@ impl Autoconfigurator {
 
     /// Runs the full autoconfiguration process.
     pub fn run(&self) -> Result<AutoconfigResult, AutoconfigError> {
-        fs::create_dir_all(&self.output_dir)?;
+        let created = create_dir_all(&self.output_dir);
+        match created {
+            | Ok(()) => {},
+            | Err(e) => return Err(From::from(e)),
+        }
 
         let space = if self.quick_mode {
             ParameterSpace::quick()
@@ -110,7 +131,11 @@ impl Autoconfigurator {
         );
         println!("   Benchmarking baseline configuration...");
 
-        let baseline_score = self.benchmark_config(&baseline)?;
+        let benchmarked = self.benchmark_config(&baseline);
+        let baseline_score = match benchmarked {
+            | Ok(score) => score,
+            | Err(e) => return Err(e),
+        };
         println!(
             "   Baseline score: {:.0} (write={:.0} ops/s, read={:.0} ops/s, mixed={:.0} ops/s)",
             baseline_score.raw,
@@ -141,7 +166,11 @@ impl Autoconfigurator {
                 );
 
                 for (idx, candidate) in candidates.iter().enumerate() {
-                    let score = self.benchmark_config(candidate)?;
+                    let benchmarked = self.benchmark_config(candidate);
+                    let score = match benchmarked {
+                        | Ok(score) => score,
+                        | Err(e) => return Err(e),
+                    };
                     println!(
                         "     [{}/{}] score={:.0} (write={:.0}, read={:.0}, mixed={:.0})",
                         idx + 1,
@@ -164,7 +193,11 @@ impl Autoconfigurator {
 
         // Final validation
         println!("\n✅ Final validation run...");
-        let final_score = self.benchmark_config(&best)?;
+        let validated = self.benchmark_config(&best);
+        let final_score = match validated {
+            | Ok(score) => score,
+            | Err(e) => return Err(e),
+        };
         println!(
             "   Final score: {:.0} (write={:.0}, read={:.0}, mixed={:.0})",
             final_score.raw,
@@ -208,7 +241,11 @@ score_threshold = {score_threshold}
             scheduler_target_segment_size = best.scheduler.target_segment_size,
             score_threshold = best.scheduler.score_threshold,
         );
-        fs::write(&config_path, toml)?;
+        let written = write(&config_path, toml);
+        match written {
+            | Ok(()) => {},
+            | Err(e) => return Err(From::from(e)),
+        }
         println!("\n📝 Config written to: {}", config_path.display());
 
         Ok(AutoconfigResult {
@@ -223,9 +260,12 @@ score_threshold = {score_threshold}
 
     /// Benchmarks a single configuration point.
     fn benchmark_config(&self, point: &ConfigPoint) -> Result<Score, AutoconfigError> {
-        let db_path =
-            std::env::temp_dir().join(format!("cesiumdb_autoconfig_{}", std::process::id()));
-        fs::create_dir_all(&db_path)?;
+        let db_path = temp_dir().join(format!("cesiumdb_autoconfig_{}", id()));
+        let created = create_dir_all(&db_path);
+        match created {
+            | Ok(()) => {},
+            | Err(e) => return Err(From::from(e)),
+        }
 
         let mut opts = DbOptions::default();
         opts.data_dir(db_path.clone())
@@ -233,10 +273,14 @@ score_threshold = {score_threshold}
             .max_memtables(point.storage.num_memtable_limit)
             .scheduler_config(point.scheduler.clone());
 
-        let db = Db::open(opts).unwrap();
+        let opened = Db::open(opts);
+        let db = match opened {
+            | Ok(db) => db,
+            | Err(e) => return Err(From::from(e)),
+        };
 
         // Write benchmark
-        let write_metrics = workload::run_write_benchmark(
+        let write_metrics = run_write_benchmark(
             db.clone(),
             self.write_workers,
             100,
@@ -252,7 +296,7 @@ score_threshold = {score_threshold}
         }
 
         // Read benchmark
-        let read_metrics = workload::run_read_benchmark(
+        let read_metrics = run_read_benchmark(
             db.clone(),
             self.write_workers,
             1_000_000,
@@ -262,7 +306,7 @@ score_threshold = {score_threshold}
         );
 
         // Mixed benchmark
-        let mixed_metrics = workload::run_mixed_benchmark(
+        let mixed_metrics = run_mixed_benchmark(
             db.clone(),
             self.write_workers,
             1_000_000,
@@ -270,10 +314,6 @@ score_threshold = {score_threshold}
             self.mixed_duration_secs,
         );
 
-        Ok(scoring::compute_score(
-            &write_metrics,
-            &read_metrics,
-            &mixed_metrics,
-        ))
+        Ok(compute_score(&write_metrics, &read_metrics, &mixed_metrics))
     }
 }

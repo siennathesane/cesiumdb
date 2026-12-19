@@ -49,8 +49,14 @@ static COUNTING: crate::count_alloc::CountingAlloc = crate::count_alloc::Countin
     reason = "Not actually unused, but the compiler can't see that the `benchmarks` feature is enabled in some contexts."
 )]
 use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    ops::Bound,
+    path::Path,
+};
 
 use bytes::Bytes;
+use tracing::error;
 
 use crate::{
     Batch::{
@@ -59,7 +65,11 @@ use crate::{
         Put,
         PutNs,
     },
-    db::inner::DbInner,
+    db::{
+        inner::DbInner,
+        state::DEFAULT_NUM_LEVELS,
+    },
+    metadata::reader::ManifestReader,
 };
 
 // ============================================================================
@@ -90,8 +100,6 @@ pub(crate) mod db;
 
 // ---- feature surfaces ----
 pub mod autoconfig;
-#[cfg(feature = "count_allocs")]
-pub mod count_alloc;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 
@@ -163,21 +171,17 @@ pub use wal::{
 /// Test/diagnostic census of the on-disk manifest: `(l0_ids, l0_ranges,
 /// level_ids)`. Hidden from docs; used by shutdown-census and recovery
 /// integration tests.
+/// `(l0_ids, l0_ranges, level_ids)` triple returned by [`manifest_census`].
 #[doc(hidden)]
-pub fn manifest_census(
-    path: &std::path::Path,
-) -> Result<
-    (
-        std::collections::BTreeSet<u64>,
-        Vec<(Vec<u8>, Vec<u8>)>,
-        Vec<(u8, Vec<u64>)>,
-    ),
-    CesiumError,
-> {
-    let recovered =
-        metadata::reader::ManifestReader::recover_with_quality(path, db::state::DEFAULT_NUM_LEVELS)
-            .map_err(|e| CesiumError::ManifestError(e))?;
-    let mut l0_ids = std::collections::BTreeSet::new();
+pub type ManifestCensus = (BTreeSet<u64>, Vec<(Vec<u8>, Vec<u8>)>, Vec<(u8, Vec<u64>)>);
+
+#[doc(hidden)]
+pub fn manifest_census(path: &Path) -> Result<ManifestCensus, CesiumError> {
+    let recovered = match ManifestReader::recover_with_quality(path, DEFAULT_NUM_LEVELS) {
+        | Ok(r) => r,
+        | Err(e) => return Err(CesiumError::ManifestError(e)),
+    };
+    let mut l0_ids = BTreeSet::new();
     let mut l0_ranges = Vec::new();
     // third slot kept: per-level id lists — always empty in the flat model
     let level_ids: Vec<(u8, Vec<u64>)> = Vec::new();
@@ -235,7 +239,10 @@ impl Db {
                 | None => Ok(None),
                 | Some(v) => Ok(Some(v.as_bytes())),
             },
-            | Err(e) => Err(e),
+            | Err(e) => {
+                error!(error = ?e, "db get failed");
+                Err(e)
+            },
         }
     }
 
@@ -293,8 +300,8 @@ impl Db {
     pub fn scan_ns(
         &self,
         ns: u64,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
     ) -> Result<DbScanIterator, CesiumError> {
         self.inner.scan(ns, lower, upper)
     }
@@ -304,8 +311,8 @@ impl Db {
     /// See [`scan_ns`](Self::scan_ns) for more details.
     pub fn scan(
         &self,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
     ) -> Result<DbScanIterator, CesiumError> {
         self.scan_ns(DEFAULT_NS, lower, upper)
     }
@@ -399,8 +406,8 @@ impl Db {
     /// redesigned — the counters stay for API compatibility). Combined with
     /// the WAL byte counter this yields write amplification: total bytes
     /// written to storage per byte of user data.
-    pub fn io_stats(&self) -> crate::infra::stats::IoStatsSnapshot {
-        crate::infra::stats::io_stats_snapshot()
+    pub fn io_stats(&self) -> IoStatsSnapshot {
+        io_stats_snapshot()
     }
 
     /// Returns read amplification statistics.

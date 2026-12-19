@@ -34,6 +34,8 @@ use bytes::{
     Bytes,
     BytesMut,
 };
+use crc32fast::hash;
+use tracing::error;
 
 use crate::infra::errs::ManifestError;
 
@@ -82,16 +84,25 @@ impl ManifestHeader {
     /// Decode header from bytes
     pub fn decode(mut data: Bytes) -> Result<Self, ManifestError> {
         if data.len() < 48 {
+            error!(
+                len = data.len(),
+                "manifest header truncated: fewer than the 48-byte header"
+            );
             return Err(ManifestError::CorruptedHeader);
         }
 
         let magic = data.get_u32_le();
         if magic != MANIFEST_MAGIC {
+            error!(
+                magic = format!("{magic:#x}"),
+                "manifest header magic mismatch: not a CesiumDB manifest"
+            );
             return Err(ManifestError::InvalidMagic(magic));
         }
 
         let version = data.get_u32_le();
         if version != MANIFEST_VERSION {
+            error!(version, "unsupported manifest format version");
             return Err(ManifestError::UnsupportedVersion(version));
         }
 
@@ -126,7 +137,7 @@ pub struct EditEntry {
 impl EditEntry {
     /// Create a new edit entry
     pub fn new(edit_type: u8, payload: Bytes) -> Self {
-        let crc32 = crc32fast::hash(&payload);
+        let crc32 = hash(&payload);
         Self {
             edit_type,
             payload,
@@ -147,6 +158,7 @@ impl EditEntry {
     /// Decode entry from bytes
     pub fn decode(mut data: Bytes) -> Result<(Self, usize), ManifestError> {
         if data.is_empty() {
+            error!("manifest edit entry missing: nothing follows the framing");
             return Err(ManifestError::CorruptedHeader);
         }
 
@@ -157,18 +169,29 @@ impl EditEntry {
         };
 
         if data.len() < 4 {
+            error!("manifest edit entry truncated before the CRC32");
             return Err(ManifestError::CorruptedHeader);
         }
         let crc32 = data.get_u32_le();
 
         if data.len() < payload_len as usize {
+            error!(
+                payload_len,
+                available = data.len(),
+                "manifest edit entry payload truncated"
+            );
             return Err(ManifestError::CorruptedHeader);
         }
         let payload = data.split_to(payload_len as usize);
 
         // Verify CRC
-        let computed_crc = crc32fast::hash(&payload);
+        let computed_crc = hash(&payload);
         if computed_crc != crc32 {
+            error!(
+                expected = crc32,
+                actual = computed_crc,
+                "manifest edit entry CRC32 mismatch: corrupt or torn entry"
+            );
             return Err(ManifestError::CrcMismatch {
                 expected: crc32,
                 actual: computed_crc,
@@ -210,9 +233,11 @@ pub fn read_varint(data: &mut Bytes) -> Result<(u64, usize), ManifestError> {
 
     loop {
         if data.is_empty() {
+            error!("manifest varint truncated: no bytes left to read");
             return Err(ManifestError::CorruptedHeader);
         }
         if bytes_read >= 10 {
+            error!("manifest varint exceeds 10 bytes: corrupt entry");
             return Err(ManifestError::CorruptedHeader);
         }
 

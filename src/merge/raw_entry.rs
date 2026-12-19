@@ -14,6 +14,8 @@ use std::cmp::Ordering;
 
 use bytes::Bytes;
 
+use crate::encoding::simd::simd_compare_keys;
+
 /// A lightweight wrapper around raw serialized key/value bytes.
 ///
 /// Key format: `[ns:8][user_key:var][inverted_ts:16]`
@@ -37,7 +39,10 @@ impl RawEntry {
     /// Reads the namespace from the first 8 bytes of key_data.
     #[inline]
     pub fn ns(&self) -> u64 {
-        u64::from_le_bytes(self.key_data[0..8].try_into().unwrap())
+        u64::from_le_bytes(match self.key_data[0..8].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        })
     }
 
     /// Returns the user key slice: bytes 8..len-16 of key_data.
@@ -50,11 +55,11 @@ impl RawEntry {
     #[inline]
     pub fn ts(&self) -> u128 {
         // IMPORTANT: Timestamps are now stored as big-endian
-        let inverted = u128::from_be_bytes(
-            self.key_data[self.key_data.len() - 16..]
-                .try_into()
-                .unwrap(),
-        );
+        let inverted =
+            u128::from_be_bytes(match self.key_data[self.key_data.len() - 16..].try_into() {
+                | Ok(v) => v,
+                | Err(_) => unreachable!("slice length statically guaranteed"),
+            });
         u128::MAX - inverted
     }
 
@@ -91,7 +96,7 @@ impl RawEntry {
             .cmp(&other_ns)
             .then_with(|| {
                 // Compare user key bytes
-                crate::encoding::simd::simd_compare_keys(self.user_key(), other.user_key())
+                simd_compare_keys(self.user_key(), other.user_key())
             })
             .then_with(|| {
                 // Compare inverted timestamps as bytes (already in correct

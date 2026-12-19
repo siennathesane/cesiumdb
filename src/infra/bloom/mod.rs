@@ -32,8 +32,8 @@
 mod bitmap;
 pub(crate) use bitmap::*;
 
-mod bloom;
-pub(crate) use bloom::*;
+mod filter;
+pub(crate) use filter::*;
 
 mod filter_size;
 pub(crate) use filter_size::*;

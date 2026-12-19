@@ -1,4 +1,5 @@
 use std::{
+    hint::black_box,
     ops::Bound,
     sync::Arc,
     time::Duration,
@@ -23,20 +24,12 @@ use criterion::{
     Criterion,
     SamplingMode,
     Throughput,
-    black_box,
-    criterion_group,
-    criterion_main,
 };
-use once_cell::sync::Lazy;
-use parking_lot::Mutex;
 use rand::Rng;
 use tempfile::{
     TempDir,
     tempdir,
 };
-
-static TEMP_DIR: Lazy<Mutex<TempDir>> =
-    Lazy::new(|| Mutex::new(tempdir().expect("failed to create temp dir")));
 
 fn create_test_segment(dir: &TempDir) -> Arc<Segment> {
     // add a random component to filenames to ensure uniqueness
@@ -88,7 +81,7 @@ fn bench_write_small_kv(c: &mut Criterion, dir: &TempDir) {
     group.throughput(Throughput::Elements(count as u64));
     group.bench_function(BenchmarkId::from_parameter(count), |b| {
         // create segment before benchmark
-        let mut segment = create_test_segment(&dir);
+        let mut segment = create_test_segment(dir);
 
         // generate kv pairs
         let kv_pairs = (0..count)
@@ -102,11 +95,11 @@ fn bench_write_small_kv(c: &mut Criterion, dir: &TempDir) {
 
             // write all kv pairs
             for (key, value) in &kv_pairs {
-                black_box(segment_ref.write(key, value).unwrap());
+                segment_ref.write(key, value).unwrap();
             }
 
             // force flush to ensure all writes complete
-            black_box(segment_ref.flush().unwrap());
+            segment_ref.flush().unwrap();
         });
     });
 
@@ -182,7 +175,7 @@ fn bench_sync(c: &mut Criterion, dir: &TempDir) {
         b.iter_batched_ref(
             || {
                 // setup: create segment and generate kv pairs
-                let segment = create_test_segment(&dir);
+                let segment = create_test_segment(dir);
                 let kv_pairs = (0..count)
                     .map(|_| generate_kv_pair(16, 64, 0))
                     .collect::<Vec<_>>();
@@ -225,7 +218,7 @@ fn bench_segment_get(c: &mut Criterion, dir: &TempDir) {
                 b.iter_batched_ref(
                     || {
                         // setup: create segment and populate with kv pairs
-                        let mut segment = create_test_segment(&dir);
+                        let mut segment = create_test_segment(dir);
 
                         // generate and write a set of key-value pairs
                         let num_pairs = 100;
@@ -234,7 +227,7 @@ fn bench_segment_get(c: &mut Criterion, dir: &TempDir) {
                         // get mutable reference and write data
                         {
                             let segment_ref = Arc::get_mut(&mut segment).unwrap();
-                            for i in 0..num_pairs {
+                            for _i in 0..num_pairs {
                                 let (key, value) = generate_kv_pair(key_size, value_size, 0);
                                 // store the key for later lookups
                                 keys.push(key.clone());
@@ -258,7 +251,7 @@ fn bench_segment_get(c: &mut Criterion, dir: &TempDir) {
                         for _ in 0..20 {
                             let idx = rng.random_range(0..keys.len());
                             // just black_box the result without unwrapping
-                            black_box(segment.get(&keys[idx]));
+                            black_box(segment.get(&keys[idx]).ok().flatten());
                         }
                     },
                     BatchSize::LargeInput,
@@ -296,7 +289,7 @@ fn bench_segment_scan(c: &mut Criterion, dir: &TempDir) {
                 b.iter_batched_ref(
                     || {
                         // Setup: create segment with ordered keys
-                        let mut segment = create_test_segment(&dir);
+                        let mut segment = create_test_segment(dir);
 
                         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(size);
 
@@ -309,7 +302,7 @@ fn bench_segment_scan(c: &mut Criterion, dir: &TempDir) {
                                 let key = KeyBytes::new(DEFAULT_NS, Bytes::from(x), clock.time());
 
                                 let y = format!("v{:05}", i).as_bytes().to_vec();
-                                let mut value = ValueBytes::new(DEFAULT_NS, Bytes::from(y));
+                                let value = ValueBytes::new(DEFAULT_NS, Bytes::from(y));
 
                                 let key_bytes = key.serialize();
 

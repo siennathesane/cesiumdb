@@ -3,18 +3,23 @@
 
 extern crate cbindgen;
 
-use std::env;
+use std::env::var;
+
+use cbindgen::Builder;
 
 fn main() {
-    let crate_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let crate_dir = var("CARGO_MANIFEST_DIR").unwrap();
 
     // TODO(@siennathesane): enable ffi support.
-    let enable_str = env::var("ENABLE_FFI").unwrap_or_else(|_| "false".to_string());
+    let enable_str = match var("ENABLE_FFI") {
+        | Ok(v) => v,
+        | Err(_) => "false".to_string(),
+    };
     if enable_str != "true" {
         return;
     }
 
-    cbindgen::Builder::new()
+    Builder::new()
         .with_crate(crate_dir)
         .generate()
         .expect("Unable to generate bindings")

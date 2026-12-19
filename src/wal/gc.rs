@@ -9,19 +9,26 @@
 
 use std::{
     collections::BTreeMap,
-    io,
-    path::PathBuf,
+    io::ErrorKind,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::atomic::Ordering,
 };
 
-use crate::wal::format;
+use super::{
+    WalManager,
+    fsync_segment_tree,
+};
+use crate::wal::format::parse_file_name;
 
-impl super::WalManager {
+impl WalManager {
     /// Queues a flushed memtable generation for GC with its segment dir
     /// (the shared helper used by BOTH
     /// the background flusher and `drain_frozen_memtables`). Runs contiguous
     /// GC passes. Never fails a caller: every abort is a logged liveness retry.
-    pub fn gc_after_flush(&self, memtable_id: u64, segment_dir: &std::path::Path) {
+    pub fn gc_after_flush(&self, memtable_id: u64, segment_dir: &Path) {
         self.shared
             .gc_backlog
             .lock()
@@ -33,13 +40,15 @@ impl super::WalManager {
     /// (`segments/*/` under the wal dir; `.corrupt` never matches —
     fn list_wal_files(&self) -> BTreeMap<u64, Vec<PathBuf>> {
         let mut files: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
-        let names = self
-            .shared
-            .io
-            .read_dir_names(&self.shared.wal_dir)
-            .unwrap_or_default();
+        let names = match self.shared.io.read_dir_names(&self.shared.wal_dir) {
+            | Ok(names) => names,
+            | Err(_) => {
+                tracing::error!("wal gc: read_dir failed; treating wal dir as empty");
+                Vec::new()
+            },
+        };
         for name in names {
-            if let Some((id, _part)) = format::parse_file_name(&name) {
+            if let Some((id, _part)) = parse_file_name(&name) {
                 files
                     .entry(id)
                     .or_default()
@@ -75,7 +84,7 @@ impl super::WalManager {
             let (next_id, segment_dir) = next;
 
             // step 1: segment + directory durability
-            if let Err(e) = super::fsync_segment_tree(&segment_dir, &*self.shared.io) {
+            if let Err(e) = fsync_segment_tree(&segment_dir, &*self.shared.io) {
                 tracing::error!(
                     error = ?e,
                     dir = %segment_dir.display(),
@@ -166,7 +175,7 @@ impl super::WalManager {
                                 .gc_files_unlinked
                                 .fetch_add(1, Ordering::Relaxed);
                         },
-                        | Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                        | Err(e) if e.kind() == ErrorKind::NotFound => {},
                         | Err(e) => {
                             tracing::error!(error = ?e, file = %part.display(), "wal gc: unlink failed");
                         },

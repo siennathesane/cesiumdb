@@ -39,6 +39,11 @@ use bytes::{
     Bytes,
     BytesMut,
 };
+use crc32c::{
+    crc32c,
+    crc32c_append,
+};
+use tracing::error;
 
 use crate::{
     encoding::keypair::{
@@ -92,22 +97,36 @@ pub fn corrupt_file_name(memtable_id: u64, part: Option<usize>) -> String {
 /// Frozen rule: the replay glob accepts only
 /// `wal-[0-9]*.log` and `wal-[0-9]*.log.[0-9]+`; `.corrupt` never replays.
 pub fn parse_file_name(name: &str) -> Option<(u64, Option<usize>)> {
-    let rest = name.strip_prefix("wal-")?;
+    let stripped = name.strip_prefix("wal-");
+    let rest = match stripped {
+        | Some(rest) => rest,
+        | None => return None,
+    };
     let (id_str, part) = match rest.split_once(".log.") {
         | Some((id, part)) => (id, Some(part)),
-        | None => (rest.strip_suffix(".log")?, None),
+        | None => match rest.strip_suffix(".log") {
+            | Some(id) => (id, None),
+            | None => return None,
+        },
     };
     if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let id: u64 = id_str.parse().ok()?;
+    let id: u64 = match id_str.parse() {
+        | Ok(id) => id,
+        | Err(_) => return None,
+    };
     match part {
         | None => Some((id, None)),
         | Some(p) => {
             if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            Some((id, Some(p.parse::<usize>().ok()?)))
+            let p = match p.parse::<usize>() {
+                | Ok(p) => p,
+                | Err(_) => return None,
+            };
+            Some((id, Some(p)))
         },
     }
 }
@@ -153,6 +172,7 @@ impl FileHeader {
     /// ) agreement with the file's memtable id.
     pub fn decode(bytes: &[u8], expected_memtable_id: u64) -> Result<FileHeader, WalError> {
         if bytes.len() < FILE_HEADER_SIZE {
+            error!(len = bytes.len(), "wal file header truncated");
             return Err(WalError::CorruptedRecord {
                 file: String::new(),
                 offset: 0,
@@ -163,30 +183,46 @@ impl FileHeader {
             });
         }
         if &bytes[0..8] != FILE_HEADER_MAGIC {
+            error!(magic = ?&bytes[0..8], "wal file header magic mismatch");
             return Err(WalError::CorruptedRecord {
                 file: String::new(),
                 offset: 0,
                 reason: format!("bad magic {:?}", &bytes[0..8]),
             });
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("12-8=4 bytes"));
+        let version = u32::from_le_bytes(match bytes[8..12].try_into() {
+            | Ok(b) => b,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         if version != FILE_FORMAT_VERSION {
+            error!(version, "unsupported wal file format version");
             return Err(WalError::CorruptedRecord {
                 file: String::new(),
                 offset: 0,
                 reason: format!("unsupported format version {version}"),
             });
         }
-        let flags = u32::from_le_bytes(bytes[12..16].try_into().expect("16-12=4 bytes"));
+        let flags = u32::from_le_bytes(match bytes[12..16].try_into() {
+            | Ok(b) => b,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         if flags & FLAG_CRC32C == 0 {
+            error!("wal file header missing crc32c flag");
             return Err(WalError::CorruptedRecord {
                 file: String::new(),
                 offset: 0,
                 reason: "crc32c flag not set".into(),
             });
         }
-        let memtable_id = u64::from_le_bytes(bytes[16..24].try_into().expect("24-16=8 bytes"));
+        let memtable_id = u64::from_le_bytes(match bytes[16..24].try_into() {
+            | Ok(b) => b,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         if memtable_id != expected_memtable_id {
+            error!(
+                memtable_id,
+                expected_memtable_id, "wal file header memtable id does not match file name"
+            );
             return Err(WalError::CorruptedRecord {
                 file: String::new(),
                 offset: 0,
@@ -196,7 +232,10 @@ impl FileHeader {
                 ),
             });
         }
-        let created_hlc = u64::from_le_bytes(bytes[24..32].try_into().expect("32-24=8 bytes"));
+        let created_hlc = u64::from_le_bytes(match bytes[24..32].try_into() {
+            | Ok(b) => b,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         Ok(FileHeader {
             version,
             flags,
@@ -221,6 +260,39 @@ pub enum WalOp {
         ts: u128,
         key: Bytes,
     },
+}
+
+/// Takes `n` bytes off the front of `data`, erroring on truncation with the
+/// frozen mid-decode corruption error (same log fields as before).
+fn take_slice<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], WalError> {
+    if data.len() < n {
+        error!(
+            need = n,
+            have = data.len(),
+            "wal op payload truncated mid-decode"
+        );
+        return Err(WalError::CorruptedRecord {
+            file: String::new(),
+            offset: 0,
+            reason: "truncated op payload".into(),
+        });
+    }
+    let (head, tail) = data.split_at(n);
+    *data = tail;
+    Ok(head)
+}
+
+/// Takes a fixed-width little-endian field off the front of `data`; the
+/// slice length is statically guaranteed by `N`.
+fn take_le<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], WalError> {
+    let head = match take_slice(data, N) {
+        | Ok(head) => head,
+        | Err(e) => return Err(e),
+    };
+    match head.try_into() {
+        | Ok(field) => Ok(field),
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    }
 }
 
 impl WalOp {
@@ -283,29 +355,44 @@ impl WalOp {
     }
 
     pub fn decode(data: &mut &[u8]) -> Result<WalOp, WalError> {
-        let mut take = |n: usize| -> Result<&[u8], WalError> {
-            if data.len() < n {
-                return Err(WalError::CorruptedRecord {
-                    file: String::new(),
-                    offset: 0,
-                    reason: "truncated op payload".into(),
-                });
-            }
-            let (head, tail) = data.split_at(n);
-            *data = tail;
-            Ok(head)
+        let op = match take_slice(data, 1) {
+            | Ok(op) => op[0],
+            | Err(e) => return Err(e),
         };
-        let op = take(1)?[0];
         match op {
             | 1 => {
-                let ns = u64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
-                let ts = u128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
-                let klen = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
-                let key = Bytes::copy_from_slice(take(klen)?);
-                let tomb = take(1)?[0];
-                let vlen = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
-                let value = Bytes::copy_from_slice(take(vlen)?);
+                let ns = u64::from_le_bytes(match take_le::<8>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                });
+                let ts = u128::from_le_bytes(match take_le::<16>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                });
+                let klen = u32::from_le_bytes(match take_le::<4>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                }) as usize;
+                let key_bytes = match take_slice(data, klen) {
+                    | Ok(key) => key,
+                    | Err(e) => return Err(e),
+                };
+                let key = Bytes::copy_from_slice(key_bytes);
+                let tomb = match take_slice(data, 1) {
+                    | Ok(tomb) => tomb[0],
+                    | Err(e) => return Err(e),
+                };
+                let vlen = u32::from_le_bytes(match take_le::<4>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                }) as usize;
+                let value_bytes = match take_slice(data, vlen) {
+                    | Ok(value) => value,
+                    | Err(e) => return Err(e),
+                };
+                let value = Bytes::copy_from_slice(value_bytes);
                 if tomb != 0 {
+                    error!("wal put op carries the tombstone flag");
                     return Err(WalError::CorruptedRecord {
                         file: String::new(),
                         offset: 0,
@@ -315,13 +402,33 @@ impl WalOp {
                 Ok(WalOp::Put { ns, ts, key, value })
             },
             | 2 => {
-                let ns = u64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
-                let ts = u128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
-                let klen = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
-                let key = Bytes::copy_from_slice(take(klen)?);
-                let tomb = take(1)?[0];
-                let _vlen = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes"));
+                let ns = u64::from_le_bytes(match take_le::<8>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                });
+                let ts = u128::from_le_bytes(match take_le::<16>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                });
+                let klen = u32::from_le_bytes(match take_le::<4>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                }) as usize;
+                let key_bytes = match take_slice(data, klen) {
+                    | Ok(key) => key,
+                    | Err(e) => return Err(e),
+                };
+                let key = Bytes::copy_from_slice(key_bytes);
+                let tomb = match take_slice(data, 1) {
+                    | Ok(tomb) => tomb[0],
+                    | Err(e) => return Err(e),
+                };
+                let _vlen = u32::from_le_bytes(match take_le::<4>(data) {
+                    | Ok(b) => b,
+                    | Err(e) => return Err(e),
+                });
                 if tomb != 1 {
+                    error!("wal delete op is missing the tombstone flag");
                     return Err(WalError::CorruptedRecord {
                         file: String::new(),
                         offset: 0,
@@ -330,11 +437,14 @@ impl WalOp {
                 }
                 Ok(WalOp::Delete { ns, ts, key })
             },
-            | other => Err(WalError::CorruptedRecord {
-                file: String::new(),
-                offset: 0,
-                reason: format!("unknown op discriminant {other}"),
-            }),
+            | other => {
+                error!(op = other, "unknown wal op discriminant");
+                Err(WalError::CorruptedRecord {
+                    file: String::new(),
+                    offset: 0,
+                    reason: format!("unknown op discriminant {other}"),
+                })
+            },
         }
     }
 }
@@ -456,20 +566,36 @@ pub fn encode_batch_kv(batch: &[(KeyBytes, ValueBytes)]) -> Bytes {
 /// truncation or unknown discriminant — replay discards the whole batch.
 pub fn decode_batch(mut payload: &[u8]) -> Result<Vec<WalOp>, WalError> {
     if payload.len() < 8 {
+        error!(len = payload.len(), "wal batch header truncated");
         return Err(WalError::CorruptedRecord {
             file: String::new(),
             offset: 0,
             reason: "batch header truncated".into(),
         });
     }
-    let op_count = u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes")) as usize;
-    let _reserved = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+    let op_count = u32::from_le_bytes(match payload[0..4].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    }) as usize;
+    let _reserved = u32::from_le_bytes(match payload[4..8].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    });
     payload = &payload[8..];
     let mut ops = Vec::with_capacity(op_count.min(1024));
     for _ in 0..op_count {
-        ops.push(WalOp::decode(&mut payload)?);
+        let decoded = WalOp::decode(&mut payload);
+        let op = match decoded {
+            | Ok(op) => op,
+            | Err(e) => return Err(e),
+        };
+        ops.push(op);
     }
     if !payload.is_empty() {
+        error!(
+            extra = payload.len(),
+            "wal batch carries trailing bytes after the last op"
+        );
         return Err(WalError::CorruptedRecord {
             file: String::new(),
             offset: 0,
@@ -515,7 +641,7 @@ pub fn fragment_into(payload: &[u8], file_offset: u64, out: &mut Vec<u8>) {
         };
         let frag = &payload[offset..offset + take];
         let rtype_byte = rtype as u8;
-        let crc = crc32c::crc32c_append(crc32c::crc32c(&[rtype_byte]), frag);
+        let crc = crc32c_append(crc32c(&[rtype_byte]), frag);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(take as u16).to_le_bytes());
         out.push(rtype_byte);
@@ -601,9 +727,7 @@ pub fn fragment_record(payload: &[u8], file_offset: u64) -> Bytes {
         let frag = &payload[offset..offset + take];
         let rtype_byte = rtype as u8;
         let mut header = BytesMut::with_capacity(FRAGMENT_HEADER_SIZE);
-        header.extend_from_slice(
-            &crc32c::crc32c_append(crc32c::crc32c(&[rtype_byte]), frag).to_le_bytes(),
-        );
+        header.extend_from_slice(&crc32c_append(crc32c(&[rtype_byte]), frag).to_le_bytes());
         header.put_u16_le(take as u16);
         header.put_u8(rtype_byte);
         out.put_slice(&header);
@@ -706,9 +830,14 @@ fn read_fragment(file: &[u8], offset: usize) -> Frag<'_> {
         }
         return Frag::Bad;
     }
-    let crc = u32::from_le_bytes(file[offset..offset + 4].try_into().expect("4 bytes"));
-    let len =
-        u16::from_le_bytes(file[offset + 4..offset + 6].try_into().expect("2 bytes")) as usize;
+    let crc = u32::from_le_bytes(match file[offset..offset + 4].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    });
+    let len = u16::from_le_bytes(match file[offset + 4..offset + 6].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    }) as usize;
     let rtype = file[offset + 6];
     if len == 0 {
         // zero-padded block tail: legal padding is all zeros. Block
@@ -734,7 +863,7 @@ fn read_fragment(file: &[u8], offset: usize) -> Frag<'_> {
         return Frag::Bad;
     }
     let payload = &file[payload_start..payload_end];
-    let expect = crc32c::crc32c_append(crc32c::crc32c(&[rtype as u8]), payload);
+    let expect = crc32c_append(crc32c(&[rtype as u8]), payload);
     if expect != crc {
         return Frag::Bad;
     }
@@ -758,7 +887,11 @@ pub fn scan_file(
     expected_memtable_id: u64,
 ) -> Result<FileScan, WalError> {
     let name = file_name_for_errors.display().to_string();
-    let header = FileHeader::decode(data, expected_memtable_id)?;
+    let decoded_header = FileHeader::decode(data, expected_memtable_id);
+    let header = match decoded_header {
+        | Ok(header) => header,
+        | Err(e) => return Err(e),
+    };
     let _ = header; // validated; fields carried by caller context
     let mut records = Vec::new();
     let mut offset = FILE_HEADER_SIZE;
@@ -822,7 +955,7 @@ pub fn scan_file(
                         },
                     },
                 }
-                offset = next_offset as usize;
+                offset = next_offset;
             },
         }
     }
@@ -1419,7 +1552,7 @@ mod gap_tests {
         let tail_start = image.len();
         let block_rest = BLOCK_SIZE - ((tail_start - FILE_HEADER_SIZE) % BLOCK_SIZE);
         assert!(block_rest > 0);
-        image.extend(std::iter::repeat(0xaa).take(block_rest));
+        image.extend(std::iter::repeat_n(0xaa, block_rest));
         let scan = scan_file(Path::new("t"), &image, 1).expect("scan");
         // the record is still readable (it precedes the padding), but the
         // tail is torn
@@ -1479,7 +1612,7 @@ mod gap_tests {
         payload.put_u32_le(crc32c::crc32c(&[FRAGMENT_TYPE_FULL]));
         payload.put_u16_le((MAX_FRAGMENT_PAYLOAD + 1) as u16);
         payload.put_u8(FRAGMENT_TYPE_FULL);
-        payload.put_slice(&vec![0u8; 16]);
+        payload.put_slice(&[0u8; 16]);
         let mut image = FileHeader::new(1, 0).encode().to_vec();
         image.extend_from_slice(&payload);
 

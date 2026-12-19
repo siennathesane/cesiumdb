@@ -32,7 +32,10 @@ fn open_opts(path: &std::path::Path, wal: bool) -> std::sync::Arc<cesiumdb::Db> 
 }
 
 /// Referenced segment ids straight from the manifest replay.
-fn manifest_ids(path: &std::path::Path) -> (BTreeSet<u64>, Vec<(Vec<u8>, Vec<u8>)>) {
+/// `(segment_ids, key_ranges)` census pair.
+type ManifestIds = (BTreeSet<u64>, Vec<(Vec<u8>, Vec<u8>)>);
+
+fn manifest_ids(path: &std::path::Path) -> ManifestIds {
     let (l0_ids, l0_ranges, level_ids) = cesiumdb::manifest_census(path).expect("manifest replay");
     let mut ids = l0_ids;
     for (_, level) in level_ids {

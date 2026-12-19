@@ -6,15 +6,10 @@
 //! # Usage
 //!
 //! Initialize telemetry at application startup:
-//! ```rust,no_run
-//! # #[cfg(feature = "telemetry")]
-//! use cesiumdb::telemetry;
 //!
-//! # fn main() {
-//! # #[cfg(feature = "telemetry")]
-//! let _guard = telemetry::init_with_jaeger("http://localhost:4317");
+//! ```ignore
+//! let _guard = cesiumdb::telemetry::init();
 //! // ... use CesiumDB ...
-//! # }
 //! ```
 //!
 //! # Zero-Cost Abstraction
@@ -23,32 +18,28 @@
 //! to zero overhead. When enabled, overhead is minimal (<5% typical workloads).
 
 #[cfg(feature = "telemetry")]
-use opentelemetry::{
-    global,
-    trace::TracerProvider as _,
-};
+use opentelemetry::global;
 #[cfg(feature = "telemetry")]
-use opentelemetry_sdk::{
-    runtime,
-    trace::{
-        RandomIdGenerator,
-        Sampler,
-        TracerProvider,
-    },
+use opentelemetry_sdk::trace::{
+    RandomIdGenerator,
+    Sampler,
+    SdkTracerProvider,
 };
 
 /// Guard that ensures telemetry is properly flushed on drop
 pub struct TelemetryGuard {
     #[cfg(feature = "telemetry")]
-    _private: (),
+    provider: Option<SdkTracerProvider>,
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         #[cfg(feature = "telemetry")]
-        {
-            // Flush all pending spans
-            global::shutdown_tracer_provider();
+        if let Some(provider) = self.provider.take() {
+            // Flush all pending spans and shut the provider down
+            if let Err(e) = provider.shutdown() {
+                eprintln!("telemetry provider shutdown failed: {e}");
+            }
         }
     }
 }
@@ -76,21 +67,23 @@ impl Drop for TelemetryGuard {
 /// https://docs.rs/opentelemetry-otlp for OTLP exporter setup
 #[cfg(feature = "telemetry")]
 pub fn init() -> TelemetryGuard {
-    use opentelemetry_sdk::trace;
-
     // Create a basic tracer provider without an exporter
     // Spans are generated but not exported anywhere
-    let provider = trace::TracerProvider::builder()
+    let provider = SdkTracerProvider::builder()
         .with_sampler(Sampler::AlwaysOn)
         .with_id_generator(RandomIdGenerator::default())
-        .with_resource(opentelemetry_sdk::Resource::new(vec![
-            opentelemetry::KeyValue::new("service.name", "cesiumdb"),
-        ]))
+        .with_resource(
+            opentelemetry_sdk::Resource::builder()
+                .with_attribute(opentelemetry::KeyValue::new("service.name", "cesiumdb"))
+                .build(),
+        )
         .build();
 
-    global::set_tracer_provider(provider);
+    global::set_tracer_provider(provider.clone());
 
-    TelemetryGuard { _private: () }
+    TelemetryGuard {
+        provider: Some(provider),
+    }
 }
 
 /// Initialize OpenTelemetry with a custom tracer provider
@@ -113,9 +106,11 @@ pub fn init() -> TelemetryGuard {
 /// # }
 /// ```
 #[cfg(feature = "telemetry")]
-pub fn init_with_provider(provider: TracerProvider) -> TelemetryGuard {
-    global::set_tracer_provider(provider);
-    TelemetryGuard { _private: () }
+pub fn init_with_provider(provider: SdkTracerProvider) -> TelemetryGuard {
+    global::set_tracer_provider(provider.clone());
+    TelemetryGuard {
+        provider: Some(provider),
+    }
 }
 
 /// No-op initialization when telemetry feature is disabled
@@ -123,11 +118,6 @@ pub fn init_with_provider(provider: TracerProvider) -> TelemetryGuard {
 pub fn init() -> TelemetryGuard {
     TelemetryGuard {}
 }
-
-/// Instrumentation helpers
-///
-/// These macros provide zero-cost abstractions that compile away when
-/// the telemetry feature is disabled.
 
 /// Create a debug span (only active when telemetry feature is enabled)
 ///
@@ -179,7 +169,7 @@ mod tests {
         // Just ensure it compiles and doesn't panic
         let _guard = TelemetryGuard {
             #[cfg(feature = "telemetry")]
-            _private: (),
+            provider: None,
         };
     }
 }

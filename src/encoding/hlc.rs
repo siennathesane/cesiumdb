@@ -16,7 +16,10 @@ use std::{
             Ordering::Relaxed,
         },
     },
-    thread,
+    thread::{
+        sleep,
+        spawn,
+    },
     time::{
         Duration,
         SystemTime,
@@ -44,10 +47,11 @@ pub struct HybridLogicalClock {
 impl HybridLogicalClock {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn new() -> Self {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let now = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+            | Ok(d) => d,
+            | Err(e) => panic!("system clock before UNIX_EPOCH: {e}"),
+        }
+        .as_nanos();
         #[cfg(target_arch = "aarch64")]
         let last_tick = Arc::new(StdAtomicU128::new(now));
         #[cfg(target_arch = "x86_64")]
@@ -57,13 +61,14 @@ impl HybridLogicalClock {
 
         let last_tick_clone = last_tick.clone();
         let done_clone = done.clone();
-        thread::spawn(move || {
+        spawn(move || {
             while !done_clone.load(Relaxed) {
-                thread::sleep(Duration::from_nanos(TICK_FREQUENCY_IN_NS));
-                let now = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos();
+                sleep(Duration::from_nanos(TICK_FREQUENCY_IN_NS));
+                let now = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+                    | Ok(d) => d,
+                    | Err(e) => panic!("system clock before UNIX_EPOCH: {e}"),
+                }
+                .as_nanos();
                 let diff = now.saturating_sub(last_tick_clone.load(Relaxed));
                 if diff == 0 {
                     continue;

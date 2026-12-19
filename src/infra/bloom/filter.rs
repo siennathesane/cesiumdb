@@ -216,7 +216,7 @@ where
     T: Hash,
 {
     fn default() -> Self {
-        crate::infra::bloom::BloomFilterBuilder::default().build()
+        BloomFilterBuilder::default().build()
     }
 }
 

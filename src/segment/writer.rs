@@ -2,6 +2,7 @@ use std::{
     fmt::{
         Debug,
         Formatter,
+        Result as FmtResult,
     },
     sync::{
         Arc,
@@ -15,7 +16,10 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tracing::instrument;
+use tracing::{
+    error,
+    instrument,
+};
 
 use crate::{
     infra::{
@@ -86,6 +90,7 @@ impl SegmentWriter {
     where
         F: FnOnce(&mut [u8]), {
         if self.closing.load(Relaxed) {
+            error!("block write rejected: segment writer is closing");
             return Err(Closing);
         }
 
@@ -96,6 +101,11 @@ impl SegmentWriter {
         if required_size > self.map.len() {
             let new_size = self.calculate_new_size(required_size);
             if let Err(e) = self.map.grow(new_size) {
+                error!(
+                    error = ?e,
+                    new_size,
+                    "failed to grow segment map for block write"
+                );
                 return Err(e);
             }
         }
@@ -104,6 +114,7 @@ impl SegmentWriter {
 
         // Write block directly to mmap using the builder function
         if let Err(e) = self.map.write_to_range(block_range, builder_fn) {
+            error!(error = ?e, "failed to write block directly to segment map");
             return Err(e);
         }
 
@@ -221,11 +232,17 @@ impl SegmentWriter {
         }
 
         let current_offset = self.current_offset();
-        self.map.close()?;
+        match self.map.close() {
+            | Ok(_) => {},
+            | Err(e) => return Err(e),
+        }
 
         // Truncate file to actual written size to eliminate space amplification
         // from pre-allocated unused space.
-        self.map.shrink(current_offset as u64)?;
+        match self.map.shrink(current_offset as u64) {
+            | Ok(_) => {},
+            | Err(e) => return Err(e),
+        }
 
         self.closed.store(true, Relaxed);
         Ok(())
@@ -233,7 +250,7 @@ impl SegmentWriter {
 }
 
 impl Debug for SegmentWriter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("SegmentWriter")
             .field("current_offset", &self.current_offset())
             .field("block_count", &self.block_count())

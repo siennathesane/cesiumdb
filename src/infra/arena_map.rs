@@ -27,6 +27,12 @@
 //! express lanes.
 
 use std::{
+    alloc::{
+        Layout,
+        alloc,
+        dealloc,
+    },
+    array::from_fn,
     cell::Cell,
     collections::Bound,
     hash::{
@@ -34,7 +40,15 @@ use std::{
         Hasher,
         RandomState,
     },
-    ptr,
+    ptr::{
+        self,
+        NonNull,
+        null_mut,
+    },
+    slice::{
+        from_raw_parts,
+        from_raw_parts_mut,
+    },
     sync::{
         Arc,
         atomic::{
@@ -47,6 +61,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tracing::error;
 
 use crate::{
     encoding::keypair::{
@@ -73,19 +88,29 @@ struct Chunk {
     size: usize,
 }
 
+// SAFETY: `Chunk` exclusively owns its raw allocation (`mem`/`size`); the
+// pointer is never dereferenced to mutate the struct, so moving a `Chunk` to
+// another thread cannot outlive or dangle the allocation it owns.
 unsafe impl Send for Chunk {}
+// SAFETY: `&Chunk` exposes no interior mutability — `mem`/`size` are fixed at
+// construction — so sharing it only shares the allocation, whose bytes the
+// arena touches solely under its atomics / immutable-after-publish discipline
+// (see the note above `ArenaMap::atomic_at`).
 unsafe impl Sync for Chunk {}
 
 impl Chunk {
     fn new(size: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(size, 64).expect("arena chunk layout");
+        let layout = match Layout::from_size_align(size, 64) {
+            | Ok(l) => l,
+            | Err(_) => panic!("arena chunk layout invalid: size={size}"),
+        };
         // SAFETY: size is nonzero.
-        let ptr = unsafe { std::alloc::alloc(layout) };
-        assert!(!ptr.is_null(), "arena chunk allocation failed");
-        Chunk {
-            mem: ptr::NonNull::new(ptr).expect("non-null chunk allocation"),
-            size,
-        }
+        let ptr = unsafe { alloc(layout) };
+        let mem = match NonNull::new(ptr) {
+            | Some(p) => p,
+            | None => panic!("arena chunk allocation failed"),
+        };
+        Chunk { mem, size }
     }
 
     fn as_ptr(&self) -> *mut u8 {
@@ -97,14 +122,13 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         // SAFETY: allocated with this exact layout in `Chunk::new`.
         unsafe {
-            std::alloc::dealloc(
+            dealloc(
                 self.mem.as_ptr(),
-                std::alloc::Layout::from_size_align_unchecked(self.size, 64),
+                Layout::from_size_align_unchecked(self.size, 64),
             );
         }
     }
 }
-
 /// Owner handle so arena bytes can back a zero-copy [`bytes::Bytes`] value
 /// (memtable reads slice straight out of the chunk, and an outstanding
 /// `Bytes` pins its chunk even if the memtable is swapped out and dropped).
@@ -116,7 +140,7 @@ impl AsRef<[u8]> for ChunkOwner {
         // SAFETY: the chunk buffer is `self.0.size` allocated bytes, alive
         // as long as this owner's Arc holds the chunk. (Chunk::as_ptr
         // resolves here and returns the buffer pointer, not a struct ptr.)
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.0.size) }
+        unsafe { from_raw_parts(self.0.as_ptr(), self.0.size) }
     }
 }
 
@@ -129,7 +153,17 @@ pub(crate) struct ArenaMap {
     chunk_size: usize,
 }
 
+// SAFETY: every field is either an atomic or fixed at construction; the raw
+// chunk pointers are only dereferenced under the arena's discipline — node
+// bytes are written exclusively before the publishing CAS and never mutated
+// after publication — and chunk memory outlives every pointer because the
+// map's master Arc reference is only released in `Drop`, while outstanding
+// `ChunkOwner`s pin their chunks beyond that. Moving the map between threads
+// therefore cannot race or dangle.
 unsafe impl Send for ArenaMap {}
+// SAFETY: shared use across threads goes through atomics (tower slots, bump
+// counter, chunk slots) and reads only immutable-after-publish node bytes, so
+// `&ArenaMap` never races on non-atomic memory.
 unsafe impl Sync for ArenaMap {}
 
 fn node_idx(chunk: usize, off: usize) -> u32 {
@@ -150,10 +184,10 @@ impl ArenaMap {
             "chunk count must fit the 12-bit node index"
         );
         let slots: Box<[AtomicPtr<Chunk>]> = (0..max_chunks)
-            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .map(|_| AtomicPtr::new(null_mut()))
             .collect();
         ArenaMap {
-            head: std::array::from_fn(|_| AtomicU32::new(NIL)),
+            head: from_fn(|_| AtomicU32::new(NIL)),
             chunks: slots,
             bump: AtomicU64::new(0),
             len: AtomicU64::new(0),
@@ -181,12 +215,7 @@ impl ArenaMap {
         // winner's (chunks are interchangeable zeroed buffers; the bump
         // pointer decides who owns which byte range).
         if self.chunks[chunk_idx]
-            .compare_exchange(
-                std::ptr::null_mut(),
-                fresh,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             // SAFETY: we created `fresh` and it was never published.
@@ -246,9 +275,7 @@ impl ArenaMap {
         let key_len = self.key_len_of(idx);
         let height = self.height_of(idx);
         // SAFETY: within the published node's key region.
-        unsafe {
-            std::slice::from_raw_parts(self.node_base(idx).add(HEADER_SIZE + 4 * height), key_len)
-        }
+        unsafe { from_raw_parts(self.node_base(idx).add(HEADER_SIZE + 4 * height), key_len) }
     }
 
     fn next_of(&self, idx: u32, level: usize) -> u32 {
@@ -312,8 +339,13 @@ impl ArenaMap {
     /// skipped by CASing the counter to the next chunk base, so both fields
     /// only ever advance.
     fn reserve(&self, total: usize) -> Result<u32, ArenaFull> {
-        debug_assert!(total % NODE_ALIGN == 0);
+        debug_assert!(total.is_multiple_of(NODE_ALIGN));
         if total > self.chunk_size {
+            error!(
+                total,
+                chunk_size = self.chunk_size,
+                "arena reservation exceeds a single chunk; put fails as arena-full"
+            );
             return Err(ArenaFull);
         }
         loop {
@@ -321,6 +353,11 @@ impl ArenaMap {
             let chunk = (bump >> 32) as usize;
             let off = (bump & u32::MAX as u64) as usize;
             if chunk >= self.chunks.len() {
+                error!(
+                    chunk,
+                    chunks = self.chunks.len(),
+                    "arena chunk budget exhausted; put fails as arena-full"
+                );
                 return Err(ArenaFull);
             }
             let (target, skipped) = if off + total > self.chunk_size {
@@ -406,7 +443,10 @@ impl ArenaMap {
         let height = random_height();
         let node_len = HEADER_SIZE + 4 * height + kl + vl;
         let total = node_len.next_multiple_of(NODE_ALIGN);
-        let idx = self.reserve(total)?;
+        let idx = match self.reserve(total) {
+            | Ok(v) => v,
+            | Err(e) => return Err(e),
+        };
 
         // SAFETY: the reserved range is exclusively ours until the first
         // tower CAS publishes the node.
@@ -415,8 +455,8 @@ impl ArenaMap {
             let koff = HEADER_SIZE + 4 * height;
             (
                 base as *const AtomicU32,
-                std::slice::from_raw_parts_mut(base.add(koff), kl),
-                std::slice::from_raw_parts_mut(base.add(koff + kl), vl),
+                from_raw_parts_mut(base.add(koff), kl),
+                from_raw_parts_mut(base.add(koff + kl), vl),
             )
         };
         // SAFETY: exclusive header access before publish.
@@ -501,7 +541,14 @@ impl ArenaMap {
         // adopt exactly that count; the map's master reference is never
         // touched, so an owner dropping before the map cannot free the chunk.
         let ptr = unsafe { self.chunk_ptr(chunk_idx) };
+        // SAFETY: `ptr` came from `Arc::into_raw` (see
+        // `install_chunk_if_absent`) and still belongs to the map's master
+        // reference; incrementing the strong count first takes exactly one new
+        // reference for our owner.
         unsafe { Arc::increment_strong_count(ptr) };
+        // SAFETY: `ptr` was produced by `Arc::into_raw` for this exact
+        // `Arc<Chunk>` type, and the increment above granted us the count that
+        // this handle now owns and releases on drop.
         let owner = ChunkOwner(unsafe { Arc::from_raw(ptr) });
         let abs = off + start;
         Bytes::from_owner(owner).slice(abs..abs + len)
@@ -566,10 +613,10 @@ impl Iterator for ArenaMapIterator {
             }
             self.cur = self.map.next_of(cur, 0);
 
-            if let Some(skip) = &self.skip_once {
-                if self.map.key_slice(cur) == skip.as_ref() {
-                    continue;
-                }
+            if let Some(skip) = &self.skip_once &&
+                self.map.key_slice(cur) == skip.as_ref()
+            {
+                continue;
             }
 
             let key = self.map.key_slice(cur);

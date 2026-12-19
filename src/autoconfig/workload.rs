@@ -9,7 +9,10 @@ use std::{
             Ordering,
         },
     },
-    thread,
+    thread::{
+        sleep,
+        spawn,
+    },
     time::{
         Duration,
         Instant,
@@ -52,7 +55,7 @@ pub fn run_write_benchmark(
             let ops = ops_written.clone();
             let bytes = bytes_written.clone();
             let shutdown = shutdown.clone();
-            thread::spawn(move || {
+            spawn(move || {
                 let _rng = ThreadRng::default();
                 let value = vec![0u8; value_size];
                 let worker_key_offset = id * 1_000_000;
@@ -68,7 +71,7 @@ pub fn run_write_benchmark(
         })
         .collect();
 
-    thread::sleep(Duration::from_secs(duration_secs));
+    sleep(Duration::from_secs(duration_secs));
     shutdown.store(true, Ordering::Relaxed);
     for w in workers {
         let _ = w.join();
@@ -113,7 +116,7 @@ pub fn run_read_benchmark(
             let db = db.clone();
             let ops = ops.clone();
             let shutdown = shutdown.clone();
-            thread::spawn(move || {
+            spawn(move || {
                 let mut rng = ThreadRng::default();
                 let value = vec![0u8; value_size];
                 let worker_key_offset = id * 1_000_000;
@@ -135,7 +138,7 @@ pub fn run_read_benchmark(
         })
         .collect();
 
-    thread::sleep(Duration::from_secs(duration_secs));
+    sleep(Duration::from_secs(duration_secs));
     shutdown.store(true, Ordering::Relaxed);
     for w in workers {
         let _ = w.join();

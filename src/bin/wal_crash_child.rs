@@ -7,33 +7,50 @@
 //! at-least-once contract after a true process death.
 
 use std::{
+    env::args,
+    fs::OpenOptions,
     io::Write,
     os::unix::io::AsRawFd,
+    path::PathBuf,
+    process::{
+        exit,
+        id,
+    },
+};
+
+use cesiumdb::{
+    Db,
+    DbOptions,
+};
+use libc::{
+    SIGKILL,
+    fsync,
+    kill,
 };
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut argv = args().skip(1);
     let mut db = None;
     let mut ledger = None;
     let mut ops = 100usize;
     let mut kill_at = 50usize;
-    while let Some(a) = args.next() {
+    while let Some(a) = argv.next() {
         match a.as_str() {
-            | "--db" => db = Some(args.next().unwrap()),
-            | "--ledger" => ledger = Some(args.next().unwrap()),
-            | "--ops" => ops = args.next().unwrap().parse().unwrap(),
-            | "--kill-at" => kill_at = args.next().unwrap().parse().unwrap(),
+            | "--db" => db = Some(argv.next().unwrap()),
+            | "--ledger" => ledger = Some(argv.next().unwrap()),
+            | "--ops" => ops = argv.next().unwrap().parse().unwrap(),
+            | "--kill-at" => kill_at = argv.next().unwrap().parse().unwrap(),
             | other => panic!("unknown arg {other}"),
         }
     }
     let db_path = db.expect("--db");
     let ledger_path = ledger.expect("--ledger");
 
-    let mut opts = cesiumdb::DbOptions::new();
-    opts.data_dir(std::path::PathBuf::from(&db_path));
-    let database = cesiumdb::Db::open(opts).expect("child opens db");
+    let mut opts = DbOptions::new();
+    opts.data_dir(PathBuf::from(&db_path));
+    let database = Db::open(opts).expect("child opens db");
 
-    let mut ledger = std::fs::OpenOptions::new()
+    let mut ledger = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&ledger_path)
@@ -49,7 +66,7 @@ fn main() {
                 writeln!(ledger, "{i}").expect("ledger write");
                 ledger.flush().expect("ledger flush");
                 unsafe {
-                    libc::fsync(ledger.as_raw_fd());
+                    fsync(ledger.as_raw_fd());
                 }
             },
             | Err(e) => panic!("write failed before kill: {e}"),
@@ -57,7 +74,7 @@ fn main() {
         if i == kill_at {
             // true process death: no Drop, no flush, no cleanup
             unsafe {
-                libc::kill(std::process::id() as i32, libc::SIGKILL);
+                kill(id() as i32, SIGKILL);
             }
             unreachable!("SIGKILL");
         }
@@ -65,5 +82,5 @@ fn main() {
 
     // completed without reaching kill_at: exit cleanly
     drop(database);
-    std::process::exit(0);
+    exit(0);
 }

@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
 use std::{
-    fs,
+    env::var,
+    fs::create_dir_all,
+    ops::Bound,
     path::PathBuf,
     sync::Arc,
 };
 
 use bytes::Bytes;
 use rand::random;
+use tracing::error;
 
 use crate::{
     encoding::keypair::{
@@ -17,15 +20,24 @@ use crate::{
     },
     infra::{
         errs::SegmentError,
+        index::Index,
+        map::Map,
         utils::Serializer,
     },
     memtable::Memtable,
     segment::{
+        BlockType,
         DEFAULT_SEGMENT_SIZE,
+        Metadata,
         Segment,
         builder::SegmentBuilder,
+        debug_key_head,
     },
 };
+
+/// Flush output: the sealed segment paired with its `(min_key, max_key)`
+/// bounds (what [`flush_memtable`] returns on success).
+type FlushOutput = (Arc<Segment>, Vec<u8>, Vec<u8>);
 
 /// Flush a memtable to disk as an L0 segment.
 ///
@@ -54,15 +66,31 @@ pub fn flush_memtable(
     memtable: Arc<Memtable>,
     output_path: PathBuf,
     segment_id: u64,
-) -> Result<(Arc<Segment>, Vec<u8>, Vec<u8>), SegmentError> {
+) -> Result<FlushOutput, SegmentError> {
     // Ensure the output directory exists
-    if let Some(parent) = output_path.parent() &&
-        let Err(e) = fs::create_dir_all(parent)
-    {
-        return Err(SegmentError::IoError(e));
+    if let Some(parent) = output_path.parent() {
+        match create_dir_all(parent) {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(
+                    path = ?parent,
+                    error = ?e,
+                    "failed to create the flush output's parent directory"
+                );
+                return Err(SegmentError::IoError(e));
+            },
+        }
     }
-    if let Err(e) = fs::create_dir_all(&output_path) {
-        return Err(SegmentError::IoError(e));
+    match create_dir_all(&output_path) {
+        | Ok(()) => {},
+        | Err(e) => {
+            error!(
+                path = ?output_path,
+                error = ?e,
+                "failed to create the segment output directory"
+            );
+            return Err(SegmentError::IoError(e));
+        },
     }
 
     let builder = match SegmentBuilder::new(output_path.clone()) {
@@ -80,10 +108,11 @@ pub fn flush_memtable(
     let segment_mut = match Arc::try_unwrap(segment) {
         | Ok(s) => s,
         | Err(_) => {
-            return Err(SegmentError::CantCreateWriter(
-                crate::segment::BlockType::Key,
+            error!(
                 segment_id,
-            ));
+                "failed to take sole ownership of the freshly built segment Arc"
+            );
+            return Err(SegmentError::CantCreateWriter(BlockType::Key, segment_id));
         },
     };
 
@@ -102,11 +131,10 @@ pub fn flush_memtable(
     let mut last_val: Option<ValueBytes> = None;
 
     // Scan all entries in the memtable (including tombstones)
-    use std::collections::Bound;
     let iter = memtable.scan(Bound::Unbounded, Bound::Unbounded);
 
     // Order gate: the segment builder assumes ascending serialized keys.
-    let debug_order = std::env::var("DEBUG_ORDER_GATE").is_ok();
+    let debug_order = var("DEBUG_ORDER_GATE").is_ok();
     let mut flush_prev: Option<Bytes> = None;
 
     for (key, value) in iter {
@@ -118,8 +146,8 @@ pub fn flush_memtable(
             eprintln!(
                 "FLUSH_INV memtable={} prev={} cur={}",
                 memtable.id(),
-                crate::segment::debug_key_head(prev.as_ref()),
-                crate::segment::debug_key_head(ser.as_ref())
+                debug_key_head(prev.as_ref()),
+                debug_key_head(ser.as_ref())
             );
         }
         flush_prev = Some(ser);
@@ -161,15 +189,31 @@ pub fn flush_memtable(
         if min_key.is_none() {
             min_key = Some(key_bytes.to_vec());
         }
-        if let Err(e) = seg.write(key_bytes.as_ref(), val_bytes.as_ref()) {
-            return Err(e);
+        match seg.write(key_bytes.as_ref(), val_bytes.as_ref()) {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(
+                    segment_id,
+                    error = ?e,
+                    "failed to write the final buffered entry to the flushed segment"
+                );
+                return Err(e);
+            },
         }
         max_key = Some(key_bytes.to_vec());
     }
 
     // Close the segment (writes index and metadata)
-    if let Err(e) = seg.close() {
-        return Err(e);
+    match seg.close() {
+        | Ok(()) => {},
+        | Err(e) => {
+            error!(
+                segment_id,
+                error = ?e,
+                "failed to close the flushed segment (index/metadata write)"
+            );
+            return Err(e);
+        },
     }
 
     tracing::info!(
@@ -188,10 +232,6 @@ pub fn flush_memtable(
     let val_id = segment_id + 1;
 
     // Open memory maps for the flushed files
-    use crate::infra::{
-        index::Index,
-        map::Map,
-    };
     let key_path = output_path.join(key_id.to_string());
     let val_path = output_path.join(val_id.to_string());
 
@@ -205,11 +245,14 @@ pub fn flush_memtable(
     });
 
     // Read the key metadata to find the index location
-    use crate::segment::Metadata;
     let key_metadata = {
         let len = key_map.len();
         // Metadata is at the very end (32 bytes: 4 × u64)
         if len < 32 {
+            error!(
+                key_id,
+                len, "flushed key file shorter than the 32-byte segment metadata"
+            );
             return Err(SegmentError::CorruptedBlock);
         }
         match key_map.read_range(len - 32..len, |slice| {
@@ -225,6 +268,10 @@ pub fn flush_memtable(
         let len = val_map.len();
         // Metadata is at the very end (32 bytes: 4 × u64)
         if len < 32 {
+            error!(
+                val_id,
+                len, "flushed value file shorter than the 32-byte segment metadata"
+            );
             return Err(SegmentError::CorruptedBlock);
         }
         match val_map.read_range(len - 32..len, |slice| {
@@ -241,6 +288,7 @@ pub fn flush_memtable(
         let size = key_metadata.index_size();
 
         if key_map.len() < start + size {
+            error!(key_id, "flushed key index range falls outside the key file");
             return Err(SegmentError::CorruptedBlock);
         }
 
@@ -265,11 +313,28 @@ pub fn flush_memtable(
     // commit_burst failure points).
 
     // Return segment with min/max keys (empty vec if no keys)
-    Ok((
-        segment,
-        min_key.unwrap_or_default(),
-        max_key.unwrap_or_default(),
-    ))
+    let min_key = match min_key {
+        | Some(k) => k,
+        | None => {
+            error!(
+                segment_id,
+                "flush produced no minimum key; defaulting to an empty bound"
+            );
+            Vec::new()
+        },
+    };
+    let max_key = match max_key {
+        | Some(k) => k,
+        | None => {
+            error!(
+                segment_id,
+                "flush produced no maximum key; defaulting to an empty bound"
+            );
+            Vec::new()
+        },
+    };
+
+    Ok((segment, min_key, max_key))
 }
 
 #[cfg(test)]

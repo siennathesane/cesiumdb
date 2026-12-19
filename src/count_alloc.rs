@@ -29,23 +29,37 @@ thread_local! {
 /// Counting allocator over the system allocator.
 pub struct CountingAlloc;
 
+// SAFETY: pure pass-through to `System` — allocation semantics (null on
+// failure, layout honor, alignment) are inherited unchanged; only counter
+// side effects are added, which cannot violate GlobalAlloc's contract.
 unsafe impl GlobalAlloc for CountingAlloc {
+    // SAFETY: see the impl-level comment — delegates to `System.alloc`.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         THREAD_ALLOCS.with(|c| c.set(c.get() + 1));
         THREAD_BYTES.with(|c| c.set(c.get() + layout.size()));
+        // SAFETY: caller upholds GlobalAlloc's layout contract; System does the
+        // real work.
         unsafe { System.alloc(layout) }
     }
 
+    // SAFETY: `ptr` came from a prior matching `alloc`/`realloc` — same
+    // contract `System` handed us, passed back unchanged.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr/layout pair originally produced by System via this
+        // allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    // SAFETY: pass-through to `System.realloc` with the same ptr/layout
+    // pairing the caller received from this allocator.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         THREAD_ALLOCS.with(|c| c.set(c.get() + 1));
         THREAD_BYTES.with(|c| c.set(c.get() + new_size.saturating_sub(layout.size())));
+        // SAFETY: ptr/layout pair originally produced by System via this
+        // allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

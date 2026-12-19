@@ -7,9 +7,11 @@
 
 #![allow(unused_imports)]
 
+use std::io;
+
 use super::*;
 
-mod tests {
+mod suite {
     use bytes::Bytes;
 
     use super::{
@@ -664,7 +666,7 @@ mod tests {
     fn read_highwater_rejects_short_file() {
         let dir = temp_wal_dir("hw_short");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("HIGHWATER"), &[0u8; 10]).unwrap();
+        std::fs::write(dir.join("HIGHWATER"), [0u8; 10]).unwrap();
         assert_eq!(WalManager::read_high_water(&dir), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -727,7 +729,10 @@ mod tests {
         let w = Arc::clone(&wal);
         let handle = std::thread::spawn(move || {
             for i in 1..128u128 {
-                w.append(0, &[put(0, i, b"k", &big)])?;
+                match w.append(0, &[put(0, i, b"k", &big)]) {
+                    | Ok(()) => {},
+                    | Err(e) => return Err(e),
+                }
             }
             Ok(())
         });
@@ -1040,8 +1045,11 @@ mod tests {
         // F_ALLOCATEALL fallback; both failures are non-fatal
         let dir = temp_wal_dir("prealloc");
         let path = dir.join("prealloc.bin");
+        // fresh file in a fresh temp dir — nothing to truncate, so
+        // truncate stays off (matches RealWalIo::open_rw semantics)
         let f = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .read(true)
             .open(&path)
@@ -1072,7 +1080,7 @@ mod fault_tests {
 
     use super::{
         recover as wal_recover,
-        tests::opts,
+        suite::opts,
         *,
     };
     use crate::wal::*;

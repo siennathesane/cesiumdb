@@ -1,4 +1,10 @@
-use std::ptr;
+use std::{
+    mem::align_of,
+    ptr::{
+        copy_nonoverlapping,
+        write_bytes,
+    },
+};
 
 #[cfg(test)]
 use bytes::BufMut;
@@ -90,7 +96,7 @@ impl Block {
         // SAFETY: Verify alignment invariants in debug builds
         debug_assert!(!dst.is_null(), "Destination pointer must not be null");
         debug_assert!(
-            (dst as usize).is_multiple_of(std::mem::align_of::<u16>()),
+            (dst as usize).is_multiple_of(align_of::<u16>()),
             "Destination pointer must be 2-byte aligned for u16 writes"
         );
 
@@ -98,21 +104,21 @@ impl Block {
         // Each write uses non-overlapping offsets.
         unsafe {
             // write num_entries
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.num_entries.to_le_bytes().as_ptr(),
                 dst,
                 size_of::<u16>(),
             );
 
             // write offsets
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.offsets.as_ptr(),
                 dst.add(size_of::<u16>()),
                 self.offsets.len(),
             );
 
             // write entries
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.entries.as_ptr(),
                 dst.add(size_of::<u16>() + self.offsets.len()),
                 self.entries.len(),
@@ -121,7 +127,7 @@ impl Block {
             // zero remaining space
             let written = size_of::<u16>() + self.offsets.len() + self.entries.len();
             if written < BLOCK_SIZE {
-                ptr::write_bytes(dst.add(written), 0, BLOCK_SIZE - written);
+                write_bytes(dst.add(written), 0, BLOCK_SIZE - written);
             }
         }
     }

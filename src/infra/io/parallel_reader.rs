@@ -5,7 +5,11 @@
 
 use std::{
     sync::Arc,
-    thread,
+    thread::{
+        self,
+        Builder,
+        available_parallelism,
+    },
 };
 
 use bytes::Bytes;
@@ -17,8 +21,14 @@ use crossbeam_channel::{
 
 use crate::{
     infra::{
-        block::BLOCK_SIZE,
-        io::buffer_pool::BufferPool,
+        block::{
+            BLOCK_SIZE,
+            ReadOnlyBlock,
+        },
+        io::buffer_pool::{
+            BufferPool,
+            BufferPoolStats,
+        },
         utils::Deserializer,
     },
     segment::{
@@ -60,9 +70,10 @@ pub struct ParallelReaderConfig {
 impl ParallelReaderConfig {
     /// Creates a new config with default values
     pub fn new() -> Self {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let num_threads = match available_parallelism() {
+            | Ok(n) => n.get(),
+            | Err(_) => 4,
+        };
 
         Self {
             num_threads,
@@ -140,12 +151,15 @@ impl ParallelReader {
             let result_tx = result_sender.clone();
             let buffer_pool = config.buffer_pool.clone();
 
-            let worker = thread::Builder::new()
+            let worker = Builder::new()
                 .name(format!("parallel-reader-{}", worker_id))
                 .spawn(move || {
                     Self::worker_loop(task_rx, result_tx, buffer_pool);
-                })
-                .expect("failed to spawn reader thread");
+                });
+            let worker = match worker {
+                | Ok(v) => v,
+                | Err(e) => panic!("failed to spawn reader thread: {e}"),
+            };
 
             workers.push(worker);
         }
@@ -208,7 +222,7 @@ impl ParallelReader {
             };
 
             // Deserialize into a block
-            let block = crate::infra::block::ReadOnlyBlock::deserialize(bytes);
+            let block = ReadOnlyBlock::deserialize(bytes);
 
             let result = ReadResult {
                 block_index: task.block_index,
@@ -246,14 +260,20 @@ impl ParallelReader {
     ///
     /// Returns None if no results are available.
     pub fn try_recv(&self) -> Option<ReadResult> {
-        self.result_receiver.try_recv().ok()
+        match self.result_receiver.try_recv() {
+            | Ok(result) => Some(result),
+            | Err(_) => None,
+        }
     }
 
     /// Receives a completed read result (blocking)
     ///
     /// Returns None if all reader threads have exited.
     pub fn recv(&self) -> Option<ReadResult> {
-        self.result_receiver.recv().ok()
+        match self.result_receiver.recv() {
+            | Ok(result) => Some(result),
+            | Err(_) => None,
+        }
     }
 
     /// Returns the number of pending tasks in the queue
@@ -267,7 +287,7 @@ impl ParallelReader {
     }
 
     /// Returns statistics about the buffer pool
-    pub fn buffer_pool_stats(&self) -> crate::infra::io::buffer_pool::BufferPoolStats {
+    pub fn buffer_pool_stats(&self) -> BufferPoolStats {
         self.config.buffer_pool.stats()
     }
 

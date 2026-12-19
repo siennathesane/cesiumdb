@@ -27,6 +27,10 @@
 //! on disk but no longer selects a structure.
 
 use std::{
+    fmt::{
+        Formatter,
+        Result as FmtResult,
+    },
     path::{
         Path,
         PathBuf,
@@ -47,6 +51,7 @@ use bytes::{
     BytesMut,
 };
 use parking_lot::RwLock;
+use tracing::error;
 
 use crate::{
     infra::errs::{
@@ -60,7 +65,10 @@ use crate::{
             read_varint,
         },
     },
-    segment::builder::SegmentBuilder,
+    segment::{
+        Segment,
+        builder::SegmentBuilder,
+    },
 };
 
 /// An immutable snapshot of the LSM-tree state
@@ -121,11 +129,7 @@ impl VersionSet {
     }
 
     /// Appends a segment (flush order = id order = oldest-last)
-    pub(crate) fn add_segment(
-        &mut self,
-        segment: Arc<crate::segment::Segment>,
-        key_range: KeyRange,
-    ) {
+    pub(crate) fn add_segment(&mut self, segment: Arc<Segment>, key_range: KeyRange) {
         self.total_size += segment.size_in_bytes();
         self.total_segments += 1;
         self.segments.push(segment);
@@ -136,7 +140,7 @@ impl VersionSet {
     ///
     /// Returns the removed segment if found, keeping the parallel
     /// `key_ranges` array in sync.
-    pub fn remove_segment(&mut self, segment_id: u64) -> Option<Arc<crate::segment::Segment>> {
+    pub fn remove_segment(&mut self, segment_id: u64) -> Option<Arc<Segment>> {
         if let Some(idx) = self.segments.iter().position(|s| s.id() == segment_id) {
             let segment = self.segments.remove(idx);
             self.key_ranges.remove(idx);
@@ -149,16 +153,13 @@ impl VersionSet {
     }
 
     /// Compatibility alias for the old L0-append site (flush path).
-    pub(crate) fn add_to_l0(&mut self, segment: Arc<crate::segment::Segment>, key_range: KeyRange) {
+    pub(crate) fn add_to_l0(&mut self, segment: Arc<Segment>, key_range: KeyRange) {
         self.add_segment(segment, key_range);
     }
 
     /// Compatibility alias for the old L0-remove site.
     #[allow(dead_code)] // reserved for the compaction redesign
-    pub(crate) fn remove_from_l0(
-        &mut self,
-        segment_id: u64,
-    ) -> Option<Arc<crate::segment::Segment>> {
+    pub(crate) fn remove_from_l0(&mut self, segment_id: u64) -> Option<Arc<Segment>> {
         self.remove_segment(segment_id)
     }
 
@@ -387,7 +388,7 @@ pub struct VersionStats {
 }
 
 impl std::fmt::Display for VersionStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(
             f,
             "Version {} | {} segments | {} MB | L0: {}",
@@ -499,6 +500,7 @@ impl VersionEdit {
     /// Decodes a VersionEdit from bytes
     pub fn decode(mut data: Bytes) -> Result<Self, ManifestError> {
         if data.is_empty() {
+            error!("version edit decode failed: empty payload");
             return Err(ManifestError::CorruptedHeader);
         }
 
@@ -507,6 +509,7 @@ impl VersionEdit {
         match edit_type {
             | EDIT_ADD_L0_SEGMENT => {
                 if data.len() < 16 {
+                    error!("AddL0Segment edit truncated: fewer than 16 payload bytes");
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let segment_id = data.get_u64_le();
@@ -517,6 +520,9 @@ impl VersionEdit {
                     | Err(e) => return Err(e),
                 };
                 if data.len() < min_len as usize {
+                    error!(
+                        "AddL0Segment edit truncated: declared min-key length exceeds the remaining bytes"
+                    );
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let min_key = data.split_to(min_len as usize).to_vec();
@@ -526,6 +532,9 @@ impl VersionEdit {
                     | Err(e) => return Err(e),
                 };
                 if data.len() < max_len as usize {
+                    error!(
+                        "AddL0Segment edit truncated: declared max-key length exceeds the remaining bytes"
+                    );
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let max_key = data.split_to(max_len as usize).to_vec();
@@ -538,6 +547,7 @@ impl VersionEdit {
             },
             | EDIT_ADD_SEGMENT => {
                 if data.len() < 17 {
+                    error!("AddSegment edit truncated: fewer than 17 payload bytes");
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let level = data.get_u8();
@@ -549,6 +559,9 @@ impl VersionEdit {
                     | Err(e) => return Err(e),
                 };
                 if data.len() < min_len as usize {
+                    error!(
+                        "AddSegment edit truncated: declared min-key length exceeds the remaining bytes"
+                    );
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let min_key = data.split_to(min_len as usize).to_vec();
@@ -558,6 +571,9 @@ impl VersionEdit {
                     | Err(e) => return Err(e),
                 };
                 if data.len() < max_len as usize {
+                    error!(
+                        "AddSegment edit truncated: declared max-key length exceeds the remaining bytes"
+                    );
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let max_key = data.split_to(max_len as usize).to_vec();
@@ -571,6 +587,7 @@ impl VersionEdit {
             },
             | EDIT_REMOVE_SEGMENT => {
                 if data.len() < 9 {
+                    error!("RemoveSegment edit truncated: fewer than 9 payload bytes");
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let level = data.get_u8();
@@ -580,6 +597,7 @@ impl VersionEdit {
             },
             | EDIT_REMOVE_L0_SEGMENT => {
                 if data.len() < 8 {
+                    error!("RemoveL0Segment edit truncated: fewer than 8 payload bytes");
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let segment_id = data.get_u64_le();
@@ -588,13 +606,20 @@ impl VersionEdit {
             },
             | EDIT_UPDATE_SEQUENCE => {
                 if data.len() < 8 {
+                    error!("UpdateSequence edit truncated: fewer than 8 payload bytes");
                     return Err(ManifestError::CorruptedHeader);
                 }
                 let sequence = data.get_u64_le();
 
                 Ok(VersionEdit::UpdateSequence { sequence })
             },
-            | _ => Err(ManifestError::InvalidEditType(edit_type)),
+            | _ => Err({
+                error!(
+                    edit_type,
+                    "unknown version edit discriminant in the manifest"
+                );
+                ManifestError::InvalidEditType(edit_type)
+            }),
         }
     }
 
@@ -614,17 +639,22 @@ impl VersionEdit {
                 key_range,
                 ..
             } => {
-                let segment = open_segment_at(
+                let segment = match open_segment_at(
                     base_path.join("segments").join(segment_id.to_string()),
                     *segment_id,
-                )
-                .or_else(|e| {
-                    // Fallback: manifests from the leveled era reference the
-                    // source level while trivial moves physically relocated
-                    // directories. Segment ids are globally unique, so
-                    // locating by id is sound.
-                    open_segment_anywhere(base_path, *segment_id, 0).map_err(|_| e)
-                })?;
+                ) {
+                    | Ok(s) => s,
+                    | Err(e) => {
+                        // Fallback: manifests from the leveled era reference
+                        // the source level while trivial moves physically
+                        // relocated directories. Segment ids are globally
+                        // unique, so locating by id is sound.
+                        match open_segment_anywhere(base_path, *segment_id, 0) {
+                            | Ok(s) => s,
+                            | Err(_) => return Err(e),
+                        }
+                    },
+                };
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
                 version.add_segment(segment, range);
                 Ok(())
@@ -635,16 +665,19 @@ impl VersionEdit {
                 key_range,
                 ..
             } => {
-                let segment = open_segment_at(
+                let segment = match open_segment_at(
                     base_path
                         .join(format!("L{}", level))
                         .join("segments")
                         .join(segment_id.to_string()),
                     *segment_id,
-                )
-                .or_else(|e| {
-                    open_segment_anywhere(base_path, *segment_id, *level).map_err(|_| e)
-                })?;
+                ) {
+                    | Ok(s) => s,
+                    | Err(e) => match open_segment_anywhere(base_path, *segment_id, *level) {
+                        | Ok(s) => s,
+                        | Err(_) => return Err(e),
+                    },
+                };
                 let range = KeyRange::new(key_range.0.clone(), key_range.1.clone(), *segment_id);
                 version.add_segment(segment, range);
                 Ok(())
@@ -666,12 +699,15 @@ impl VersionEdit {
 }
 
 /// Opens a segment at an exact directory path.
-fn open_segment_at(
-    segment_path: PathBuf,
-    segment_id: u64,
-) -> Result<Arc<crate::segment::Segment>, SegmentError> {
-    let builder = SegmentBuilder::new(segment_path)?;
-    let segment = builder.open(segment_id)?;
+fn open_segment_at(segment_path: PathBuf, segment_id: u64) -> Result<Arc<Segment>, SegmentError> {
+    let builder = match SegmentBuilder::new(segment_path) {
+        | Ok(v) => v,
+        | Err(e) => return Err(e),
+    };
+    let segment = match builder.open(segment_id) {
+        | Ok(v) => v,
+        | Err(e) => return Err(e),
+    };
     Ok(segment)
 }
 
@@ -683,7 +719,7 @@ fn open_segment_anywhere(
     base_path: &Path,
     segment_id: u64,
     preferred_level: u8,
-) -> Result<Arc<crate::segment::Segment>, SegmentError> {
+) -> Result<Arc<Segment>, SegmentError> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     // preferred level first, then every other level, then the base dir
     for l in 1..=7u8 {
@@ -713,7 +749,23 @@ fn open_segment_anywhere(
             }
         }
     }
-    Err(last_err.unwrap_or(SegmentError::CorruptedBlock))
+    match last_err {
+        | Some(e) => {
+            error!(
+                segment_id,
+                error = ?e,
+                "segment exists on disk but could not be opened at any candidate path"
+            );
+            Err(e)
+        },
+        | None => {
+            error!(
+                segment_id,
+                "no candidate directory exists for the manifest-referenced segment"
+            );
+            Err(SegmentError::CorruptedBlock)
+        },
+    }
 }
 
 #[cfg(test)]

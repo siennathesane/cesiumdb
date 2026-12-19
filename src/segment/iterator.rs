@@ -1,6 +1,7 @@
 use std::collections::Bound;
 
 use bytes::Bytes;
+use tracing::error;
 
 use crate::{
     encoding::keypair::{
@@ -12,7 +13,11 @@ use crate::{
         errs::SegmentError,
         utils::Deserializer,
     },
-    segment::reader::SegmentReader,
+    merge::raw_entry::RawEntry,
+    segment::{
+        KEY_DATA_OFFSET,
+        reader::SegmentReader,
+    },
 };
 /// Helper function to convert a bound of &[u8] to a bound of Bytes
 pub(crate) fn convert_bound_to_bytes(bound: Bound<&[u8]>) -> Bound<Bytes> {
@@ -40,8 +45,6 @@ impl Iterator for SegmentScanIterator {
     type Item = Result<(KeyBytes, ValueBytes), SegmentError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use crate::segment::KEY_DATA_OFFSET;
-
         if !self.positioned {
             self.positioned = true;
             self.position_at_lower();
@@ -50,10 +53,11 @@ impl Iterator for SegmentScanIterator {
         loop {
             // If we don't have a current block or have reached the end of the
             // current block, try to load the next block
-            if self.current_key_block.is_none() ||
-                self.current_key_index >=
-                    self.current_key_block.as_ref().unwrap().num_entries() as usize
-            {
+            let block_exhausted = match self.current_key_block.as_ref() {
+                | None => true,
+                | Some(block) => self.current_key_index >= block.num_entries() as usize,
+            };
+            if block_exhausted {
                 match self.load_next_block() {
                     | Ok(false) => return None, // No more blocks
                     | Ok(true) => {},
@@ -61,7 +65,10 @@ impl Iterator for SegmentScanIterator {
                 }
             }
             // Get the current entry
-            let key_block = self.current_key_block.as_ref().unwrap();
+            let key_block = match self.current_key_block.as_ref() {
+                | Some(block) => block,
+                | None => unreachable!("current block initialized by load_next_block"),
+            };
             match key_block.get(self.current_key_index) {
                 | Some((flag, data)) => {
                     // Increment the index for the next iteration
@@ -157,7 +164,10 @@ impl SegmentScanIterator {
             | Ok(false) => return, // no blocks at all
             | Err(_) => return,    // main loop reports/retries block loads
         }
-        let block = self.current_key_block.as_ref().unwrap();
+        let block = match self.current_key_block.as_ref() {
+            | Some(block) => block,
+            | None => unreachable!("current block initialized by load_next_block"),
+        };
         let mut lo = 0usize;
         let mut hi = block.num_entries() as usize;
         while lo < hi {
@@ -167,8 +177,8 @@ impl SegmentScanIterator {
             // the search conservatively — forward scanning re-checks it.
             let below = match block.get(mid) {
                 | Some((EntryFlag::Start, _)) => false,
-                | Some((_, data)) if data.len() > crate::segment::KEY_DATA_OFFSET => {
-                    self.entry_below_lower(&data[crate::segment::KEY_DATA_OFFSET..])
+                | Some((_, data)) if data.len() > KEY_DATA_OFFSET => {
+                    self.entry_below_lower(&data[KEY_DATA_OFFSET..])
                 },
                 | _ => false,
             };
@@ -220,6 +230,11 @@ impl SegmentScanIterator {
                 Ok(true)
             },
             | Err(e) => {
+                error!(
+                    error = ?e,
+                    block_index = self.current_block_index,
+                    "failed to read key block while advancing segment scan"
+                );
                 // In case of error, try to move to the next block
                 self.current_block_index += 1;
                 Err(e)
@@ -260,15 +275,29 @@ impl SegmentScanIterator {
             return Ok(None); // Invalid key format
         }
         // Parse the value location from the key
-        let value_block_num = u64::from_le_bytes(key[0..8].try_into().unwrap());
-        let value_entry_index = u16::from_le_bytes(key[8..10].try_into().unwrap());
+        let value_block_num = u64::from_le_bytes(match key[0..8].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
+        let value_entry_index = u16::from_le_bytes(match key[8..10].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         // Read the value from the value segment at the specified location
         match self
             .reader
             .read_value(value_block_num as usize, value_entry_index as usize)
         {
             | Ok(value) => Ok(Some(value)),
-            | Err(e) => Err(e),
+            | Err(e) => {
+                error!(
+                    error = ?e,
+                    value_block_num,
+                    value_entry_index,
+                    "failed to read value for key during segment scan"
+                );
+                Err(e)
+            },
         }
     }
 }
@@ -288,21 +317,25 @@ pub(crate) struct RawSegmentScanIterator {
     upper_bound: Bound<Bytes>,
 }
 impl Iterator for RawSegmentScanIterator {
-    type Item = Result<crate::merge::raw_entry::RawEntry, SegmentError>;
+    type Item = Result<RawEntry, SegmentError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if self.current_key_block.is_none() ||
-                self.current_key_index >=
-                    self.current_key_block.as_ref().unwrap().num_entries() as usize
-            {
+            let block_exhausted = match self.current_key_block.as_ref() {
+                | None => true,
+                | Some(block) => self.current_key_index >= block.num_entries() as usize,
+            };
+            if block_exhausted {
                 match self.load_next_block() {
                     | Ok(false) => return None,
                     | Ok(true) => {},
                     | Err(e) => return Some(Err(e)),
                 }
             }
-            let key_block = self.current_key_block.as_ref().unwrap();
+            let key_block = match self.current_key_block.as_ref() {
+                | Some(block) => block,
+                | None => unreachable!("current block initialized by load_next_block"),
+            };
             match key_block.get(self.current_key_index) {
                 | Some((flag, data)) => {
                     self.current_key_index += 1;
@@ -314,7 +347,6 @@ impl Iterator for RawSegmentScanIterator {
                         },
                         | _ => continue,
                     };
-                    use crate::segment::KEY_DATA_OFFSET;
                     let key_data = key_bytes.slice(KEY_DATA_OFFSET..);
                     if !self.is_in_range(&key_data) {
                         continue;
@@ -325,9 +357,7 @@ impl Iterator for RawSegmentScanIterator {
                         | Ok(None) => continue,
                         | Err(e) => return Some(Err(e)),
                     };
-                    return Some(Ok(crate::merge::raw_entry::RawEntry::new(
-                        key_data, val_bytes,
-                    )));
+                    return Some(Ok(RawEntry::new(key_data, val_bytes)));
                 },
                 | None => {
                     self.current_key_block = None;
@@ -368,6 +398,11 @@ impl RawSegmentScanIterator {
                 Ok(true)
             },
             | Err(e) => {
+                error!(
+                    error = ?e,
+                    block_index = self.current_block_index,
+                    "failed to read key block while advancing raw segment scan"
+                );
                 self.current_block_index += 1;
                 Err(e)
             },
@@ -397,14 +432,28 @@ impl RawSegmentScanIterator {
         if key.len() < 10 {
             return Ok(None);
         }
-        let value_block_num = u64::from_le_bytes(key[0..8].try_into().unwrap());
-        let value_entry_index = u16::from_le_bytes(key[8..10].try_into().unwrap());
+        let value_block_num = u64::from_le_bytes(match key[0..8].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
+        let value_entry_index = u16::from_le_bytes(match key[8..10].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         match self
             .reader
             .read_value(value_block_num as usize, value_entry_index as usize)
         {
             | Ok(value) => Ok(Some(value)),
-            | Err(e) => Err(e),
+            | Err(e) => {
+                error!(
+                    error = ?e,
+                    value_block_num,
+                    value_entry_index,
+                    "failed to read value for key during raw segment scan"
+                );
+                Err(e)
+            },
         }
     }
 }

@@ -62,7 +62,10 @@ impl Bitmap for BytesBitmap {
         let byte_offset = offset * size_of::<usize>();
 
         let slice = &mut self.bitmap[byte_offset..byte_offset + size_of::<usize>()];
-        let mut num = usize::from_ne_bytes(slice.try_into().unwrap());
+        let mut num = usize::from_ne_bytes(match slice.try_into() {
+            | Ok(bytes) => bytes,
+            | Err(_) => unreachable!("slice length is statically guaranteed"),
+        });
 
         if value {
             num |= bitmask_for_key(key);
@@ -77,7 +80,10 @@ impl Bitmap for BytesBitmap {
         let offset = index_for_key(key);
         let byte_offset = offset * size_of::<usize>();
         let slice = &self.bitmap[byte_offset..byte_offset + size_of::<usize>()];
-        let num = usize::from_ne_bytes(slice.try_into().unwrap());
+        let num = usize::from_ne_bytes(match slice.try_into() {
+            | Ok(bytes) => bytes,
+            | Err(_) => unreachable!("slice length is statically guaranteed"),
+        });
         num & bitmask_for_key(key) != 0
     }
 }

@@ -4,6 +4,11 @@
 //! independently of the DB, enabling rigorous correctness validation
 //! under concurrent load, crash recovery, and edge cases.
 
+// This module is shared harness: each stability test binary consumes a
+// different subset of the framework, so per-crate dead-code analysis always
+// flags the unused remainder.
+#![allow(dead_code)]
+
 use std::{
     collections::HashMap,
     ops::Bound,
@@ -30,6 +35,7 @@ use rand::{
 };
 
 /// A deterministic shadow of the expected database state.
+#[derive(Default)]
 pub struct ShadowVerifier {
     /// Map from key → latest expected value
     expected: HashMap<Vec<u8>, Vec<u8>>,
@@ -45,13 +51,7 @@ pub struct ShadowVerifier {
 
 impl ShadowVerifier {
     pub fn new() -> Self {
-        Self {
-            expected: HashMap::new(),
-            deleted: HashMap::new(),
-            total_writes: 0,
-            total_deletes: 0,
-            errors: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Record a write operation in the shadow state.

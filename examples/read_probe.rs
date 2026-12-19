@@ -27,7 +27,7 @@ fn main() {
     {
         let db = cesiumdb::Db::open(mk_opts()).unwrap();
         for i in 0..50_000u64 {
-            db.put(&key_for(i), &vec![7u8; 100]).unwrap();
+            db.put(&key_for(i), &[7u8; 100]).unwrap();
         }
         println!("phase1 version: {:?}", db.version_stats());
         db.close().unwrap();

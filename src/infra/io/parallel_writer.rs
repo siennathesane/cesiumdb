@@ -11,7 +11,11 @@ use std::{
             Ordering,
         },
     },
-    thread,
+    thread::{
+        self,
+        Builder,
+        available_parallelism,
+    },
 };
 
 use crossbeam_channel::{
@@ -25,7 +29,10 @@ use crate::infra::{
         BLOCK_SIZE,
         Block,
     },
-    io::buffer_pool::BufferPool,
+    io::buffer_pool::{
+        BufferPool,
+        BufferPoolStats,
+    },
     map::Map,
 };
 
@@ -72,9 +79,10 @@ pub struct ParallelWriterConfig {
 impl ParallelWriterConfig {
     /// Creates a new config with default values
     pub fn new() -> Self {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let num_threads = match available_parallelism() {
+            | Ok(n) => n.get(),
+            | Err(_) => 4,
+        };
 
         Self {
             num_threads,
@@ -147,12 +155,15 @@ impl ParallelWriter {
             let result_tx = result_sender.clone();
             let bytes_counter = total_bytes_written.clone();
 
-            let worker = thread::Builder::new()
+            let worker = Builder::new()
                 .name(format!("parallel-writer-{}", worker_id))
                 .spawn(move || {
                     Self::worker_loop(task_rx, result_tx, bytes_counter);
-                })
-                .expect("failed to spawn writer thread");
+                });
+            let worker = match worker {
+                | Ok(v) => v,
+                | Err(e) => panic!("failed to spawn writer thread: {e}"),
+            };
 
             workers.push(worker);
         }
@@ -235,14 +246,20 @@ impl ParallelWriter {
     ///
     /// Returns None if no results are available.
     pub fn try_recv(&self) -> Option<WriteResult> {
-        self.result_receiver.try_recv().ok()
+        match self.result_receiver.try_recv() {
+            | Ok(result) => Some(result),
+            | Err(_) => None,
+        }
     }
 
     /// Receives a completed write result (blocking)
     ///
     /// Returns None if all writer threads have exited.
     pub fn recv(&self) -> Option<WriteResult> {
-        self.result_receiver.recv().ok()
+        match self.result_receiver.recv() {
+            | Ok(result) => Some(result),
+            | Err(_) => None,
+        }
     }
 
     /// Returns the number of pending tasks in the queue
@@ -261,7 +278,7 @@ impl ParallelWriter {
     }
 
     /// Returns statistics about the buffer pool
-    pub fn buffer_pool_stats(&self) -> crate::infra::io::buffer_pool::BufferPoolStats {
+    pub fn buffer_pool_stats(&self) -> BufferPoolStats {
         self.config.buffer_pool.stats()
     }
 

@@ -1,6 +1,11 @@
 use std::{
-    fmt::Debug,
-    ptr,
+    fmt::{
+        Debug,
+        Formatter,
+        Result as FmtResult,
+    },
+    mem::align_of,
+    ptr::copy_nonoverlapping,
 };
 
 use bytes::{
@@ -253,20 +258,26 @@ impl Index {
     /// Find the block that contains the start of the namespace
     #[instrument(level = "trace")]
     pub fn get_namespace_block(&self, ns: u64) -> Option<u64> {
-        self.ns_offset_entries
+        match self
+            .ns_offset_entries
             .binary_search_by_key(&ns, |(n, _b)| *n)
-            .ok()
-            .map(|idx| self.ns_offset_entries[idx].1)
+        {
+            | Ok(idx) => Some(self.ns_offset_entries[idx].1),
+            | Err(_) => None,
+        }
     }
 
     /// Get a block offset by hash from the in-memory block index
     #[instrument(level = "trace")]
     pub fn get_block(&self, key: &[u8]) -> Option<u64> {
         let hash = safe_gxhash64(key, self.bloom_filter_seed);
-        self.block_offset_entries
+        match self
+            .block_offset_entries
             .binary_search_by_key(&hash, |(h, _b)| *h)
-            .ok()
-            .map(|idx| self.block_offset_entries[idx].1)
+        {
+            | Ok(idx) => Some(self.block_offset_entries[idx].1),
+            | Err(_) => None,
+        }
     }
 
     /// Combined bloom-filter + block-index lookup.
@@ -279,11 +290,13 @@ impl Index {
         if !self.bloom_filter.contains(&hash) {
             return None;
         }
-        let block = self
+        let block = match self
             .block_offset_entries
             .binary_search_by_key(&hash, |(h, _b)| *h)
-            .ok()
-            .map(|idx| self.block_offset_entries[idx].1);
+        {
+            | Ok(idx) => Some(self.block_offset_entries[idx].1),
+            | Err(_) => None,
+        };
         Some(block)
     }
 
@@ -344,7 +357,7 @@ impl Index {
         // SAFETY: Verify alignment invariants in debug builds
         debug_assert!(!dst.is_null(), "Destination pointer must not be null");
         debug_assert!(
-            (dst as usize).is_multiple_of(std::mem::align_of::<u64>()),
+            (dst as usize).is_multiple_of(align_of::<u64>()),
             "Destination pointer must be 8-byte aligned for u64 writes"
         );
 
@@ -379,7 +392,7 @@ impl Index {
         // writes.
         unsafe {
             // write id
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.id.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -387,7 +400,7 @@ impl Index {
             offset += size_of::<u64>();
 
             // write bloom_filter_seed
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.bloom_filter_seed.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<i64>(),
@@ -395,7 +408,7 @@ impl Index {
             offset += size_of::<i64>();
 
             // write bloom_size
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 bloom_filter_size.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -403,7 +416,7 @@ impl Index {
             offset += size_of::<u64>();
 
             // write ns_offset_entries length
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 ns_offset_entries.len().to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -411,7 +424,7 @@ impl Index {
             offset += size_of::<u64>();
 
             // write block_offset_size
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 block_offset_entries.len().to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -419,7 +432,7 @@ impl Index {
             offset += size_of::<u64>();
 
             // write num_blocks
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.num_blocks.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -429,7 +442,7 @@ impl Index {
             // write data sections
 
             // write block_offsets
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 block_offset_entries.as_ptr(),
                 dst.add(offset),
                 block_offset_entries.len(),
@@ -437,7 +450,7 @@ impl Index {
             offset += block_offset_entries.len();
 
             // write ns_offsets
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 ns_offset_entries.as_ptr(),
                 dst.add(offset),
                 ns_offset_entries.len(),
@@ -446,9 +459,9 @@ impl Index {
 
             // write bloom_filter data: key-size byte first, then the bitmap
             let key_size_byte = [self.bloom_key_size as u8];
-            ptr::copy_nonoverlapping(key_size_byte.as_ptr(), dst.add(offset), 1);
+            copy_nonoverlapping(key_size_byte.as_ptr(), dst.add(offset), 1);
             offset += 1;
-            ptr::copy_nonoverlapping(bloom_data.as_ptr(), dst.add(offset), bloom_data.len());
+            copy_nonoverlapping(bloom_data.as_ptr(), dst.add(offset), bloom_data.len());
         }
     }
 }
@@ -494,27 +507,45 @@ impl From<Bytes> for Index {
         // use offsets so we can track where we are in the buffer
         let mut offset = 0;
 
-        let id = u64::from_le_bytes(value[offset..size_of::<u64>()].try_into().unwrap());
+        let id = u64::from_le_bytes(match value[offset..size_of::<u64>()].try_into() {
+            | Ok(bytes) => bytes,
+            | Err(_) => unreachable!("slice length is statically guaranteed"),
+        });
         offset += size_of::<u64>();
 
         let bloom_filter_seed =
-            i64::from_le_bytes(value[offset..offset + size_of::<i64>()].try_into().unwrap());
+            i64::from_le_bytes(match value[offset..offset + size_of::<i64>()].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
         offset += size_of::<i64>();
 
         let bloom_filter_size =
-            u64::from_le_bytes(value[offset..offset + size_of::<u64>()].try_into().unwrap());
+            u64::from_le_bytes(match value[offset..offset + size_of::<u64>()].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
         offset += size_of::<u64>();
 
         let ns_offset_size =
-            u64::from_le_bytes(value[offset..offset + size_of::<u64>()].try_into().unwrap());
+            u64::from_le_bytes(match value[offset..offset + size_of::<u64>()].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
         offset += size_of::<u64>();
 
         let block_offset_size =
-            u64::from_le_bytes(value[offset..offset + size_of::<u64>()].try_into().unwrap());
+            u64::from_le_bytes(match value[offset..offset + size_of::<u64>()].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
         offset += size_of::<u64>();
 
         let num_blocks =
-            u64::from_le_bytes(value[offset..offset + size_of::<u64>()].try_into().unwrap());
+            u64::from_le_bytes(match value[offset..offset + size_of::<u64>()].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
         offset += size_of::<u64>();
 
         let block_offsets = BytesMut::from(&value[offset..offset + block_offset_size as usize]);
@@ -524,9 +555,15 @@ impl From<Bytes> for Index {
         let mut block_offset_entries: Vec<(u64, u64)> =
             Vec::with_capacity(block_offsets.len() / 16);
 
-        block_offsets.chunks_exact(16).for_each(|chunk| {
-            let hash = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let block_offset = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        block_offsets.as_chunks::<16>().0.iter().for_each(|chunk| {
+            let hash = u64::from_le_bytes(match chunk[0..8].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
+            let block_offset = u64::from_le_bytes(match chunk[8..16].try_into() {
+                | Ok(bytes) => bytes,
+                | Err(_) => unreachable!("slice length is statically guaranteed"),
+            });
 
             match block_offset_entries.binary_search_by_key(&hash, |(h, _)| *h) {
                 | Ok(_) => {},
@@ -541,20 +578,24 @@ impl From<Bytes> for Index {
         let mut ns_offset_entries: Vec<(u64, u64)> =
             Vec::with_capacity(ns_offset_entries_bin.len() / 16);
 
-        ns_offset_entries_bin.chunks_exact(16).for_each(|chunk| {
-            let mut ns_buf = [0u8; 8];
-            ns_buf.copy_from_slice(chunk[0..8].as_ref());
-            let ns = u64::from_le_bytes(ns_buf);
+        ns_offset_entries_bin
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .for_each(|chunk| {
+                let mut ns_buf = [0u8; 8];
+                ns_buf.copy_from_slice(&chunk[0..8]);
+                let ns = u64::from_le_bytes(ns_buf);
 
-            let mut block_buf = [0u8; 8];
-            block_buf.copy_from_slice(chunk[8..16].as_ref());
-            let block_offset = u64::from_le_bytes(block_buf);
+                let mut block_buf = [0u8; 8];
+                block_buf.copy_from_slice(&chunk[8..16]);
+                let block_offset = u64::from_le_bytes(block_buf);
 
-            match ns_offset_entries.binary_search_by_key(&ns, |(n, _b)| *n) {
-                | Ok(_) => {},
-                | Err(idx) => ns_offset_entries.insert(idx, (ns, block_offset)),
-            }
-        });
+                match ns_offset_entries.binary_search_by_key(&ns, |(n, _b)| *n) {
+                    | Ok(_) => {},
+                    | Err(idx) => ns_offset_entries.insert(idx, (ns, block_offset)),
+                }
+            });
 
         // bloom section: [key_size:1][bitmap..] — the persisted key size
         // lets a dynamically resized filter migrate across restarts
@@ -590,7 +631,7 @@ impl From<Bytes> for Index {
 }
 
 impl Debug for Index {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("Index")
             .field("id", &self.id)
             .field("bloom_filter_seed", &self.bloom_filter_seed)
@@ -1175,7 +1216,7 @@ mod tests {
         // Insert many namespaces to test binary search correctness
         let namespaces = vec![10u64, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
-        for (_i, ns) in namespaces.iter().enumerate() {
+        for ns in namespaces.iter() {
             index.insert_ns_offset(*ns);
             index.inc_block_count(1);
         }

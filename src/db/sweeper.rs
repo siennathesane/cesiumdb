@@ -27,7 +27,10 @@ use std::{
             Ordering,
         },
     },
-    thread,
+    thread::{
+        JoinHandle,
+        spawn,
+    },
     time::Duration,
 };
 
@@ -98,9 +101,9 @@ impl FlushSweeper {
         self: &Arc<Self>,
         wal: Option<Arc<WalManager>>,
         shutdown: Arc<AtomicBool>,
-    ) -> thread::JoinHandle<()> {
+    ) -> JoinHandle<()> {
         let sweeper = Arc::clone(self);
-        thread::spawn(move || {
+        spawn(move || {
             sweeper.run(wal, &shutdown);
         })
     }
@@ -108,7 +111,10 @@ impl FlushSweeper {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        thread,
+    };
 
     use bytes::Bytes;
     use tempfile::tempdir;

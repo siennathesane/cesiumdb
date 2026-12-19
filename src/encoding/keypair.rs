@@ -16,9 +16,12 @@ use bytes::{
 };
 use tracing::instrument;
 
-use crate::infra::utils::{
-    Deserializer,
-    Serializer,
+use crate::{
+    encoding::simd::simd_compare_keys,
+    infra::utils::{
+        Deserializer,
+        Serializer,
+    },
 };
 
 pub const DEFAULT_NS: u64 = 0;
@@ -213,7 +216,7 @@ impl Key<Bytes> {
             .cmp(&other.ns)
             .then_with(|| {
                 // Use SIMD for key bytes comparison
-                crate::encoding::simd::simd_compare_keys(self.key.as_ref(), other.key.as_ref())
+                simd_compare_keys(self.key.as_ref(), other.key.as_ref())
             })
             .then_with(|| {
                 // Reverse comparison for timestamp (like Reverse(self.ts))
@@ -535,7 +538,7 @@ mod tests {
     #[test]
     fn test_key_ordering_complex() {
         // test full ordering: ns, then key, then reverse timestamp
-        let mut keys = vec![
+        let mut keys = [
             KeyBytes::new(1, Bytes::from("zzz"), 100),
             KeyBytes::new(0, Bytes::from("bbb"), 100),
             KeyBytes::new(0, Bytes::from("aaa"), 200),

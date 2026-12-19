@@ -14,10 +14,9 @@ fn key_for(idx: u64) -> Vec<u8> {
 
 fn census(db: &cesiumdb::Db, cycles: usize, from: u64, step: u64, count: u64) -> (usize, u64) {
     let mut found = 0usize;
-    let mut total_bytes = 0u64;
     for j in 0..count {
         // stay inside the written key range regardless of the cycle offset
-        let idx = (from + (j as u64 * step)) % 499_000;
+        let idx = (from + j * step) % 499_000;
         if db.get(&key_for(idx)).unwrap().is_some() {
             found += 1;
         } else {
@@ -28,11 +27,9 @@ fn census(db: &cesiumdb::Db, cycles: usize, from: u64, step: u64, count: u64) ->
                 String::from_utf8_lossy(&key_for(idx))
             );
         }
-        let _ = cycles;
     }
     let stats = db.version_stats();
-    total_bytes = stats.total_size;
-    (found, total_bytes)
+    (found, stats.total_size)
 }
 
 fn main() {
@@ -51,7 +48,7 @@ fn main() {
     {
         let db = cesiumdb::Db::open(mk_opts()).unwrap();
         for i in 0..500_000u64 {
-            db.put(&key_for(i), &vec![9u8; 100]).unwrap();
+            db.put(&key_for(i), &[9u8; 100]).unwrap();
         }
         println!("populated: {:?}", db.version_stats());
         db.close().unwrap();
@@ -61,7 +58,7 @@ fn main() {
         let db = cesiumdb::Db::open(mk_opts()).unwrap();
         // give the coordinator a window to run compactions
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let (found, bytes) = census(&db, cycle, cycle as u64 * 7, 997, 3000);
+        let (found, _bytes) = census(&db, cycle, cycle as u64 * 7, 997, 3000);
         let stats = db.version_stats();
         println!(
             "cycle {}: found {found}/3000, stats: total_segments={} total_size={} l0={}",

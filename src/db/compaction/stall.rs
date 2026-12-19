@@ -7,9 +7,12 @@
 //! attribution impossible — every conclusion about stalls had to be inferred
 //! from tail latencies.
 
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
+use std::{
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
+    time::Instant,
 };
 
 /// Monotone stall counters, per source. All loads are Relaxed — these are
@@ -47,7 +50,7 @@ impl StallMetrics {
         StallGuard {
             metrics: self,
             source,
-            entered: std::time::Instant::now(),
+            entered: Instant::now(),
         }
     }
 }
@@ -88,8 +91,6 @@ impl Drop for StallGuard<'_> {
         }
     }
 }
-
-use std::time::Instant;
 
 /// Snapshot for `CompactionStats` / bench output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

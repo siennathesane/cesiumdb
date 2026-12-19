@@ -4,8 +4,21 @@ pub(crate) mod reader;
 pub(crate) mod writer;
 
 use std::{
-    fmt::Display,
-    ptr,
+    cmp::{
+        Ordering,
+        min,
+    },
+    fmt::{
+        Display,
+        Formatter,
+        Result as FmtResult,
+    },
+    mem::{
+        align_of,
+        take,
+    },
+    ops::Bound,
+    ptr::copy_nonoverlapping,
     sync::{
         Arc,
         atomic::{
@@ -19,14 +32,22 @@ use bytes::{
     Bytes,
     BytesMut,
 };
-use parking_lot::Mutex;
+use parking_lot::{
+    Mutex,
+    RwLock,
+};
+use tracing::error;
 
 use crate::{
     db::scan::OwnedSegmentIterator,
-    encoding::keypair::DEFAULT_NS,
+    encoding::keypair::{
+        DEFAULT_NS,
+        KeyBytes,
+    },
     infra::{
         block::{
             BLOCK_SIZE,
+            BlockBuilder,
             EntryFlag,
             EntryFlag::{
                 Complete,
@@ -47,7 +68,10 @@ use crate::{
                 ReadOutOfBounds,
             },
         },
-        index::Index,
+        index::{
+            Index,
+            safe_gxhash64,
+        },
         map::Map,
         utils::Deserializer,
     },
@@ -82,7 +106,7 @@ pub enum BlockType {
 }
 
 impl Display for BlockType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             | Key => write!(f, "key"),
             | Value => write!(f, "value"),
@@ -128,7 +152,7 @@ impl Metadata {
         // SAFETY: Verify alignment invariants in debug builds
         debug_assert!(!dst.is_null(), "Destination pointer must not be null");
         debug_assert!(
-            (dst as usize).is_multiple_of(std::mem::align_of::<u64>()),
+            (dst as usize).is_multiple_of(align_of::<u64>()),
             "Destination pointer must be 8-byte aligned for u64 writes"
         );
 
@@ -138,7 +162,7 @@ impl Metadata {
         // Each write advances the offset to ensure non-overlapping writes.
         unsafe {
             // Write id
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.id.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -146,7 +170,7 @@ impl Metadata {
             offset += size_of::<u64>();
 
             // Write block_count
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.block_count.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -154,7 +178,7 @@ impl Metadata {
             offset += size_of::<u64>();
 
             // Write index_size
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.index_size.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -162,7 +186,7 @@ impl Metadata {
             offset += size_of::<u64>();
 
             // Write index_start
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 self.index_start.to_le_bytes().as_ptr(),
                 dst.add(offset),
                 size_of::<u64>(),
@@ -210,10 +234,22 @@ impl From<Bytes> for Metadata {
     fn from(bytes: Bytes) -> Self {
         assert!(bytes.len() >= 32, "Metadata requires at least 32 bytes");
 
-        let id = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let block_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let index_size = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let index_start = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let id = u64::from_le_bytes(match bytes[0..8].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
+        let block_count = u64::from_le_bytes(match bytes[8..16].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
+        let index_size = u64::from_le_bytes(match bytes[16..24].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
+        let index_start = u64::from_le_bytes(match bytes[24..32].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
 
         Self {
             id,
@@ -234,7 +270,7 @@ pub struct Segment {
     // keys
     key_writer: Mutex<Option<SegmentWriter>>,
     key_handle: Option<Arc<Map>>,
-    key_index: Arc<parking_lot::RwLock<Index>>,
+    key_index: Arc<RwLock<Index>>,
     current_key_entries: Mutex<BlockAccumulator>,
     key_id: u64,
 
@@ -254,7 +290,7 @@ pub struct Segment {
     bytes_written: AtomicU64,
 
     /// Small per-segment value block cache for hot keys.
-    val_block_cache: parking_lot::Mutex<BlockCache<64>>,
+    val_block_cache: Mutex<BlockCache<64>>,
 
     /// Pre-computed visible block counts (valid for read-only segments).
     visible_key_blocks: usize,
@@ -289,7 +325,7 @@ impl Segment {
             key_handle: None,
             val_writer: Mutex::new(Some(val_writer)),
             val_handle: None,
-            key_index: Arc::new(parking_lot::RwLock::new(key_index)),
+            key_index: Arc::new(RwLock::new(key_index)),
             current_key_entries: Mutex::new((Vec::new(), Vec::new())),
             current_val_entries: Mutex::new((Vec::new(), Vec::new())),
             val_block_count: AtomicU64::new(0),
@@ -297,7 +333,7 @@ impl Segment {
             key_id,
             val_id,
             bytes_written: AtomicU64::new(0),
-            val_block_cache: parking_lot::Mutex::new(BlockCache::new()),
+            val_block_cache: Mutex::new(BlockCache::new()),
             visible_key_blocks: 0,
             visible_val_blocks: 0,
         }
@@ -354,7 +390,7 @@ impl Segment {
             key_handle: Some(key_map),
             val_writer: Mutex::new(None),
             val_handle: Some(val_map),
-            key_index: Arc::new(parking_lot::RwLock::new(key_index)),
+            key_index: Arc::new(RwLock::new(key_index)),
             current_key_entries: Mutex::new((Vec::new(), Vec::new())),
             current_val_entries: Mutex::new((Vec::new(), Vec::new())),
             val_block_count: AtomicU64::new(val_block_count),
@@ -362,7 +398,7 @@ impl Segment {
             key_id,
             val_id,
             bytes_written: AtomicU64::new(total_bytes),
-            val_block_cache: parking_lot::Mutex::new(BlockCache::new()),
+            val_block_cache: Mutex::new(BlockCache::new()),
             visible_key_blocks,
             visible_val_blocks,
         }))
@@ -383,11 +419,18 @@ impl Segment {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn write(&self, key: &[u8], val: &[u8]) -> Result<(), SegmentError> {
         if self.key_writer.lock().is_none() {
+            error!(
+                segment_id = self.key_id,
+                "write rejected: segment is read-only"
+            );
             return Err(ReadOnly);
         }
 
         // set the namespace
-        let ns = u64::from_le_bytes(key[0..8].as_ref().try_into().unwrap());
+        let ns = u64::from_le_bytes(match key[0..8].try_into() {
+            | Ok(v) => v,
+            | Err(_) => unreachable!("slice length statically guaranteed"),
+        });
         if ns != self.current_ns.load(Relaxed) {
             self.current_ns.store(ns, Relaxed);
             self.key_index.write().insert_ns_offset(ns);
@@ -411,6 +454,11 @@ impl Segment {
         // Note: We ignore the return value since we already have the value
         // location
         if let Err(e) = self.add_entry_with_retry(&key_with_metadata, &Key) {
+            error!(
+                error = ?e,
+                segment_id = self.key_id,
+                "failed to write key entry with embedded value location"
+            );
             return Err(e);
         }
 
@@ -494,6 +542,7 @@ impl Segment {
             // Block is full, flush it
             drop(accumulator);
             if let Err(e) = self.write_block(block_type) {
+                error!(error = ?e, "failed to flush full block before retrying entry append");
                 return Err(e);
             }
 
@@ -527,8 +576,6 @@ impl Segment {
         flag: EntryFlag,
         block_type: &BlockType,
     ) -> Result<(), SegmentError> {
-        use crate::infra::block::BlockBuilder;
-
         match block_type {
             | Key => {
                 let mut writer_guard = self.key_writer.lock();
@@ -543,6 +590,7 @@ impl Segment {
                     let _ = builder.add_entry(chunk, flag);
                     builder.finalize();
                 }) {
+                    error!(error = ?e, "failed to write split key chunk to a fresh block");
                     return Err(e);
                 }
 
@@ -562,6 +610,7 @@ impl Segment {
                     let _ = builder.add_entry(chunk, flag);
                     builder.finalize();
                 }) {
+                    error!(error = ?e, "failed to write split value chunk to a fresh block");
                     return Err(e);
                 }
 
@@ -576,6 +625,10 @@ impl Segment {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn flush(&self) -> Result<(), SegmentError> {
         if self.key_writer.lock().is_none() {
+            error!(
+                segment_id = self.key_id,
+                "flush rejected: segment is read-only"
+            );
             return Err(ReadOnly);
         }
 
@@ -614,6 +667,7 @@ impl Segment {
         r#type: &BlockType,
     ) -> Result<(u64, u16), SegmentError> {
         if data.is_empty() {
+            error!("cannot split an empty payload across blocks");
             return Err(SegmentError::InsufficientSpace);
         }
 
@@ -630,6 +684,10 @@ impl Segment {
             if !entries.0.is_empty() {
                 drop(entries);
                 if let Err(e) = self.write_block(r#type) {
+                    error!(
+                        error = ?e,
+                        "failed to flush pending entries before splitting entry across blocks"
+                    );
                     return Err(e);
                 }
             }
@@ -642,7 +700,7 @@ impl Segment {
         };
 
         // Write START chunk
-        let chunk_size = std::cmp::min(max_chunk_size, remaining.len());
+        let chunk_size = min(max_chunk_size, remaining.len());
         let chunk = &remaining[..chunk_size];
 
         // For keys, also insert into index
@@ -661,6 +719,7 @@ impl Segment {
         }
 
         if let Err(e) = self.write_chunk_to_new_block(chunk, Start, r#type) {
+            error!(error = ?e, "failed to write START chunk of multi-block entry");
             return Err(e);
         }
         remaining = &remaining[chunk_size..];
@@ -678,6 +737,7 @@ impl Segment {
         if !remaining.is_empty() &&
             let Err(e) = self.write_chunk_to_new_block(remaining, End, r#type)
         {
+            error!(error = ?e, "failed to write END chunk of multi-block entry");
             return Err(e);
         }
 
@@ -685,8 +745,6 @@ impl Segment {
     }
 
     fn write_block(&self, r#type: &BlockType) -> Result<(), SegmentError> {
-        use crate::infra::block::BlockBuilder;
-
         match r#type {
             | Key => {
                 // Take pre-built vecs (ZERO intermediate copy!)
@@ -695,7 +753,7 @@ impl Segment {
                     if key_acc.0.is_empty() {
                         return Ok(()); // Nothing to write
                     }
-                    std::mem::take(&mut *key_acc)
+                    take(&mut *key_acc)
                 };
 
                 // DEFERRED: Index rebuilt after close()
@@ -730,7 +788,10 @@ impl Segment {
                             }
                             res
                         },
-                        | None => return Err(ReadOnly),
+                        | None => {
+                            error!("segment is read-only; handle access rejected");
+                            Err(ReadOnly)
+                        },
                     }
                 }
             },
@@ -741,7 +802,7 @@ impl Segment {
                     if val_acc.0.is_empty() {
                         return Ok(()); // Nothing to write
                     }
-                    std::mem::take(&mut *val_acc)
+                    take(&mut *val_acc)
                 };
 
                 // Write block directly to mmap (ZERO-COPY from pre-built vecs!)
@@ -764,7 +825,10 @@ impl Segment {
                             }
                             res
                         },
-                        | None => return Err(ReadOnly),
+                        | None => {
+                            error!("segment is read-only; handle access rejected");
+                            Err(ReadOnly)
+                        },
                     }
                 }
             },
@@ -774,6 +838,10 @@ impl Segment {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub(crate) fn close(&self) -> Result<(), SegmentError> {
         if self.key_writer.lock().is_none() {
+            error!(
+                segment_id = self.key_id,
+                "close rejected: segment is read-only"
+            );
             return Err(ReadOnly);
         }
 
@@ -785,6 +853,11 @@ impl Segment {
         // Rebuild index FIRST (deferred from hot write path)
         // Must happen before write_index() so the disk copy is populated
         if let Err(e) = self.rebuild_key_index() {
+            error!(
+                error = ?e,
+                segment_id = self.key_id,
+                "failed to rebuild key index during segment close"
+            );
             return Err(e);
         }
 
@@ -860,11 +933,6 @@ impl Segment {
     /// for efficient lookups. Much faster than per-entry index updates during
     /// writes.
     pub fn rebuild_key_index(&self) -> Result<(), SegmentError> {
-        use crate::{
-            infra::index::safe_gxhash64,
-            infra::utils::Deserializer, // Bring trait into scope
-        };
-
         // Get key map handle
         let key_map = match &self.key_handle {
             | Some(handle) => handle.clone(),
@@ -895,13 +963,13 @@ impl Segment {
             // Read block using Map::read_range
             let block_bytes = match key_map
                 .read_range(block_offset..block_offset + BLOCK_SIZE, |slice| {
-                    bytes::Bytes::copy_from_slice(slice)
+                    Bytes::copy_from_slice(slice)
                 }) {
                 | Ok(b) => b,
                 | Err(e) => return Err(e),
             };
 
-            let block = crate::infra::block::ReadOnlyBlock::deserialize(block_bytes);
+            let block = ReadOnlyBlock::deserialize(block_bytes);
 
             // Collect ALL keys from this block with their block index
             for entry_idx in 0..block.num_entries() as usize {
@@ -965,6 +1033,10 @@ impl Segment {
     /// the segment benches via the lib.rs facade).
     pub fn reader(&self) -> Result<SegmentReader, SegmentError> {
         if !self.is_read_only() {
+            error!(
+                segment_id = self.key_id,
+                "cannot create reader: segment is still open for writes"
+            );
             return Err(SegmentError::ReadOnly);
         }
 
@@ -978,7 +1050,7 @@ impl Segment {
         };
         let key_index = self.key_index.clone();
 
-        crate::segment::reader::SegmentReader::new(key_handle, val_handle, key_index)
+        SegmentReader::new(key_handle, val_handle, key_index)
     }
 
     /// Point lookup. Checks bloom internally; touches at most one key block.
@@ -986,6 +1058,10 @@ impl Segment {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn get(&self, key_without_ts: &[u8]) -> Result<Option<Bytes>, SegmentError> {
         if !self.is_read_only() {
+            error!(
+                segment_id = self.key_id,
+                "get rejected: segment is read-only"
+            );
             return Err(SegmentError::ReadOnly);
         }
 
@@ -1000,8 +1076,14 @@ impl Segment {
         drop(guard);
 
         let offset = key_block_offset as usize * BLOCK_SIZE;
-        let key_handle = self.key_handle.as_ref().unwrap();
-        let key_bytes = key_handle.read_bytes(offset..offset + BLOCK_SIZE)?;
+        let key_handle = match self.key_handle.as_ref() {
+            | Some(handle) => handle,
+            | None => unreachable!("key handle exists once the segment is read-only"),
+        };
+        let key_bytes = match key_handle.read_bytes(offset..offset + BLOCK_SIZE) {
+            | Ok(bytes) => bytes,
+            | Err(e) => return Err(e),
+        };
         let key_block = ReadOnlyBlock::deserialize(key_bytes);
 
         // Entries are ordered by serialized key ([ns][user][inv_ts]). Binary
@@ -1024,16 +1106,16 @@ impl Segment {
                     let entry_key = &data[10..];
                     let n = entry_key.len().min(key_without_ts.len());
                     match entry_key[..n].cmp(&key_without_ts[..n]) {
-                        | std::cmp::Ordering::Equal if entry_key.len() >= key_without_ts.len() => {
-                            std::cmp::Ordering::Equal
+                        | Ordering::Equal if entry_key.len() >= key_without_ts.len() => {
+                            Ordering::Equal
                         },
-                        | std::cmp::Ordering::Equal => std::cmp::Ordering::Less,
+                        | Ordering::Equal => Ordering::Less,
                         | other => other,
                     }
                 },
-                | _ => std::cmp::Ordering::Less,
+                | _ => Ordering::Less,
             };
-            if ord == std::cmp::Ordering::Less {
+            if ord == Ordering::Less {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -1048,8 +1130,14 @@ impl Segment {
             if data.len() < 10 {
                 continue;
             }
-            let value_block_num = u64::from_le_bytes(data[0..8].try_into().unwrap());
-            let value_entry_index = u16::from_le_bytes(data[8..10].try_into().unwrap());
+            let value_block_num = u64::from_le_bytes(match data[0..8].try_into() {
+                | Ok(v) => v,
+                | Err(_) => unreachable!("slice length statically guaranteed"),
+            });
+            let value_entry_index = u16::from_le_bytes(match data[8..10].try_into() {
+                | Ok(v) => v,
+                | Err(_) => unreachable!("slice length statically guaranteed"),
+            });
             let actual_key_data = &data[10..];
 
             let key_matches = match flag {
@@ -1099,10 +1187,13 @@ impl Segment {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn scan(
         &self,
-        lower: std::ops::Bound<crate::encoding::keypair::KeyBytes>,
-        upper: std::ops::Bound<crate::encoding::keypair::KeyBytes>,
+        lower: Bound<KeyBytes>,
+        upper: Bound<KeyBytes>,
     ) -> Result<OwnedSegmentIterator, SegmentError> {
-        let reader = self.reader()?;
+        let reader = match self.reader() {
+            | Ok(reader) => reader,
+            | Err(e) => return Err(e),
+        };
         Ok(OwnedSegmentIterator::new(reader, lower, upper))
     }
 
@@ -1110,16 +1201,32 @@ impl Segment {
 
     fn read_key_block_direct(&self, block_index: usize) -> Result<ReadOnlyBlock, SegmentError> {
         if block_index >= self.visible_key_blocks {
+            error!(
+                block_index,
+                visible_key_blocks = self.visible_key_blocks,
+                "key block index out of bounds"
+            );
             return Err(ReadOutOfBounds);
         }
         let offset = block_index * BLOCK_SIZE;
-        let key_handle = self.key_handle.as_ref().unwrap();
-        let bytes = key_handle.read_bytes(offset..offset + BLOCK_SIZE)?;
+        let key_handle = match self.key_handle.as_ref() {
+            | Some(handle) => handle,
+            | None => unreachable!("key handle exists once the segment is read-only"),
+        };
+        let bytes = match key_handle.read_bytes(offset..offset + BLOCK_SIZE) {
+            | Ok(bytes) => bytes,
+            | Err(e) => return Err(e),
+        };
         Ok(ReadOnlyBlock::deserialize(bytes))
     }
 
     fn read_val_block_cached(&self, block_index: usize) -> Result<ReadOnlyBlock, SegmentError> {
         if block_index >= self.visible_val_blocks {
+            error!(
+                block_index,
+                visible_val_blocks = self.visible_val_blocks,
+                "value block index out of bounds"
+            );
             return Err(ReadOutOfBounds);
         }
         let cache = self.val_block_cache.lock();
@@ -1128,8 +1235,14 @@ impl Segment {
         } else {
             drop(cache);
             let offset = block_index * BLOCK_SIZE;
-            let val_handle = self.val_handle.as_ref().unwrap();
-            let bytes = val_handle.read_bytes(offset..offset + BLOCK_SIZE)?;
+            let val_handle = match self.val_handle.as_ref() {
+                | Some(handle) => handle,
+                | None => unreachable!("value handle exists once the segment is read-only"),
+            };
+            let bytes = match val_handle.read_bytes(offset..offset + BLOCK_SIZE) {
+                | Ok(bytes) => bytes,
+                | Err(e) => return Err(e),
+            };
             let block = ReadOnlyBlock::deserialize(bytes);
             self.val_block_cache
                 .lock()
@@ -1143,7 +1256,10 @@ impl Segment {
         key_block_offset: usize,
         entry_index: usize,
     ) -> Result<Bytes, SegmentError> {
-        let block = self.read_key_block_direct(key_block_offset)?;
+        let block = match self.read_key_block_direct(key_block_offset) {
+            | Ok(block) => block,
+            | Err(e) => return Err(e),
+        };
         let (flag, data) = match block.get(entry_index).ok_or(MissingKey) {
             | Ok(v) => v,
             | Err(e) => return Err(e),
@@ -1157,7 +1273,6 @@ impl Segment {
         initial_data: &[u8],
         starting_block: usize,
     ) -> Result<Bytes, SegmentError> {
-        use EntryFlag::*;
         match flag {
             | Complete => Ok(Bytes::copy_from_slice(initial_data)),
             | Start => {
@@ -1191,11 +1306,21 @@ impl Segment {
                     }
                 }
                 if !found_end {
+                    error!(
+                        start_block = starting_block,
+                        "multi-block key entry ended without an END flag"
+                    );
                     return Err(CorruptedBlock);
                 }
                 Ok(buffer.freeze())
             },
-            | Middle | End => Err(CorruptedBlock),
+            | Middle | End => {
+                error!(
+                    flag = ?flag,
+                    "key entry begins with a Middle/End fragment; no START entry to continue from"
+                );
+                Err(CorruptedBlock)
+            },
         }
     }
 
@@ -1204,8 +1329,17 @@ impl Segment {
         val_block_index: usize,
         entry_index: usize,
     ) -> Result<Bytes, SegmentError> {
-        let block = self.read_val_block_cached(val_block_index)?;
+        let block = match self.read_val_block_cached(val_block_index) {
+            | Ok(block) => block,
+            | Err(e) => return Err(e),
+        };
         if entry_index >= block.num_entries() as usize {
+            error!(
+                val_block_index,
+                entry_index,
+                block_entries = block.num_entries(),
+                "value entry index out of bounds"
+            );
             return Err(MissingKey);
         }
         match block.get_bytes(entry_index) {
@@ -1216,10 +1350,18 @@ impl Segment {
                 let mut current_block_index = val_block_index + 1;
                 let mut found_end = false;
                 if current_block_index >= self.visible_val_blocks {
+                    error!(
+                        val_block_index,
+                        visible_val_blocks = self.visible_val_blocks,
+                        "multi-block value entry ran past the last visible value block"
+                    );
                     return Err(CorruptedBlock);
                 }
                 while current_block_index < self.visible_val_blocks && !found_end {
-                    let next_block = self.read_val_block_cached(current_block_index)?;
+                    let next_block = match self.read_val_block_cached(current_block_index) {
+                        | Ok(block) => block,
+                        | Err(e) => return Err(e),
+                    };
                     if next_block.num_entries() == 0 {
                         current_block_index += 1;
                         continue;
@@ -1241,12 +1383,29 @@ impl Segment {
                     }
                 }
                 if !found_end {
+                    error!(
+                        val_block_index,
+                        "multi-block value entry ended without an END flag"
+                    );
                     return Err(CorruptedBlock);
                 }
                 Ok(buffer.freeze())
             },
-            | Some((EntryFlag::Middle | EntryFlag::End, _)) => Err(CorruptedBlock),
-            | None => Err(MissingKey),
+            | Some((EntryFlag::Middle | EntryFlag::End, _)) => {
+                error!(
+                    val_block_index,
+                    entry_index,
+                    "value location holds a Middle/End fragment; expected a Complete or START entry"
+                );
+                Err(CorruptedBlock)
+            },
+            | None => {
+                error!(
+                    val_block_index,
+                    entry_index, "value entry missing at value location"
+                );
+                Err(MissingKey)
+            },
         }
     }
 }
@@ -1258,7 +1417,10 @@ pub fn debug_key_head(key: &[u8]) -> String {
     if key.len() < 24 {
         return format!("short({key:02x?})");
     }
-    let ns = u64::from_le_bytes(key[0..8].try_into().unwrap());
+    let ns = u64::from_le_bytes(match key[0..8].try_into() {
+        | Ok(v) => v,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    });
     format!(
         "ns={ns}:{}",
         String::from_utf8_lossy(&key[8..key.len() - 16])

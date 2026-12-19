@@ -1,4 +1,5 @@
 use std::{
+    array::from_fn,
     ops::Bound,
     sync::Arc,
 };
@@ -7,12 +8,24 @@ use bytes::{
     Bytes,
     BytesMut,
 };
+use parking_lot::{
+    Mutex,
+    RwLock,
+};
+use tracing::error;
 
 use crate::{
     infra::{
         block::{
             BLOCK_SIZE,
             EntryFlag,
+            EntryFlag::{
+                Complete,
+                End,
+                Middle,
+                Start,
+            },
+            ReadOnlyBlock,
         },
         errs::{
             SegmentError,
@@ -48,21 +61,21 @@ use crate::{
 /// linear search is faster than HashMap overhead.
 #[derive(Debug, Clone)]
 pub(crate) struct BlockCache<const N: usize> {
-    entries: [(usize, Option<crate::infra::block::ReadOnlyBlock>); N],
+    entries: [(usize, Option<ReadOnlyBlock>); N],
     next: usize,
 }
 
 impl<const N: usize> BlockCache<N> {
     pub(crate) fn new() -> Self {
         Self {
-            entries: std::array::from_fn(|_| (0, None)),
+            entries: from_fn(|_| (0, None)),
             next: 0,
         }
     }
 
     #[inline]
     /// Benchmark surface (elevated for the segment benches).
-    pub fn get(&self, block_index: usize) -> Option<crate::infra::block::ReadOnlyBlock> {
+    pub fn get(&self, block_index: usize) -> Option<ReadOnlyBlock> {
         for (idx, block) in &self.entries {
             if *idx == block_index {
                 return block.clone();
@@ -72,7 +85,7 @@ impl<const N: usize> BlockCache<N> {
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, block_index: usize, block: crate::infra::block::ReadOnlyBlock) {
+    pub(crate) fn insert(&mut self, block_index: usize, block: ReadOnlyBlock) {
         self.entries[self.next] = (block_index, Some(block));
         self.next = (self.next + 1) % N;
     }
@@ -82,10 +95,10 @@ impl<const N: usize> BlockCache<N> {
 pub struct SegmentReader {
     key_handle: Arc<Map>,
     val_handle: Arc<Map>,
-    pub(crate) key_index: Arc<parking_lot::RwLock<Index>>,
+    pub(crate) key_index: Arc<RwLock<Index>>,
     pub(crate) visible_key_blocks: usize,
     pub(crate) visible_val_blocks: usize,
-    value_block_cache: parking_lot::Mutex<BlockCache<64>>,
+    value_block_cache: Mutex<BlockCache<64>>,
 }
 
 impl SegmentReader {
@@ -93,7 +106,7 @@ impl SegmentReader {
     pub(crate) fn new(
         key_handle: Arc<Map>,
         val_handle: Arc<Map>,
-        key_index: Arc<parking_lot::RwLock<Index>>,
+        key_index: Arc<RwLock<Index>>,
     ) -> Result<Self, SegmentError> {
         let segment_size = key_handle.len();
         // Read metadata from the end of the file to get the authoritative block
@@ -142,16 +155,18 @@ impl SegmentReader {
             key_index,
             visible_key_blocks,
             visible_val_blocks,
-            value_block_cache: parking_lot::Mutex::new(BlockCache::new()),
+            value_block_cache: Mutex::new(BlockCache::new()),
         })
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub(crate) fn read_key_block(
-        &self,
-        block_index: usize,
-    ) -> Result<crate::infra::block::ReadOnlyBlock, SegmentError> {
+    pub(crate) fn read_key_block(&self, block_index: usize) -> Result<ReadOnlyBlock, SegmentError> {
         if block_index >= self.visible_key_blocks {
+            error!(
+                block_index,
+                visible_key_blocks = self.visible_key_blocks,
+                "key block index out of bounds"
+            );
             return Err(ReadOutOfBounds);
         }
         // Read the requested block
@@ -179,7 +194,6 @@ impl SegmentReader {
         initial_data: &[u8],
         starting_block: usize,
     ) -> Result<Bytes, SegmentError> {
-        use EntryFlag::*;
         match flag {
             | Complete => Ok(Bytes::copy_from_slice(initial_data)),
             | Start => {
@@ -213,11 +227,21 @@ impl SegmentReader {
                     }
                 }
                 if !found_end {
+                    error!(
+                        start_block = starting_block,
+                        "multi-block key entry ended without an END flag"
+                    );
                     return Err(CorruptedBlock);
                 }
                 Ok(buffer.freeze())
             },
-            | Middle | End => Err(CorruptedBlock),
+            | Middle | End => {
+                error!(
+                    flag = ?flag,
+                    "key entry begins with a Middle/End fragment; no START entry to continue from"
+                );
+                Err(CorruptedBlock)
+            },
         }
     }
 
@@ -229,6 +253,11 @@ impl SegmentReader {
     ) -> Result<Bytes, SegmentError> {
         // Check if the block index is within bounds
         if val_block_index >= self.visible_val_blocks {
+            error!(
+                val_block_index,
+                visible_val_blocks = self.visible_val_blocks,
+                "value block index out of bounds"
+            );
             return Err(ReadOutOfBounds);
         }
 
@@ -251,6 +280,12 @@ impl SegmentReader {
 
         // Check if the entry exists
         if entry_index >= block.num_entries() as usize {
+            error!(
+                val_block_index,
+                entry_index,
+                block_entries = block.num_entries(),
+                "value entry index out of bounds"
+            );
             return Err(MissingKey);
         }
         // Handle different entry types
@@ -269,6 +304,11 @@ impl SegmentReader {
                 // Check if we have more blocks to read - if not, this is
                 // corrupted
                 if current_block_index >= self.visible_val_blocks {
+                    error!(
+                        val_block_index,
+                        visible_val_blocks = self.visible_val_blocks,
+                        "multi-block value entry ran past the last visible value block"
+                    );
                     return Err(CorruptedBlock);
                 }
                 // Read subsequent blocks until we find the End flag
@@ -304,12 +344,29 @@ impl SegmentReader {
                     }
                 }
                 if !found_end {
+                    error!(
+                        val_block_index,
+                        "multi-block value entry ended without an END flag"
+                    );
                     return Err(CorruptedBlock);
                 }
                 Ok(buffer.freeze())
             },
-            | Some((EntryFlag::Middle | EntryFlag::End, _)) => Err(CorruptedBlock),
-            | None => Err(MissingKey),
+            | Some((EntryFlag::Middle | EntryFlag::End, _)) => {
+                error!(
+                    val_block_index,
+                    entry_index,
+                    "value location holds a Middle/End fragment; expected a Complete or START entry"
+                );
+                Err(CorruptedBlock)
+            },
+            | None => {
+                error!(
+                    val_block_index,
+                    entry_index, "value entry missing at value location"
+                );
+                Err(MissingKey)
+            },
         }
     }
 
@@ -329,7 +386,7 @@ impl SegmentReader {
         &self,
         block_index: usize,
         block_type: BlockType,
-    ) -> Result<crate::infra::block::ReadOnlyBlock, SegmentError> {
+    ) -> Result<ReadOnlyBlock, SegmentError> {
         let offset = block_index * BLOCK_SIZE;
         // Use pre-computed visible block counts to avoid fstat on every read.
         let max_blocks = match block_type {
@@ -337,6 +394,7 @@ impl SegmentReader {
             | Value => self.visible_val_blocks,
         };
         if block_index >= max_blocks {
+            error!(block_index, max_blocks, "block index out of bounds");
             return Err(ReadOutOfBounds);
         }
 
@@ -348,7 +406,7 @@ impl SegmentReader {
             | Ok(b) => b,
             | Err(e) => return Err(e),
         };
-        let block = crate::infra::block::ReadOnlyBlock::deserialize(bytes);
+        let block = ReadOnlyBlock::deserialize(bytes);
         Ok(block)
     }
 

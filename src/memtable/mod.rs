@@ -3,6 +3,10 @@
 
 use std::{
     collections::Bound,
+    fmt::{
+        Formatter,
+        Result as FmtResult,
+    },
     sync::{
         Arc,
         atomic::{
@@ -58,7 +62,7 @@ pub struct Memtable {
 }
 
 impl std::fmt::Debug for Memtable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("Memtable")
             .field("id", &self.id)
             .field("size", &self.size.load(Relaxed))
@@ -254,7 +258,7 @@ pub struct MemtableIterator {
 }
 
 impl std::fmt::Debug for MemtableIterator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("MemtableIterator").finish_non_exhaustive()
     }
 }
@@ -479,7 +483,7 @@ mod tests {
         let items: Vec<_> = iter.collect();
 
         // scan returns actual key entries, not the key pointers
-        assert!(items.len() >= 1, "scan should return at least one item");
+        assert!(!items.is_empty(), "scan should return at least one item");
     }
 
     #[test]
@@ -508,7 +512,7 @@ mod tests {
 
         // should return items in the range
         assert!(
-            items.len() >= 1,
+            !items.is_empty(),
             "scan with bounds should return items in range"
         );
     }
@@ -719,7 +723,7 @@ mod tests {
         // This proves the Arc keeps the SkipMap alive
         let items: Vec<_> = iter.collect();
         assert!(
-            items.len() >= 1,
+            !items.is_empty(),
             "iterator should work after memtable is dropped"
         );
     }

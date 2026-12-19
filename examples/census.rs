@@ -72,7 +72,7 @@ fn main() {
     let total = found.load(std::sync::atomic::Ordering::Relaxed);
     println!(
         "census {}: found {} / {} ({:.2}%)",
-        &dir,
+        dir,
         total,
         num,
         100.0 * total as f64 / num as f64

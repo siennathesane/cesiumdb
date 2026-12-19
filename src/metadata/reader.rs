@@ -13,6 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tracing::error;
 
 use crate::{
     infra::errs::ManifestError,
@@ -79,11 +80,16 @@ impl ManifestReader {
         &mut self,
     ) -> Result<(Vec<VersionEdit>, Option<u64>), ManifestError> {
         let mut buf = Vec::new();
-        if let Err(e) = self.file.read_to_end(&mut buf) {
-            return Err(ManifestError::Io(e));
+        match self.file.read_to_end(&mut buf) {
+            | Ok(_) => {},
+            | Err(e) => {
+                error!(error = ?e, "failed to read the manifest file into memory");
+                return Err(ManifestError::Io(e));
+            },
         }
 
         if buf.len() < 48 {
+            error!(len = buf.len(), "manifest shorter than its 48-byte header");
             return Err(ManifestError::CorruptedHeader);
         }
 
@@ -96,6 +102,7 @@ impl ManifestReader {
 
         if !header.crc_enabled() {
             // For now, we require CRC to be enabled
+            error!("manifest header has CRC disabled; refusing replay");
             return Err(ManifestError::CorruptedHeader);
         }
 

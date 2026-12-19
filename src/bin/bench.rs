@@ -13,11 +13,15 @@
 //! runs count every completed op rather than extrapolating.
 
 use std::{
-    env,
-    fs,
+    env::args as env_args,
+    fs::{
+        File,
+        remove_dir_all,
+    },
     io::Write as _,
     ops::Bound,
     path::PathBuf,
+    process::exit,
     sync::{
         Arc,
         Mutex,
@@ -27,7 +31,11 @@ use std::{
             Ordering,
         },
     },
-    thread,
+    thread::{
+        scope,
+        sleep,
+        spawn,
+    },
     time::{
         Duration,
         Instant,
@@ -38,6 +46,7 @@ use std::{
 use cesiumdb::{
     Db,
     DbOptions,
+    WalSyncMode,
 };
 use rand::{
     Rng,
@@ -94,17 +103,20 @@ impl Default for Args {
 
 fn next_arg(i: &mut usize) -> String {
     *i += 1;
-    env::args().nth(*i).unwrap_or_else(|| {
-        eprintln!("Expected value after argument");
-        std::process::exit(1);
-    })
+    match env_args().nth(*i) {
+        | Some(a) => a,
+        | None => {
+            eprintln!("Expected value after argument");
+            exit(1);
+        },
+    }
 }
 
 fn parse_args() -> Args {
     let mut args = Args::default();
     let mut i = 1;
-    while i < env::args().len() {
-        let raw = env::args().nth(i).unwrap();
+    while i < env_args().len() {
+        let raw = env_args().nth(i).unwrap();
         // Support both --key=value and --key value
         let (key, mut value) = if let Some(eq) = raw.find('=') {
             (raw[..eq].to_string(), Some(raw[eq + 1..].to_string()))
@@ -113,14 +125,20 @@ fn parse_args() -> Args {
         };
 
         let get_val = |v: &mut Option<String>, i: &mut usize| -> String {
-            v.take().unwrap_or_else(|| next_arg(i))
+            match v.take() {
+                | Some(val) => val,
+                | None => next_arg(i),
+            }
         };
 
         let parse = |v: String| -> u64 {
-            v.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid numeric value: {v}");
-                std::process::exit(1);
-            })
+            match v.parse() {
+                | Ok(n) => n,
+                | Err(_) => {
+                    eprintln!("Invalid numeric value: {v}");
+                    exit(1);
+                },
+            }
         };
 
         match key.as_str() {
@@ -155,7 +173,7 @@ fn parse_args() -> Args {
             },
             | _ => {
                 eprintln!("Unknown argument: {}", raw);
-                std::process::exit(1);
+                exit(1);
             },
         }
         i += 1;
@@ -365,7 +383,7 @@ fn run_workers(
     db: &Arc<Db>,
     args: &Args,
     workload: Workload,
-    mut op: impl FnMut(&Arc<Db>, &mut StdRng) -> OpOutcome + Send + Sync + Clone + 'static,
+    op: impl FnMut(&Arc<Db>, &mut StdRng) -> OpOutcome + Send + Sync + Clone + 'static,
 ) -> (u64, u64, f64, Vec<u64>) {
     let threads = args.threads.max(1);
     let counters = Arc::new(RunCounters::new());
@@ -384,7 +402,7 @@ fn run_workers(
             let reservoir = reservoir.clone();
             let op = op.clone();
             let seed = args.seed.wrapping_add(tid as u64);
-            thread::spawn(move || {
+            spawn(move || {
                 let mut rng = StdRng::seed_from_u64(seed);
                 let mut op = op;
                 let mut lat = LocalLatencies::new();
@@ -424,9 +442,10 @@ fn run_workers(
     let elapsed = start.elapsed().as_secs_f64();
     let ops = counters.ops.load(Ordering::Relaxed);
     let found = counters.found.load(Ordering::Relaxed);
-    let latencies = Arc::try_unwrap(reservoir)
-        .map(|r| r.sorted())
-        .unwrap_or_else(|_| Vec::new());
+    let latencies = match Arc::try_unwrap(reservoir) {
+        | Ok(r) => r.sorted(),
+        | Err(_) => Vec::new(),
+    };
     (ops, found, elapsed, latencies)
 }
 
@@ -443,15 +462,15 @@ fn open_db(args: &Args) -> Arc<Db> {
     match args.wal_mode.as_str() {
         | "group" => {
             opts.wal_enabled(true);
-            opts.wal_sync_mode(cesiumdb::WalSyncMode::Group);
+            opts.wal_sync_mode(WalSyncMode::Group);
         },
         | "percommit" => {
             opts.wal_enabled(true);
-            opts.wal_sync_mode(cesiumdb::WalSyncMode::PerCommit);
+            opts.wal_sync_mode(WalSyncMode::PerCommit);
         },
         | "off" => {
             opts.wal_enabled(true);
-            opts.wal_sync_mode(cesiumdb::WalSyncMode::Off);
+            opts.wal_sync_mode(WalSyncMode::Off);
         },
         | "none" => {
             opts.wal_enabled(false);
@@ -484,7 +503,7 @@ fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
     let key_size = args.key_size;
     let value_size = args.value_size;
     let sync = args.sync;
-    std::thread::scope(|s| {
+    scope(|s| {
         for _tid in 0..args.threads.max(1) {
             let db = db.clone();
             let reservoir = reservoir.clone();
@@ -524,9 +543,10 @@ fn run_fillseq(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         found: 0,
         seconds: elapsed,
         bytes: done * args.value_size as u64,
-        latencies: Arc::try_unwrap(reservoir)
-            .map(|r| r.sorted())
-            .unwrap_or_else(|_| Vec::new()),
+        latencies: match Arc::try_unwrap(reservoir) {
+            | Ok(r) => r.sorted(),
+            | Err(_) => Vec::new(),
+        },
     }
 }
 
@@ -622,7 +642,7 @@ fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         let reservoir = reservoir.clone();
         let shutdown = shutdown.clone();
         let seed = args.seed.wrapping_add(tid as u64).wrapping_add(1_000_000);
-        workers.push(thread::spawn(move || {
+        workers.push(spawn(move || {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut lat = LocalLatencies::new();
             while Instant::now() < deadline && !shutdown.load(Ordering::Relaxed) {
@@ -646,7 +666,7 @@ fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         let counters = write_counters.clone();
         let shutdown = shutdown.clone();
         let seed = args.seed.wrapping_add(2_000_000);
-        workers.push(thread::spawn(move || {
+        workers.push(spawn(move || {
             let mut rng = StdRng::seed_from_u64(seed);
             while Instant::now() < deadline && !shutdown.load(Ordering::Relaxed) {
                 let idx = rng.random::<u64>() % num;
@@ -673,9 +693,10 @@ fn run_readwhilewriting(db: &Arc<Db>, args: &Args) -> BenchmarkResult {
         found,
         seconds: elapsed,
         bytes: write_ops * args.value_size as u64,
-        latencies: Arc::try_unwrap(reservoir)
-            .map(|r| r.sorted())
-            .unwrap_or_else(|_| Vec::new()),
+        latencies: match Arc::try_unwrap(reservoir) {
+            | Ok(r) => r.sorted(),
+            | Err(_) => Vec::new(),
+        },
     }
 }
 
@@ -721,7 +742,10 @@ fn run_stats(db: &Arc<Db>, user_bytes: u64) {
     );
     println!("Segments: {}", vstats.total_segments);
 
-    let wal_bytes = db.wal_metrics().map(|m| m.bytes_written).unwrap_or(0);
+    let wal_bytes = match db.wal_metrics() {
+        | Some(m) => m.bytes_written,
+        | None => 0,
+    };
 
     let io = db.io_stats();
     let compact_written = io.compact_bytes_written();
@@ -837,10 +861,10 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
     // RocksDB's counter window defers, skewing the write-amp comparison.
     let mut consecutive_idle = 0u32;
     loop {
-        let idle = db
-            .compaction_stats()
-            .map(|stats| stats.queued_jobs == 0 && stats.in_progress_jobs == 0)
-            .unwrap_or(true);
+        let idle = match db.compaction_stats() {
+            | Ok(stats) => stats.queued_jobs == 0 && stats.in_progress_jobs == 0,
+            | Err(_) => true,
+        };
         if idle {
             consecutive_idle += 1;
             if consecutive_idle >= 2 {
@@ -857,7 +881,7 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
             println!("Timeout waiting for compactions");
             return;
         }
-        thread::sleep(Duration::from_secs(1));
+        sleep(Duration::from_secs(1));
     }
 }
 
@@ -898,7 +922,7 @@ fn run_benchmark(
 // ============================================================================
 
 fn write_report(report_file: &str, results: &[BenchmarkResult], args: &Args) {
-    let mut file = fs::File::create(report_file).unwrap();
+    let mut file = File::create(report_file).unwrap();
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -942,7 +966,7 @@ fn main() {
     let mut args = parse_args();
 
     if !args.use_existing_db {
-        let _ = fs::remove_dir_all(&args.db);
+        let _ = remove_dir_all(&args.db);
     }
     if args.max_db_size_gb > 0 {
         let max_bytes = args.max_db_size_gb * 1024 * 1024 * 1024;

@@ -1,7 +1,7 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
-use std::io;
+use std::io::Error;
 
 use thiserror::Error;
 
@@ -10,7 +10,7 @@ use crate::segment::BlockType;
 #[derive(Error, Debug)]
 pub enum ManifestError {
     #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] Error),
     #[error("manifest writer poisoned by a failed burst; storage failure — reopen required")]
     Poisoned,
     #[error("corrupted manifest header")]
@@ -65,7 +65,7 @@ pub enum CompactionError {
     #[error("segment error: {0}")]
     SegmentError(#[from] SegmentError),
     #[error("I/O error: {0}")]
-    IoError(#[from] io::Error),
+    IoError(#[from] Error),
     #[error("shutting down")]
     ShuttingDown,
 }
@@ -97,7 +97,7 @@ pub enum BlockError {
 #[derive(Error, Debug)]
 pub enum WalError {
     #[error("i/o error: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] Error),
     #[error("corrupted record in {file} at offset {offset}: {reason}")]
     CorruptedRecord {
         file: String,
@@ -154,13 +154,13 @@ pub enum SegmentError {
     #[error("level disjointness violated (INV8): overlapping segment in leveled level")]
     OverlapRejected,
     #[error("io error")]
-    IoError(io::Error),
+    IoError(Error),
 }
 
 #[derive(Error, Debug)]
 pub enum FsError {
     #[error("os i/o error")]
-    IoError(io::Error),
+    IoError(Error),
     #[error("invalid header format")]
     InvalidHeaderFormat(String),
     #[error("no contiguous space available, can't find a contiguous block big enough")]

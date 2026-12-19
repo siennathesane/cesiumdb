@@ -4,6 +4,10 @@ use std::{
         File,
         OpenOptions,
     },
+    io::{
+        Error,
+        ErrorKind,
+    },
     ops::Range,
     path::PathBuf,
     sync::{
@@ -21,11 +25,16 @@ use std::{
 };
 
 use bytes::Bytes;
-use memmap2::MmapMut;
+use memmap2::{
+    Advice,
+    Mmap,
+    MmapMut,
+};
 use parking_lot::{
     Mutex,
     RwLock,
 };
+use tracing::error;
 
 use crate::infra::errs::{
     SegmentError,
@@ -60,10 +69,15 @@ pub struct Map {
 impl Map {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn new(path: PathBuf, initial_size: u64) -> Result<Self, SegmentError> {
+        // A fresh segment map sized via `set_len(initial_size)` below; an
+        // existing file at `path` must NOT be truncated — `set_len` only
+        // resizes the inode, and persistence tests rely on re-opening with
+        // `Map::new` and finding prior contents intact.
         let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path.clone())
         {
             | Ok(v) => v,
@@ -152,8 +166,12 @@ impl Map {
 
         // Create a second, immutable mmap for zero-copy Bytes creation.
         // The file is already open; creating another mmap is cheap.
+        // SAFETY: `file` is an open descriptor with read permission whose
+        // length was just queried; nothing else mutates the file during
+        // mapping (the `Map` exclusively owns this segment), and mapping an
+        // empty file produces an `Err` rather than unsoundness.
         let mmap_ro = unsafe {
-            match memmap2::Mmap::map(&file) {
+            match Mmap::map(&file) {
                 | Ok(v) => v,
                 | Err(e) => return Err(IoError(e)),
             }
@@ -173,8 +191,9 @@ impl Map {
     pub fn grow(&self, new_size: u64) -> Result<(), SegmentError> {
         // Check if map is read-only
         if self.read_only {
-            return Err(IoError(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+            error!("grow rejected: map is read-only");
+            return Err(IoError(Error::new(
+                ErrorKind::PermissionDenied,
                 "Cannot grow read-only map",
             )));
         }
@@ -272,8 +291,9 @@ impl Map {
     ) -> Result<(), SegmentError> {
         // Check if map is read-only
         if self.read_only {
-            return Err(IoError(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+            error!("write rejected: map is read-only");
+            return Err(IoError(Error::new(
+                ErrorKind::PermissionDenied,
                 "Cannot write to read-only map",
             )));
         }
@@ -338,7 +358,12 @@ impl Map {
 
             // Defensive check: ensure the range is valid
             if range.end > inner.len() {
-                return Err(IoError(std::io::Error::other(format!(
+                error!(
+                    range_end = range.end,
+                    map_len = inner.len(),
+                    "write_to_range out of bounds after grow"
+                );
+                return Err(IoError(Error::other(format!(
                     "write_to_range: range.end ({}) > map.len ({}) after potential grow to {}",
                     range.end,
                     inner.len(),
@@ -362,11 +387,7 @@ impl Map {
         unsafe {
             let mmap = &*ptr;
             let inner = &*mmap.get();
-            let _ = inner.advise_range(
-                memmap2::Advice::WillNeed,
-                range.start,
-                range.end - range.start,
-            );
+            let _ = inner.advise_range(Advice::WillNeed, range.start, range.end - range.start);
         }
     }
 
@@ -425,7 +446,12 @@ impl Map {
 
             // Bounds check
             if range.end > inner.len() {
-                return Err(IoError(std::io::Error::other(format!(
+                error!(
+                    range_end = range.end,
+                    map_len = inner.len(),
+                    "read_range out of bounds"
+                );
+                return Err(IoError(Error::other(format!(
                     "read_range: range.end ({}) > map.len ({})",
                     range.end,
                     inner.len()
@@ -450,7 +476,12 @@ impl Map {
         if let Some(ref owner) = self.mmap_owner {
             let full = Bytes::from_owner(owner.clone());
             if range.end > full.len() {
-                return Err(IoError(std::io::Error::other(format!(
+                error!(
+                    range_end = range.end,
+                    map_len = full.len(),
+                    "read_bytes out of bounds on read-only map"
+                );
+                return Err(IoError(Error::other(format!(
                     "read_bytes: range.end ({}) > map.len ({})",
                     range.end,
                     full.len()
@@ -470,7 +501,8 @@ impl Map {
         // SAFETY: ptr is valid for the lifetime of the guard
         unsafe {
             let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(memmap2::Advice::WillNeed).map_err(IoError) {
+            if let Err(e) = inner.advise(Advice::WillNeed).map_err(IoError) {
+                error!(error = ?e, "madvise(WillNeed) failed on segment map");
                 return Err(e);
             }
         }
@@ -485,7 +517,8 @@ impl Map {
         // SAFETY: ptr is valid for the lifetime of the guard
         unsafe {
             let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(memmap2::Advice::Sequential).map_err(IoError) {
+            if let Err(e) = inner.advise(Advice::Sequential).map_err(IoError) {
+                error!(error = ?e, "madvise(Sequential) failed on segment map");
                 return Err(e);
             }
         }
@@ -500,7 +533,8 @@ impl Map {
         // SAFETY: ptr is valid for the lifetime of the guard
         unsafe {
             let inner = &*(*ptr).get();
-            if let Err(e) = inner.advise(memmap2::Advice::Random).map_err(IoError) {
+            if let Err(e) = inner.advise(Advice::Random).map_err(IoError) {
+                error!(error = ?e, "madvise(Random) failed on segment map");
                 return Err(e);
             }
         }
@@ -606,8 +640,8 @@ mod tests {
         // Check that the changes persisted
         let result = map.read_range(0..10, |slice| slice.to_vec()).unwrap();
 
-        for i in 0..10 {
-            assert_eq!(result[i], i as u8);
+        for (i, &byte) in result.iter().enumerate().take(10) {
+            assert_eq!(byte, i as u8);
         }
     }
 
@@ -633,8 +667,8 @@ mod tests {
         // Check that the changes persisted
         let result = map.read_range(100..200, |slice| slice.to_vec()).unwrap();
 
-        for i in 0..100 {
-            assert_eq!(result[i], (i + 100) as u8);
+        for (i, &byte) in result.iter().enumerate().take(100) {
+            assert_eq!(byte, (i + 100) as u8);
         }
     }
 
@@ -748,8 +782,8 @@ mod tests {
             let map = Map::new(file_path, 100).unwrap();
             let result = map.read_range(0..10, |slice| slice.to_vec()).unwrap();
 
-            for i in 0..10 {
-                assert_eq!(result[i], (i + 1) as u8);
+            for (i, &byte) in result.iter().enumerate().take(10) {
+                assert_eq!(byte, (i + 1) as u8);
             }
         }
     }
@@ -777,8 +811,8 @@ mod tests {
             .read_range(0..10, |slice| slice.to_vec())
             .unwrap();
 
-        for i in 0..10 {
-            assert_eq!(result[i], (i + 1) as u8);
+        for (i, &byte) in result.iter().enumerate().take(10) {
+            assert_eq!(byte, (i + 1) as u8);
         }
 
         // Writing should fail

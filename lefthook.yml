@@ -18,7 +18,11 @@
 #       run: bundle audit
 #
 pre-commit:
-  parallel: true
+  parallel: false
   jobs:
     - run: cargo +nightly fmt
+      glob: "*.{rs}"
+    - run: cargo +nightly clippy --all-targets --all-features -- -D warnings
+      glob: "*.{rs}"
+    - run: cargo xtask lint --deny
       glob: "*.{rs}"

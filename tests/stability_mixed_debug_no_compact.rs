@@ -24,8 +24,10 @@ fn stability_mixed_debug_no_compact() {
     opts.data_dir(temp_dir.path().to_path_buf());
 
     // Disable compactions by setting trigger very high
-    let mut scheduler_config = SchedulerConfig::default();
-    scheduler_config.l0_compaction_trigger = 10000;
+    let scheduler_config = SchedulerConfig {
+        l0_compaction_trigger: 10000,
+        ..Default::default()
+    };
     opts.scheduler_config(scheduler_config);
 
     let db = Db::open(opts).unwrap();

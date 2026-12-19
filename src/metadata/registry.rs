@@ -15,6 +15,7 @@ use std::{
         HashMap,
         HashSet,
     },
+    fs::remove_dir_all,
     path::PathBuf,
     sync::Arc,
 };
@@ -156,7 +157,7 @@ impl SegmentRegistry {
             drop(segment);
             // Delete the physical files — OUTSIDE the registry locks
             if path.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&path) {
+                if let Err(e) = remove_dir_all(&path) {
                     tracing::error!(
                         segment_id = id,
                         path = ?path,

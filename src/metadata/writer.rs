@@ -17,6 +17,7 @@ use std::{
     fs::{
         File,
         OpenOptions,
+        metadata,
     },
     io::{
         Seek,
@@ -29,6 +30,8 @@ use std::{
         Ordering,
     },
 };
+
+use tracing::error;
 
 use crate::{
     infra::errs::ManifestError,
@@ -82,11 +85,19 @@ impl ManifestWriter {
         // Write header
         let header = ManifestHeader::new(created_hlc);
         let header_bytes = header.encode();
-        if let Err(e) = file.write_all(&header_bytes) {
-            return Err(ManifestError::Io(e));
+        match file.write_all(&header_bytes) {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(error = ?e, "failed to write the manifest header on create");
+                return Err(ManifestError::Io(e));
+            },
         }
-        if let Err(e) = file.sync_all() {
-            return Err(ManifestError::Io(e));
+        match file.sync_all() {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(error = ?e, "failed to fsync the freshly created manifest header");
+                return Err(ManifestError::Io(e));
+            },
         }
         let offset = header_bytes.len() as u64;
 
@@ -112,13 +123,15 @@ impl ManifestWriter {
         };
 
         // Get current file size
-        let metadata = match std::fs::metadata(&manifest_path) {
+        let metadata = match metadata(&manifest_path) {
             | Ok(m) => m,
             | Err(e) => return Err(ManifestError::Io(e)),
         };
         let file_size = metadata.len();
-        file.seek(SeekFrom::Start(file_size))
-            .map_err(ManifestError::Io)?;
+        match file.seek(SeekFrom::Start(file_size)) {
+            | Ok(_) => {},
+            | Err(e) => return Err(ManifestError::Io(e)),
+        }
 
         // Estimate entry count (rough estimate, actual count determined by
         // reader)
@@ -143,6 +156,7 @@ impl ManifestWriter {
     #[allow(dead_code)] // reserved for the compaction redesign
     pub fn append_edit(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
         if self.poisoned {
+            error!("manifest append refused: the writer is poisoned");
             return Err(ManifestError::Poisoned);
         }
         self.append_edit_unchecked(edit)
@@ -161,8 +175,12 @@ impl ManifestWriter {
 
         // Write straight to the file — nothing is ever buffered, so a later
         // truncation physically removes everything appended after it (R7-1).
-        if let Err(e) = self.file.write_all(&entry_bytes) {
-            return Err(ManifestError::Io(e));
+        match self.file.write_all(&entry_bytes) {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(error = ?e, "failed to append the manifest edit entry");
+                return Err(ManifestError::Io(e));
+            },
         }
         self.offset += entry_bytes.len() as u64;
 
@@ -182,10 +200,15 @@ impl ManifestWriter {
     /// burst.
     pub fn sync(&mut self) -> Result<(), ManifestError> {
         if self.poisoned {
+            error!("manifest sync refused: the writer is poisoned");
             return Err(ManifestError::Poisoned);
         }
-        if let Err(e) = self.file.sync_all() {
-            return Err(ManifestError::Io(e));
+        match self.file.sync_all() {
+            | Ok(()) => {},
+            | Err(e) => {
+                error!(error = ?e, "manifest fsync failed during sync()");
+                return Err(ManifestError::Io(e));
+            },
         }
         Ok(())
     }
@@ -197,6 +220,7 @@ impl ManifestWriter {
     /// physically unconstructible (R3-2/R7-1).
     pub fn commit_burst(&mut self, edits: &[VersionEdit]) -> Result<(), ManifestError> {
         if self.poisoned {
+            error!("manifest commit_burst refused: the writer is poisoned");
             return Err(ManifestError::Poisoned);
         }
         let start = self.offset;
@@ -206,9 +230,16 @@ impl ManifestWriter {
                 return Err(e);
             }
         }
-        if let Err(e) = self.file.sync_all() {
-            self.contain(start);
-            return Err(ManifestError::Io(e));
+        match self.file.sync_all() {
+            | Ok(()) => {},
+            | Err(e) => {
+                self.contain(start);
+                error!(
+                    error = ?e,
+                    "manifest burst fsync failed; burst contained and writer poisoned"
+                );
+                return Err(ManifestError::Io(e));
+            },
         }
         Ok(())
     }
@@ -229,7 +260,7 @@ impl ManifestWriter {
             tracing::error!(error = ?e, "manifest rewind after truncate failed");
         }
         self.offset = start;
-        let _ = self.bytes_written.store(start, Ordering::Release);
+        self.bytes_written.store(start, Ordering::Release);
         self.poisoned = true;
     }
 

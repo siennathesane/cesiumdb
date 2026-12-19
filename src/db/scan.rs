@@ -7,6 +7,8 @@
 //! for internal segment-level iteration, plus [`ReadAmpStats`] for read
 //! amplification instrumentation.
 
+use std::ops::Bound;
+
 use bytes::Bytes;
 
 use crate::{
@@ -41,11 +43,9 @@ impl OwnedSegmentIterator {
     /// Takes KeyBytes bounds (already serialized with namespace + timestamp).
     pub(crate) fn new(
         reader: SegmentReader,
-        lower: std::ops::Bound<KeyBytes>,
-        upper: std::ops::Bound<KeyBytes>,
+        lower: Bound<KeyBytes>,
+        upper: Bound<KeyBytes>,
     ) -> Self {
-        use std::ops::Bound;
-
         // Serialize KeyBytes bounds to raw bytes
         let lower_bound = match lower {
             | Bound::Included(k) => Bound::Included(k.serialize()),
@@ -73,16 +73,19 @@ impl Iterator for OwnedSegmentIterator {
     fn next(&mut self) -> Option<Self::Item> {
         // Create iterator on first call by taking ownership of the reader
         if self.inner.is_none() {
-            let reader = self.reader.take()?;
+            let reader = match self.reader.take() {
+                | Some(v) => v,
+                | None => return None,
+            };
             let lower_ref = match &self.lower {
-                | std::ops::Bound::Included(b) => std::ops::Bound::Included(&b[..]),
-                | std::ops::Bound::Excluded(b) => std::ops::Bound::Excluded(&b[..]),
-                | std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+                | Bound::Included(b) => Bound::Included(&b[..]),
+                | Bound::Excluded(b) => Bound::Excluded(&b[..]),
+                | Bound::Unbounded => Bound::Unbounded,
             };
             let upper_ref = match &self.upper {
-                | std::ops::Bound::Included(b) => std::ops::Bound::Included(&b[..]),
-                | std::ops::Bound::Excluded(b) => std::ops::Bound::Excluded(&b[..]),
-                | std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+                | Bound::Included(b) => Bound::Included(&b[..]),
+                | Bound::Excluded(b) => Bound::Excluded(&b[..]),
+                | Bound::Unbounded => Bound::Unbounded,
             };
             let iter = reader.scan(lower_ref, upper_ref);
             self.inner = Some(iter);
@@ -90,7 +93,15 @@ impl Iterator for OwnedSegmentIterator {
 
         // Iterate, skipping errors
         loop {
-            match self.inner.as_mut()?.next()? {
+            let iter = match self.inner.as_mut() {
+                | Some(iter) => iter,
+                | None => return None,
+            };
+            let pair = match iter.next() {
+                | Some(pair) => pair,
+                | None => return None,
+            };
+            match pair {
                 | Ok(pair) => return Some(pair),
                 | Err(_) => continue, // Skip corrupt entries
             }

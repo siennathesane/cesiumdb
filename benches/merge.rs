@@ -45,7 +45,7 @@ impl TestData {
             let val = format!("val_{}", entry);
 
             // Create overlapping data across memtables
-            for table_idx in 0..memtable_count {
+            for table in &tables {
                 if rng.random_bool(0.3) {
                     // 30% chance of key appearing in each table
                     let ts = clock.time();
@@ -54,7 +54,7 @@ impl TestData {
                     let key = KeyBytes::new(DEFAULT_NS, Bytes::from(key.clone()), ts + ts_offset);
                     let val = ValueBytes::new(DEFAULT_NS, Bytes::from(val.clone()));
 
-                    let _ = tables[table_idx].put(key, val);
+                    let _ = table.put(key, val);
                 }
             }
         }

@@ -1,5 +1,7 @@
 //! Coordinate descent search for optimal configuration.
 
+use std::thread::available_parallelism;
+
 use crate::db::{
     compaction::SchedulerConfig,
     state::DbStorageBuilder,
@@ -74,9 +76,10 @@ impl CoordinateDescent {
     /// Returns `(category, configs)` tuples.  Each category varies one
     /// parameter while keeping the rest fixed at `base`.
     pub fn iterate(&self, base: &ConfigPoint) -> Vec<(ParameterCategory, Vec<ConfigPoint>)> {
-        let _num_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let _num_cpus = match available_parallelism() {
+            | Ok(n) => n.get(),
+            | Err(_) => 4,
+        };
 
         let mut rounds = Vec::new();
 

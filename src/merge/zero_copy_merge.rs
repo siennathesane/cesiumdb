@@ -6,6 +6,10 @@
 use std::{
     cmp::Ordering,
     collections::BinaryHeap,
+    fmt::{
+        Formatter,
+        Result as FmtResult,
+    },
 };
 
 use crate::encoding::keypair::{
@@ -73,7 +77,7 @@ pub enum MergeError {
 }
 
 impl std::fmt::Display for MergeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             | MergeError::SourceError(msg) => write!(f, "Source error: {}", msg),
             | MergeError::CorruptData(msg) => write!(f, "Corrupt data: {}", msg),
@@ -213,7 +217,10 @@ where
 
                 if same_logical_key {
                     // Same logical key (ignoring timestamp), skip it
-                    let dup = self.heap.pop().unwrap();
+                    let dup = match self.heap.pop() {
+                        | Some(dup) => dup,
+                        | None => unreachable!("heap non-empty: peek() returned Some"),
+                    };
                     duplicates += 1;
 
                     // Advance the source
@@ -265,7 +272,7 @@ pub struct MergeStats {
 }
 
 impl std::fmt::Display for MergeStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(
             f,
             "Merge: {} keys ({} dedup, {} tombstones)",

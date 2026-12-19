@@ -2,10 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
 use std::{
+    collections::HashSet,
+    fs::{
+        File,
+        create_dir_all,
+        metadata,
+        read_dir,
+        remove_dir_all,
+        rename,
+    },
+    io::Error,
+    os::unix::fs::MetadataExt,
     path::{
         Path,
         PathBuf,
     },
+    slice::from_ref,
     sync::{
         Arc,
         atomic::{
@@ -13,8 +25,16 @@ use std::{
             Ordering,
         },
     },
-    thread,
-    time::Duration,
+    thread::{
+        self,
+        sleep,
+        spawn,
+    },
+    time::{
+        Duration,
+        SystemTime,
+        UNIX_EPOCH,
+    },
 };
 
 use crossbeam_channel::{
@@ -26,9 +46,11 @@ use parking_lot::{
     Mutex,
     RwLock,
 };
+use tracing::error;
 
 use crate::{
     db::{
+        compaction::SchedulerConfig,
         flush::flush_memtable,
         sweeper::FlushSweeper,
     },
@@ -36,9 +58,21 @@ use crate::{
         KeyBytes,
         ValueBytes,
     },
-    infra::errs::{
-        CesiumError,
-        FsError,
+    infra::{
+        errs::{
+            CesiumError,
+            FsError,
+            ManifestError,
+            MemtableError,
+            SegmentError,
+        },
+        stats::{
+            ShadowProducer,
+            record_flush,
+            record_orphans,
+            record_shadow,
+        },
+        utils::become_background_thread,
     },
     memtable::{
         DEFAULT_MEMTABLE_SIZE_IN_BYTES,
@@ -46,18 +80,26 @@ use crate::{
     },
     metadata::{
         key_range::KeyRange,
-        reader::ManifestReader,
+        reader::{
+            ManifestReader,
+            ReplayQuality,
+        },
         registry::SegmentRegistry,
         version::{
             VersionEdit,
             VersionManager,
+            VersionStats,
         },
         writer::ManifestWriter,
     },
     wal::{
+        RealWalIo,
+        WalLock,
         WalManager,
         WalOptions,
         WalSyncMode,
+        format::WalOp,
+        fsync_segment_tree,
         recover as wal_recover,
     },
 };
@@ -98,7 +140,7 @@ impl DbStorageBuilder {
         Self {
             num_memtable_limit: DEFAULT_NUM_MEMTABLES,
             memtable_size: DEFAULT_MEMTABLE_SIZE_IN_BYTES,
-            scheduler_config: crate::db::compaction::SchedulerConfig::default(),
+            scheduler_config: SchedulerConfig::default(),
             base_path: None,
             wal_enabled: true,
             wal_dir: None,
@@ -168,7 +210,7 @@ impl DbStorageBuilder {
         self
     }
 
-    pub fn scheduler_config(mut self, config: crate::db::compaction::SchedulerConfig) -> Self {
+    pub fn scheduler_config(mut self, config: SchedulerConfig) -> Self {
         self.scheduler_config = config;
         self
     }
@@ -181,7 +223,11 @@ impl DbStorageBuilder {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn build(self) -> Result<Mutex<DbStorageState>, CesiumError> {
-        Ok(Mutex::new(DbStorageState::new(self)?))
+        let state = match DbStorageState::new(self) {
+            | Ok(v) => v,
+            | Err(e) => return Err(e),
+        };
+        Ok(Mutex::new(state))
     }
 }
 
@@ -259,19 +305,25 @@ impl DbStorageState {
         // LOCK → wal/LOCK order is the documented global order).
         let dir_lock = match &base_path {
             | Some(path) => {
-                std::fs::create_dir_all(path.as_ref())
-                    .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
-                Some(crate::wal::WalLock::acquire(path.as_ref())?)
+                match create_dir_all(path.as_ref())
+                    .map_err(|e| CesiumError::FsError(FsError::IoError(e)))
+                {
+                    | Ok(()) => {},
+                    | Err(e) => return Err(e),
+                }
+                match WalLock::acquire(path.as_ref()) {
+                    | Ok(v) => Some(v),
+                    | Err(e) => return Err(e),
+                }
             },
             | None => None,
         };
 
         // Recover version set from manifest (if exists) or create new
-        let mut replay_quality = crate::metadata::reader::ReplayQuality::Clean;
+        let mut replay_quality = ReplayQuality::Clean;
         let version_manager = if let Some(ref path) = base_path {
             match ManifestReader::recover_with_quality(path.as_ref(), DEFAULT_NUM_LEVELS) {
                 | Ok(recovered) => {
-                    use crate::metadata::reader::ReplayQuality;
                     replay_quality = recovered.quality;
                     match recovered.quality {
                         | ReplayQuality::Clean => {
@@ -303,6 +355,10 @@ impl DbStorageState {
                     // M0 (manifest hardening): a manifest read error is
                     // fatal. Starting fresh here would silently discard the
                     // whole database on a corrupt manifest.
+                    error!(
+                        error = ?e,
+                        "manifest replay failed; refusing to open (on-disk state preserved for recovery)"
+                    );
                     return Err(CesiumError::InitializationError(format!(
                         "manifest replay failed; refusing to open (on-disk state \
                          preserved for recovery): {e}"
@@ -317,11 +373,19 @@ impl DbStorageState {
         let manifest = if let Some(ref path) = base_path {
             let manifest_path = path.as_ref();
             let writer = if manifest_path.join("MANIFEST").exists() {
-                ManifestWriter::open_existing(path.as_ref().clone())
-                    .map_err(CesiumError::ManifestError)?
+                match ManifestWriter::open_existing(path.as_ref().clone())
+                    .map_err(CesiumError::ManifestError)
+                {
+                    | Ok(v) => v,
+                    | Err(e) => return Err(e),
+                }
             } else {
-                ManifestWriter::create(path.as_ref().clone(), 0)
-                    .map_err(CesiumError::ManifestError)?
+                match ManifestWriter::create(path.as_ref().clone(), 0)
+                    .map_err(CesiumError::ManifestError)
+                {
+                    | Ok(v) => v,
+                    | Err(e) => return Err(e),
+                }
             };
             Some(Arc::new(Mutex::new(writer)))
         } else {
@@ -334,11 +398,15 @@ impl DbStorageState {
         // happens under ANY replay quality; deletion of aged quarantines
         // only at a Clean open.
         let sweep_result = if let Some(ref path) = base_path {
-            Some(orphan_sweep(
+            let swept = match orphan_sweep(
                 path.as_ref(),
                 &version_manager,
-                replay_quality == crate::metadata::reader::ReplayQuality::Clean,
-            )?)
+                replay_quality == ReplayQuality::Clean,
+            ) {
+                | Ok(v) => v,
+                | Err(e) => return Err(e),
+            };
+            Some(swept)
         } else {
             None
         };
@@ -350,12 +418,11 @@ impl DbStorageState {
         if let (Some(path), Some(sweep)) = (&base_path, &sweep_result) {
             let mut max_id = version_manager.peek_next_segment_id();
             for dir in segment_dirs(path) {
-                if let Ok(id) = dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .parse::<u64>()
-                {
+                let name = match dir.file_name().and_then(|n| n.to_str()) {
+                    | Some(n) => n,
+                    | None => "",
+                };
+                if let Ok(id) = name.parse::<u64>() {
                     max_id = max_id.max(id + 1);
                 }
             }
@@ -376,14 +443,10 @@ impl DbStorageState {
         // R5-10 (U6 parity at open): every replay-recovered segment
         // registers into the registry, so mark_for_deletion on consumed
         // inputs always finds a live entry and cleanup() can always delete.
-        if let Some(ref reg) = registry {
+        if let (Some(reg), Some(path)) = (&registry, &base_path) {
             let version = version_manager.current();
             for seg in &version.segments {
-                let path = base_path
-                    .as_ref()
-                    .unwrap()
-                    .join("segments")
-                    .join(seg.id().to_string());
+                let path = path.join("segments").join(seg.id().to_string());
                 reg.register(Arc::clone(seg), path);
             }
         }
@@ -397,14 +460,26 @@ impl DbStorageState {
         // the committer on the recovered active file.
         let wal_requested = base_path.is_some() && opts.wal_enabled;
         let (wal, initial_memtable) = if wal_requested {
-            let path = base_path.as_ref().expect("wal_requested implies base_path");
-            let wal_dir = opts.wal_dir.clone().unwrap_or_else(|| path.join("wal"));
-            std::fs::create_dir_all(&wal_dir)
-                .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
-            let lock = WalManager::acquire_lock(&wal_dir)?;
+            let Some(path) = base_path.as_ref() else {
+                unreachable!("wal_requested implies base_path")
+            };
+            let wal_dir = match opts.wal_dir.clone() {
+                | Some(d) => d,
+                | None => path.join("wal"),
+            };
+            match create_dir_all(&wal_dir).map_err(|e| CesiumError::FsError(FsError::IoError(e))) {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
+            let lock = match WalManager::acquire_lock(&wal_dir) {
+                | Ok(v) => v,
+                | Err(e) => return Err(e),
+            };
             let high = WalManager::read_high_water(&wal_dir);
-            let (files, stats) =
-                wal_recover(&*std::sync::Arc::new(crate::wal::RealWalIo), &wal_dir, high)?;
+            let (files, stats) = match wal_recover(&*Arc::new(RealWalIo), &wal_dir, high) {
+                | Ok(v) => v,
+                | Err(e) => return Err(e),
+            };
 
             // rebuild memtables: recovered generations keep their file's id
             // and run with an enlarged soft cap — replayed bytes equal what
@@ -420,11 +495,11 @@ impl DbStorageState {
                 for batch in &file.batches {
                     for op in batch {
                         let (key, val) = match op {
-                            | crate::wal::format::WalOp::Put { ns, ts, key, value } => (
+                            | WalOp::Put { ns, ts, key, value } => (
                                 KeyBytes::new(*ns, key.clone(), *ts),
                                 ValueBytes::new(*ns, value.clone()),
                             ),
-                            | crate::wal::format::WalOp::Delete { ns, ts, key } => (
+                            | WalOp::Delete { ns, ts, key } => (
                                 KeyBytes::new(*ns, key.clone(), *ts),
                                 ValueBytes::new_tombstone(*ns),
                             ),
@@ -437,7 +512,7 @@ impl DbStorageState {
                             match mt.put_batch(remaining) {
                                 | Ok(w) if w == remaining.len() => break,
                                 | Ok(w) => remaining = &remaining[w..],
-                                | Err(crate::infra::errs::MemtableError::MemtableIsFrozen) => {
+                                | Err(MemtableError::MemtableIsFrozen) => {
                                     // cannot happen pre-freeze; defensive
                                     break;
                                 },
@@ -469,17 +544,21 @@ impl DbStorageState {
             );
 
             let live_id = stats.live_memtable_id;
-            let live = live.unwrap_or_else(|| {
-                if live_id == 0 {
-                    // fresh database: normal cap
-                    Arc::new(Memtable::new(0, opts.memtable_size))
-                } else {
-                    // empty WAL dir with a nonzero HIGHWATER: live id = high
-                    Arc::new(Memtable::new(live_id, opts.memtable_size))
-                }
-            });
+            let live = match live {
+                | Some(mt) => mt,
+                | None => {
+                    if live_id == 0 {
+                        // fresh database: normal cap
+                        Arc::new(Memtable::new(0, opts.memtable_size))
+                    } else {
+                        // empty WAL dir with a nonzero HIGHWATER: live id =
+                        // high
+                        Arc::new(Memtable::new(live_id, opts.memtable_size))
+                    }
+                },
+            };
 
-            let manager = WalManager::open(
+            let manager = match WalManager::open(
                 wal_dir,
                 WalOptions {
                     sync_mode: opts.wal_sync_mode,
@@ -490,7 +569,10 @@ impl DbStorageState {
                 lock,
                 live_id,
                 stats.resume_active,
-            )?;
+            ) {
+                | Ok(v) => v,
+                | Err(e) => return Err(e),
+            };
             (Some(Arc::new(manager)), live)
         } else {
             (None, Arc::new(Memtable::new(0, opts.memtable_size)))
@@ -512,8 +594,8 @@ impl DbStorageState {
             let wal_clone = wal.clone();
             let seal_lock_clone = Arc::clone(&seal_lock);
 
-            Some(thread::spawn(move || {
-                crate::infra::utils::become_background_thread();
+            Some(spawn(move || {
+                become_background_thread();
                 let env = FlushEnv {
                     frozen: frozen_clone,
                     version_manager: version_mgr_clone,
@@ -573,7 +655,7 @@ impl DbStorageState {
         while !shutdown.load(Ordering::Relaxed) {
             let frozen_count = env.frozen.read().len();
             if frozen_count == 0 {
-                thread::sleep(Duration::from_millis(10));
+                sleep(Duration::from_millis(10));
                 continue;
             }
             // Drain everything sealable this iteration, under the seal
@@ -611,7 +693,7 @@ impl DbStorageState {
                             memtable_id = memtable_to_seal.id(),
                             "seal failed transiently; retrying"
                         );
-                        thread::sleep(Duration::from_millis(20));
+                        sleep(Duration::from_millis(20));
                         break;
                     },
                 }
@@ -643,10 +725,7 @@ impl DbStorageState {
     ///
     /// Returns the value if found, respecting tombstones.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    pub fn get_from_frozen(
-        &self,
-        key: &crate::encoding::keypair::KeyBytes,
-    ) -> Option<crate::encoding::keypair::ValueBytes> {
+    pub fn get_from_frozen(&self, key: &KeyBytes) -> Option<ValueBytes> {
         let frozen = self.frozen_memtables.read();
 
         // Search from newest (end) to oldest (front)
@@ -714,7 +793,7 @@ impl DbStorageState {
     }
 
     /// Returns version statistics (L0 segments, total size, etc.)
-    pub fn version_stats(&self) -> crate::metadata::version::VersionStats {
+    pub fn version_stats(&self) -> VersionStats {
         self.version_manager.stats()
     }
 
@@ -728,7 +807,7 @@ impl DbStorageState {
     ///    (§16). WAL on: NO seal — the WAL replays every acked write at next
     ///    open; sealing would only create a second recovery copy.
     /// 5. Drops the compaction manager, syncs the manifest (poison-inert).
-    pub fn shutdown(&mut self) -> Result<(), crate::infra::errs::CesiumError> {
+    pub fn shutdown(&mut self) -> Result<(), CesiumError> {
         // R11-4: the closed flag goes up FIRST so parked writers unblock
         // with an error instead of polling forever while the joins run.
         self.closed.store(true, Ordering::Release);
@@ -761,25 +840,29 @@ impl DbStorageState {
         // sweeper nor the WAL committer — both are down.
         let wal_on = self.wal.is_some();
         if !wal_on {
-            let result = self.seal_all_frozen();
-            if let Err(e) = result {
-                tracing::error!(error = ?e, "shutdown seal failed (WAL off)");
-                return Err(e);
+            match self.seal_all_frozen() {
+                | Ok(()) => {},
+                | Err(e) => {
+                    error!(error = ?e, "shutdown seal failed (WAL off)");
+                    return Err(e);
+                },
             }
         }
 
         // 6. Sync manifest to ensure all edits are persisted. Poison-inert
         // (§15.3): a poisoned writer syncs nothing and fails fast.
-        if let Some(ref manifest) = self.manifest &&
-            let Err(e) = manifest.lock().sync()
-        {
-            tracing::error!(error = ?e, "Failed to sync manifest during shutdown");
-            return Err(CesiumError::ManifestError(e));
+        if let Some(ref manifest) = self.manifest {
+            match manifest.lock().sync() {
+                | Ok(()) => {},
+                | Err(e) => {
+                    error!(error = ?e, "Failed to sync manifest during shutdown");
+                    return Err(CesiumError::ManifestError(e));
+                },
+            }
         }
         if self.flush_fatal.load(Ordering::Acquire) {
-            return Err(CesiumError::ManifestError(
-                crate::infra::errs::ManifestError::Poisoned,
-            ));
+            error!("shutdown found a poisoned manifest; flusher stopped sealing");
+            return Err(CesiumError::ManifestError(ManifestError::Poisoned));
         }
 
         Ok(())
@@ -787,18 +870,24 @@ impl DbStorageState {
 
     /// Syncs all data to disk by freezing the current memtable and sealing
     /// all frozen memtables through the one flush lifecycle (§16).
-    pub fn sync(&mut self) -> Result<(), crate::infra::errs::CesiumError> {
+    pub fn sync(&mut self) -> Result<(), CesiumError> {
         // Freeze current memtable to ensure all in-memory data gets flushed
         self.new_memtable();
 
-        self.seal_all_frozen()?;
+        match self.seal_all_frozen() {
+            | Ok(()) => {},
+            | Err(e) => return Err(e),
+        }
 
         // Sync manifest to ensure all version edits are persisted
-        if let Some(ref manifest) = self.manifest &&
-            let Err(e) = manifest.lock().sync()
-        {
-            tracing::error!(error = ?e, "Failed to sync manifest during sync()");
-            return Err(CesiumError::ManifestError(e));
+        if let Some(ref manifest) = self.manifest {
+            match manifest.lock().sync() {
+                | Ok(()) => {},
+                | Err(e) => {
+                    error!(error = ?e, "Failed to sync manifest during sync()");
+                    return Err(CesiumError::ManifestError(e));
+                },
+            }
         }
 
         Ok(())
@@ -806,7 +895,7 @@ impl DbStorageState {
 
     /// Seals every frozen memtable through [`seal_memtable`] (the shutdown
     /// and sync() path). A poisoned manifest terminates with a fatal error.
-    fn seal_all_frozen(&mut self) -> Result<(), crate::infra::errs::CesiumError> {
+    fn seal_all_frozen(&mut self) -> Result<(), CesiumError> {
         let base_path = match &self.base_path {
             | Some(p) => p.clone(),
             | None => return Ok(()),
@@ -829,9 +918,8 @@ impl DbStorageState {
         let _seal_guard = env.seal_lock.lock();
         loop {
             if env.fatal.load(Ordering::Acquire) {
-                return Err(CesiumError::ManifestError(
-                    crate::infra::errs::ManifestError::Poisoned,
-                ));
+                error!("seal drain aborted: the manifest writer is poisoned");
+                return Err(CesiumError::ManifestError(ManifestError::Poisoned));
             }
             let memtable = {
                 let frozen = env.frozen.read();
@@ -844,12 +932,20 @@ impl DbStorageState {
                 | Ok(()) => {},
                 | Err(SealError::Fatal(e)) => {
                     env.fatal.store(true, Ordering::Release);
+                    error!(
+                        error = ?e,
+                        "seal failed fatally; flusher marked fatal and the manifest error surfaces"
+                    );
                     return Err(CesiumError::ManifestError(e));
                 },
                 | Err(SealError::Transient(e)) => {
-                    return Err(CesiumError::FsError(FsError::IoError(
-                        std::io::Error::other(format!("seal failed: {e}")),
-                    )));
+                    error!(
+                        error = ?e,
+                        "seal failed transiently on the sync/shutdown path; surfacing as an io error"
+                    );
+                    return Err(CesiumError::FsError(FsError::IoError(Error::other(
+                        format!("seal failed: {e}"),
+                    ))));
                 },
             }
         }
@@ -876,9 +972,9 @@ struct FlushEnv {
 
 enum SealError {
     /// poisoned manifest (or anything unrecoverable): stop sealing
-    Fatal(crate::infra::errs::ManifestError),
+    Fatal(ManifestError),
     /// retryable (device hiccup): the memtable stays queued
-    Transient(crate::infra::errs::SegmentError),
+    Transient(SegmentError),
 }
 
 /// The seal (§16, A5): the ONE flush lifecycle, run for a background flush,
@@ -924,35 +1020,36 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
                 // R10-6: partially written device bytes book before the
                 // self-delete (the on-disk pair is incomplete, but the IO
                 // happened).
-                crate::infra::stats::record_shadow(
-                    crate::infra::stats::ShadowProducer::Flush,
-                    segment_path
-                        .join(segment_id.to_string())
-                        .metadata()
-                        .map(|m| m.len())
-                        .unwrap_or(0),
+                let partial_bytes = match segment_path.join(segment_id.to_string()).metadata() {
+                    | Ok(m) => m.len(),
+                    | Err(_) => 0,
+                };
+                record_shadow(ShadowProducer::Flush, partial_bytes);
+                let _ = remove_dir_all(&segment_path);
+                error!(
+                    segment_id,
+                    error = ?e,
+                    "flush failed while creating the segment pair; self-deleting the partial dir"
                 );
-                let _ = std::fs::remove_dir_all(&segment_path);
                 return Err(SealError::Transient(e));
             },
         };
 
     // 3. tree fsync — the seal owns it; only when a WAL exists and attests
-    if let Some(ref wal) = env.wal {
-        if wal.flush_attest_required() {
-            if let Err(e) = crate::wal::fsync_segment_tree(&segment_path, wal.io()) {
-                // rollback (R5-8): the pair is a shadow — book its bytes
-                // (R10-6: this path booked nothing) and self-delete.
-                crate::infra::stats::record_shadow(
-                    crate::infra::stats::ShadowProducer::Flush,
-                    segment.size_in_bytes(),
-                );
-                let _ = std::fs::remove_dir_all(&segment_path);
-                return Err(SealError::Transient(
-                    crate::infra::errs::SegmentError::IoError(e),
-                ));
-            }
-        }
+    if let Some(ref wal) = env.wal &&
+        wal.flush_attest_required() &&
+        let Err(e) = fsync_segment_tree(&segment_path, wal.io())
+    {
+        // rollback (R5-8): the pair is a shadow — book its bytes
+        // (R10-6: this path booked nothing) and self-delete.
+        record_shadow(ShadowProducer::Flush, segment.size_in_bytes());
+        let _ = remove_dir_all(&segment_path);
+        error!(
+            segment_id,
+            error = ?e,
+            "segment-tree fsync failed; rolling back the created pair"
+        );
+        return Err(SealError::Transient(SegmentError::IoError(e)));
     }
 
     // 4. manifest add via commit_burst (one sync under one lock)
@@ -963,26 +1060,18 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
             key_range: (min_key, max_key),
             size: segment.size_in_bytes(),
         };
-        if let Err(e) = manifest_writer
-            .lock()
-            .commit_burst(std::slice::from_ref(&edit))
-        {
+        if let Err(e) = manifest_writer.lock().commit_burst(from_ref(&edit)) {
             // rollback (R5-8): self-delete the created pair and book its
             // bytes to shadow under the flush tag (R6-4c); the retry
             // re-runs the seal at a new id ONLY while the writer is
             // unpoisoned — a poisoned writer is the fatal path.
-            crate::infra::stats::record_shadow(
-                crate::infra::stats::ShadowProducer::Flush,
-                segment.size_in_bytes(),
-            );
-            let _ = std::fs::remove_dir_all(&segment_path);
+            record_shadow(ShadowProducer::Flush, segment.size_in_bytes());
+            let _ = remove_dir_all(&segment_path);
             return match e {
-                | crate::infra::errs::ManifestError::Poisoned => Err(SealError::Fatal(e)),
-                | other => Err(SealError::Transient(
-                    crate::infra::errs::SegmentError::IoError(std::io::Error::other(
-                        other.to_string(),
-                    )),
-                )),
+                | ManifestError::Poisoned => Err(SealError::Fatal(e)),
+                | other => Err(SealError::Transient(SegmentError::IoError(Error::other(
+                    other.to_string(),
+                )))),
             };
         }
     }
@@ -1000,7 +1089,7 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
     // failure points (rolled-back seals booked, and re-booked on retry).
     // The durability decision (burst + version) is done; registration is
     // bookkeeping.
-    crate::infra::stats::record_flush(segment.size_in_bytes());
+    record_flush(segment.size_in_bytes());
 
     // 7. register → cleanup-eligible
     if let Some(ref reg) = env.registry {
@@ -1052,6 +1141,215 @@ impl Drop for DbStorageState {
             let _ = handle.join();
         }
     }
+}
+/// Quarantine grace window (A9/D5): quarantined dirs are deleted at a later
+/// CLEAN open only after this many hours in quarantine. Deletion under a
+/// degraded replay destroys recovery material, so a persistently-degraded
+/// deployment grows quarantine by construction — the cost is bounded,
+/// visible disk growth surfaced in `orphan_dirs`/`orphan_bytes`.
+const ORPHAN_GRACE_HOURS: u64 = 48;
+
+/// Every surviving segment dir: `segments/*` and `L*/segments/*`.
+fn segment_dirs(base_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = read_dir(base_path.join("segments")) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                out.push(e.path());
+            }
+        }
+    }
+    for level in 1..=7u8 {
+        let dir = base_path.join(format!("L{level}")).join("segments");
+        if let Ok(entries) = read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Block-truth size of a directory tree: Σ `st_blocks * 512` over its files
+/// (R6-14: quarantined dirs are not open Segments — `size_in_bytes` is
+/// unavailable, and `st_size` lies on sparse preallocations).
+fn dir_block_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_block_bytes(&p);
+            } else if let Ok(m) = metadata(&p) {
+                total += m.blocks() * 512;
+            }
+        }
+    }
+    total
+}
+
+/// The open-time orphan sweep (A9/D5, supersedes the WAL-gated M2c sweep):
+///
+/// 1. AGE: at a CLEAN open, quarantined dirs whose hour prefix is older than
+///    [`ORPHAN_GRACE_HOURS`] are deleted (recovery material is only destroyed
+///    by a healthy open). Aged entries must parse `<unix_hours>-<id>` (R7-11);
+///    non-parsing entries are left alone and counted.
+/// 2. CENSUS: every quarantined dir counts into `orphan_dirs`/`orphan_bytes`
+///    (block truth) — the operator alarm is the orphan_bytes slope.
+/// 3. QUARANTINE: under ANY replay quality, every unreferenced segment dir
+///    renames into `orphans/<unix_hours>-<id>.<n>` — the name is
+///    collision-uniquified (R5-6), and a rename failure is a HARD open error:
+///    warn-and-continue is exactly how a collidable stale dir survives in
+///    place.
+///
+/// Returns the swept ids (for segment-id init) and the census.
+fn orphan_sweep(
+    base_path: &Path,
+    version_manager: &VersionManager,
+    replay_clean: bool,
+) -> Result<SweepResult, CesiumError> {
+    let orphans_dir = base_path.join("orphans");
+    match create_dir_all(&orphans_dir).map_err(|e| CesiumError::FsError(FsError::IoError(e))) {
+        | Ok(()) => {},
+        | Err(e) => return Err(e),
+    }
+
+    let now_hours = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        | Ok(d) => d.as_secs() / 3600,
+        | Err(_) => 0,
+    };
+    let min_parseable = |name: &str| -> Option<(u64, u64)> {
+        // `<unix_hours>-<id>` or `<unix_hours>-<id>.<n>` (old plain `<id>`
+        // entries are tolerated with hour = now, never aged)
+        let (h, rest) = match name.split_once('-') {
+            | Some(v) => v,
+            | None => return None,
+        };
+        let hours = match h.parse::<u64>() {
+            | Ok(v) => v,
+            | Err(_) => return None,
+        };
+        let id_head = match rest.split('.').next() {
+            | Some(v) => v,
+            | None => return None,
+        };
+        let id = match id_head.parse::<u64>() {
+            | Ok(v) => v,
+            | Err(_) => return None,
+        };
+        Some((hours, id))
+    };
+
+    // 1. aging deletion — only a healthy open may destroy recovery material
+    let mut deleted = 0usize;
+    let mut orphan_ids: Vec<u64> = Vec::new();
+    let mut orphan_dirs_count = 0u64;
+    let mut orphan_bytes = 0u64;
+    if let Ok(entries) = read_dir(&orphans_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let (hours, id) = match min_parseable(&name) {
+                | Some(v) => v,
+                | None => {
+                    orphan_dirs_count += 1;
+                    orphan_bytes += dir_block_bytes(&path);
+                    continue;
+                },
+            };
+            if replay_clean && now_hours.saturating_sub(hours) > ORPHAN_GRACE_HOURS {
+                match remove_dir_all(&path) {
+                    | Ok(()) => {
+                        deleted += 1;
+                        continue;
+                    },
+                    | Err(err) => {
+                        tracing::warn!(dir = %path.display(), error = ?err, "orphan aging deletion failed; keeping entry");
+                    },
+                }
+            }
+            orphan_ids.push(id);
+            orphan_dirs_count += 1;
+            orphan_bytes += dir_block_bytes(&path);
+        }
+    }
+
+    // 2. census + persist (record_orphans sets both counters atomically)
+    record_orphans(orphan_dirs_count, orphan_bytes);
+    if deleted > 0 {
+        tracing::info!(deleted, "orphan aging deletion complete (clean replay)");
+    }
+
+    // 3. quarantine every unreferenced segment dir
+    let version = version_manager.current();
+    let mut referenced: HashSet<u64> = HashSet::new();
+    for range in &version.key_ranges {
+        referenced.insert(range.segment_id);
+    }
+
+    let mut swept = 0usize;
+    let mut surviving_max: u64 = 0;
+    for dir in segment_dirs(base_path) {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(id) = name.parse::<u64>() else {
+            continue;
+        };
+        surviving_max = surviving_max.max(id);
+        if referenced.contains(&id) {
+            continue;
+        }
+        // collision-uniquified destination (R5-6): never silently skip
+        let mut dest = orphans_dir.join(format!("{now_hours}-{id}"));
+        let mut n = 0u32;
+        while dest.exists() {
+            n += 1;
+            dest = orphans_dir.join(format!("{now_hours}-{id}.{n}"));
+        }
+        match rename(&dir, &dest).map_err(|e| {
+            CesiumError::InitializationError(format!(
+                "orphan sweep: failed to quarantine {} (open refused — \
+                 a collidable stale dir must never survive in place): {e}",
+                dir.display()
+            ))
+        }) {
+            | Ok(()) => {},
+            | Err(e) => return Err(e),
+        }
+        swept += 1;
+        orphan_ids.push(id);
+        orphan_dirs_count += 1;
+        orphan_bytes += dir_block_bytes(&dest);
+    }
+    record_orphans(orphan_dirs_count, orphan_bytes);
+    if swept > 0 {
+        let _ = File::open(&orphans_dir).and_then(|f| f.sync_all());
+        tracing::info!(swept, clean = replay_clean, "orphan sweep complete");
+    }
+
+    Ok(SweepResult {
+        swept,
+        deleted,
+        orphan_ids,
+        surviving_max,
+    })
+}
+
+struct SweepResult {
+    #[allow(dead_code)]
+    swept: usize,
+    #[allow(dead_code)]
+    deleted: usize,
+    /// ids parsed from quarantined names — id-init takes the max (R7-11)
+    orphan_ids: Vec<u64>,
+    #[allow(dead_code)]
+    surviving_max: u64,
 }
 
 #[cfg(test)]
@@ -1202,196 +1500,4 @@ mod tests {
             prev_id = current_id;
         }
     }
-}
-
-/// Quarantine grace window (A9/D5): quarantined dirs are deleted at a later
-/// CLEAN open only after this many hours in quarantine. Deletion under a
-/// degraded replay destroys recovery material, so a persistently-degraded
-/// deployment grows quarantine by construction — the cost is bounded,
-/// visible disk growth surfaced in `orphan_dirs`/`orphan_bytes`.
-const ORPHAN_GRACE_HOURS: u64 = 48;
-
-/// Every surviving segment dir: `segments/*` and `L*/segments/*`.
-fn segment_dirs(base_path: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(base_path.join("segments")) {
-        for e in entries.flatten() {
-            if e.path().is_dir() {
-                out.push(e.path());
-            }
-        }
-    }
-    for level in 1..=7u8 {
-        let dir = base_path.join(format!("L{level}")).join("segments");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if e.path().is_dir() {
-                    out.push(e.path());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Block-truth size of a directory tree: Σ `st_blocks * 512` over its files
-/// (R6-14: quarantined dirs are not open Segments — `size_in_bytes` is
-/// unavailable, and `st_size` lies on sparse preallocations).
-fn dir_block_bytes(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                total += dir_block_bytes(&p);
-            } else if let Ok(m) = std::fs::metadata(&p) {
-                total += m.blocks() * 512;
-            }
-        }
-    }
-    total
-}
-
-/// The open-time orphan sweep (A9/D5, supersedes the WAL-gated M2c sweep):
-///
-/// 1. AGE: at a CLEAN open, quarantined dirs whose hour prefix is older than
-///    [`ORPHAN_GRACE_HOURS`] are deleted (recovery material is only destroyed
-///    by a healthy open). Aged entries must parse `<unix_hours>-<id>` (R7-11);
-///    non-parsing entries are left alone and counted.
-/// 2. CENSUS: every quarantined dir counts into `orphan_dirs`/`orphan_bytes`
-///    (block truth) — the operator alarm is the orphan_bytes slope.
-/// 3. QUARANTINE: under ANY replay quality, every unreferenced segment dir
-///    renames into `orphans/<unix_hours>-<id>.<n>` — the name is
-///    collision-uniquified (R5-6), and a rename failure is a HARD open error:
-///    warn-and-continue is exactly how a collidable stale dir survives in
-///    place.
-///
-/// Returns the swept ids (for segment-id init) and the census.
-fn orphan_sweep(
-    base_path: &Path,
-    version_manager: &VersionManager,
-    replay_clean: bool,
-) -> Result<SweepResult, CesiumError> {
-    let orphans_dir = base_path.join("orphans");
-    std::fs::create_dir_all(&orphans_dir).map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
-
-    let now_hours = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 3600)
-        .unwrap_or(0);
-    let min_parseable = |name: &str| -> Option<(u64, u64)> {
-        // `<unix_hours>-<id>` or `<unix_hours>-<id>.<n>` (old plain `<id>`
-        // entries are tolerated with hour = now, never aged)
-        let (h, rest) = name.split_once('-')?;
-        let hours = h.parse::<u64>().ok()?;
-        let id = rest.split('.').next()?.parse::<u64>().ok()?;
-        Some((hours, id))
-    };
-
-    // 1. aging deletion — only a healthy open may destroy recovery material
-    let mut deleted = 0usize;
-    let mut orphan_ids: Vec<u64> = Vec::new();
-    let mut orphan_dirs_count = 0u64;
-    let mut orphan_bytes = 0u64;
-    if let Ok(entries) = std::fs::read_dir(&orphans_dir) {
-        for e in entries.flatten() {
-            let path = e.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            let (hours, id) = match min_parseable(&name) {
-                | Some(v) => v,
-                | None => {
-                    orphan_dirs_count += 1;
-                    orphan_bytes += dir_block_bytes(&path);
-                    continue;
-                },
-            };
-            if replay_clean && now_hours.saturating_sub(hours) > ORPHAN_GRACE_HOURS {
-                match std::fs::remove_dir_all(&path) {
-                    | Ok(()) => {
-                        deleted += 1;
-                        continue;
-                    },
-                    | Err(err) => {
-                        tracing::warn!(dir = %path.display(), error = ?err, "orphan aging deletion failed; keeping entry");
-                    },
-                }
-            }
-            orphan_ids.push(id);
-            orphan_dirs_count += 1;
-            orphan_bytes += dir_block_bytes(&path);
-        }
-    }
-
-    // 2. census + persist (record_orphans sets both counters atomically)
-    crate::infra::stats::record_orphans(orphan_dirs_count, orphan_bytes);
-    if deleted > 0 {
-        tracing::info!(deleted, "orphan aging deletion complete (clean replay)");
-    }
-
-    // 3. quarantine every unreferenced segment dir
-    let version = version_manager.current();
-    let mut referenced: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for range in &version.key_ranges {
-        referenced.insert(range.segment_id);
-    }
-
-    let mut swept = 0usize;
-    let mut surviving_max: u64 = 0;
-    for dir in segment_dirs(base_path) {
-        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(id) = name.parse::<u64>() else {
-            continue;
-        };
-        surviving_max = surviving_max.max(id);
-        if referenced.contains(&id) {
-            continue;
-        }
-        // collision-uniquified destination (R5-6): never silently skip
-        let mut dest = orphans_dir.join(format!("{now_hours}-{id}"));
-        let mut n = 0u32;
-        while dest.exists() {
-            n += 1;
-            dest = orphans_dir.join(format!("{now_hours}-{id}.{n}"));
-        }
-        std::fs::rename(&dir, &dest).map_err(|e| {
-            CesiumError::InitializationError(format!(
-                "orphan sweep: failed to quarantine {} (open refused — \
-                 a collidable stale dir must never survive in place): {e}",
-                dir.display()
-            ))
-        })?;
-        swept += 1;
-        orphan_ids.push(id);
-        orphan_dirs_count += 1;
-        orphan_bytes += dir_block_bytes(&dest);
-    }
-    crate::infra::stats::record_orphans(orphan_dirs_count, orphan_bytes);
-    if swept > 0 {
-        let _ = std::fs::File::open(&orphans_dir).and_then(|f| f.sync_all());
-        tracing::info!(swept, clean = replay_clean, "orphan sweep complete");
-    }
-
-    Ok(SweepResult {
-        swept,
-        deleted,
-        orphan_ids,
-        surviving_max,
-    })
-}
-
-struct SweepResult {
-    #[allow(dead_code)]
-    swept: usize,
-    #[allow(dead_code)]
-    deleted: usize,
-    /// ids parsed from quarantined names — id-init takes the max (R7-11)
-    orphan_ids: Vec<u64>,
-    #[allow(dead_code)]
-    surviving_max: u64,
 }

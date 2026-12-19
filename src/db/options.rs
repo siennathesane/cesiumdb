@@ -6,18 +6,28 @@
 //! Provides [`DbOptions`] for configuring the database, and [`Batch`]
 //! for atomic multi-operation writes.
 
-use std::sync::{
-    Arc,
-    atomic::AtomicU64,
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::AtomicU64,
+    },
+    thread::available_parallelism,
+    time::Duration,
 };
 
 use parking_lot::RwLock;
+use rayon::ThreadPoolBuilder;
+use tracing::error;
 
 use crate::{
     Db,
     DbInner,
     SchedulerConfig,
-    db::state::DbStorageBuilder,
+    db::{
+        compaction::StallMetrics,
+        state::DbStorageBuilder,
+    },
     encoding::hlc::{
         HLC,
         HybridLogicalClock,
@@ -89,7 +99,7 @@ impl DbOptions {
     /// - Persistent Segment storage
     /// - Automatic flush-to-disk
     /// - The background flusher + WAL
-    pub fn data_dir(&mut self, path: std::path::PathBuf) -> &mut Self {
+    pub fn data_dir(&mut self, path: PathBuf) -> &mut Self {
         self.engine_opts = self.engine_opts.clone().base_path(path);
         self
     }
@@ -137,7 +147,7 @@ impl DbOptions {
     }
 
     /// Overrides the WAL directory (default `<data_dir>/wal`).
-    pub fn wal_dir(&mut self, dir: std::path::PathBuf) -> &mut Self {
+    pub fn wal_dir(&mut self, dir: PathBuf) -> &mut Self {
         self.engine_opts.wal_dir = Some(dir);
         self
     }
@@ -152,7 +162,7 @@ impl DbOptions {
 
     /// Sets the background fsync interval for `Group` mode (default 100 ms).
     /// Acked writes' power-loss window is bounded by this interval.
-    pub fn wal_fsync_interval(&mut self, interval: std::time::Duration) -> &mut Self {
+    pub fn wal_fsync_interval(&mut self, interval: Duration) -> &mut Self {
         self.engine_opts.wal_fsync_interval = interval;
         self
     }
@@ -197,17 +207,19 @@ impl DbOptions {
 
         // Create warm thread pool for parallel LSM reads
         // Use half the available cores for reads to leave room for writes
-        let num_read_threads = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).max(2))
-            .unwrap_or(4);
+        let num_read_threads = match available_parallelism() {
+            | Ok(n) => (n.get() / 2).max(2),
+            | Err(_) => 4,
+        };
 
-        let read_pool = match rayon::ThreadPoolBuilder::new()
+        let read_pool = match ThreadPoolBuilder::new()
             .num_threads(num_read_threads)
             .thread_name(|i| format!("lsm-reader-{}", i))
             .build()
         {
             | Ok(pool) => pool,
             | Err(e) => {
+                error!(error = ?e, "failed to build the parallel-read thread pool");
                 return Err(CesiumError::InitializationError(format!(
                     "failed to create read thread pool: {}",
                     e
@@ -235,7 +247,7 @@ impl DbOptions {
             l0_reads: AtomicU64::new(0),
             ln_reads: AtomicU64::new(0),
             wal,
-            stalls: crate::db::compaction::StallMetrics::default(),
+            stalls: StallMetrics::default(),
         };
 
         Ok(Arc::new(Db {

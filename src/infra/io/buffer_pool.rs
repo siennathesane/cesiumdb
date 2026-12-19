@@ -3,12 +3,22 @@
 //! This module provides a thread-safe pool of reusable buffers to minimize
 //! allocations during compaction and I/O operations.
 
-use std::sync::{
-    Arc,
-    atomic::{
-        AtomicU64,
-        AtomicUsize,
-        Ordering,
+use std::{
+    fmt::{
+        Formatter,
+        Result as FmtResult,
+    },
+    mem::{
+        forget,
+        swap,
+    },
+    sync::{
+        Arc,
+        atomic::{
+            AtomicU64,
+            AtomicUsize,
+            Ordering,
+        },
     },
 };
 
@@ -76,10 +86,10 @@ impl PooledBuffer {
     pub fn freeze(mut self) -> Bytes {
         // Take the data before drop runs
         let mut data = BytesMut::new();
-        std::mem::swap(&mut data, &mut self.data);
+        swap(&mut data, &mut self.data);
 
         // Prevent the drop from returning to pool
-        std::mem::forget(self);
+        forget(self);
 
         data.freeze()
     }
@@ -106,7 +116,7 @@ impl Drop for PooledBuffer {
 
             // Take ownership of the BytesMut
             let mut buffer = BytesMut::new();
-            std::mem::swap(&mut buffer, &mut self.data);
+            swap(&mut buffer, &mut self.data);
 
             // Return to pool
             self.pool.return_buffer(buffer);
@@ -312,7 +322,7 @@ pub struct BufferPoolStats {
 }
 
 impl std::fmt::Display for BufferPoolStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         let total_gets = self.reuse_count + self.allocation_count;
         let reuse_ratio = if total_gets == 0 {
             0.0

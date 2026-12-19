@@ -6,6 +6,10 @@
 //! Provides vectorized key comparison operations that are significantly
 //! faster than byte-by-byte comparison for keys longer than 16 bytes.
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 use std::cmp::Ordering;
 
 /// SIMD capabilities available on this platform
@@ -130,9 +134,6 @@ pub fn simd_compare_keys(a: &[u8], b: &[u8]) -> Ordering {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn simd_memcmp_avx2(a: &[u8], b: &[u8]) -> Ordering {
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
     let len = a.len();
     let mut offset = 0;
 
@@ -164,9 +165,6 @@ unsafe fn simd_memcmp_avx2(a: &[u8], b: &[u8]) -> Ordering {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn simd_memcmp_sse2(a: &[u8], b: &[u8]) -> Ordering {
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
     let len = a.len();
     let mut offset = 0;
 
@@ -197,8 +195,6 @@ unsafe fn simd_memcmp_sse2(a: &[u8], b: &[u8]) -> Ordering {
 // aarch64 NEON implementation
 #[cfg(target_arch = "aarch64")]
 unsafe fn simd_memcmp_neon(a: &[u8], b: &[u8]) -> Ordering {
-    use std::arch::aarch64::*;
-
     let len = a.len();
     let mut offset = 0;
 

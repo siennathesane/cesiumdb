@@ -59,15 +59,30 @@ mod alloc_gate;
 mod tests;
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     fs::{
         File,
         OpenOptions,
+        read,
+        read_dir,
+        remove_file,
+        rename,
     },
+    hint::spin_loop,
     io::{
-        self,
+        Error,
+        ErrorKind,
+        Result as IoResult,
+        Seek,
+        SeekFrom,
         Write,
     },
+    mem::{
+        replace,
+        take,
+    },
+    os::unix::io::AsRawFd,
     path::{
         Path,
         PathBuf,
@@ -81,15 +96,33 @@ use std::{
         },
     },
     thread::{
-        self,
+        Builder,
         JoinHandle,
+        sleep,
     },
     time::{
         Duration,
         Instant,
+        SystemTime,
     },
 };
 
+use crc32c::crc32c;
+#[cfg(not(target_os = "linux"))]
+use libc::{
+    F_ALLOCATEALL,
+    F_ALLOCATECONTIG,
+    F_PEOFPOSMODE,
+    F_PREALLOCATE,
+    fcntl,
+    fstore_t,
+    off_t,
+};
+use libc::{
+    LOCK_EX,
+    LOCK_NB,
+    flock,
+};
 use parking_lot::{
     Condvar,
     Mutex,
@@ -99,15 +132,19 @@ pub use recovery::{
     RecoveryStats,
     recover,
 };
+use tracing::error;
 
 use crate::{
     encoding::keypair::{
         KeyBytes,
         ValueBytes,
     },
-    infra::errs::{
-        CesiumError,
-        WalError,
+    infra::{
+        errs::{
+            CesiumError,
+            WalError,
+        },
+        utils::become_background_thread,
     },
     wal::format::{
         FILE_HEADER_SIZE,
@@ -145,9 +182,9 @@ pub struct WalMetricsSnapshot {
 
 /// Sync modes. Frozen contract:
 /// - `Group` (default): `Ok` = bytes handed to the OS via `write()`; the
-/// power-loss window is bounded by `fsync_interval` (background fsync is a
-/// time-check on every committer loop, so the bound holds under sustained
-/// load).
+///   power-loss window is bounded by `fsync_interval` (background fsync is a
+///   time-check on every committer loop, so the bound holds under sustained
+///   load).
 /// - `PerCommit`: `Ok` = bytes `fdatasync`ed.
 /// - `Off`: `Ok` = queued for the committer; fsync at rotation/shutdown only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,31 +226,23 @@ impl Default for WalOptions {
 // (fragment headers, CRC, block padding) is written into this buffer and
 // handed to `write_all` — zero allocations per append after warmup.
 std::thread_local! {
-    static FRAME_BUF: std::cell::RefCell<Vec<u8>> =
-        std::cell::RefCell::new(Vec::with_capacity(2 * 32 * 1024));
+    static FRAME_BUF: RefCell<Vec<u8>> =
+        RefCell::new(Vec::with_capacity(2 * 32 * 1024));
 }
 
 /// The wal-writer thread's scratch (compaction-engine style): staging and
 /// written-slot vectors are reused across groups — the group cycle performs
 /// zero heap allocations in steady state. Single instance now: only the
 /// wal-writer thread leads.
+#[derive(Default)]
 struct LeaderScratch {
     staging: Vec<PendingRecord>,
     written_slots: Vec<Vec<u8>>,
 }
 
-impl Default for LeaderScratch {
-    fn default() -> Self {
-        LeaderScratch {
-            staging: Vec::new(),
-            written_slots: Vec::new(),
-        }
-    }
-}
-
 std::thread_local! {
-    static LEADER_SCRATCH: std::cell::RefCell<LeaderScratch> =
-        std::cell::RefCell::new(LeaderScratch::default());
+    static LEADER_SCRATCH: RefCell<LeaderScratch> =
+        RefCell::new(LeaderScratch::default());
 }
 
 /// How long a Group/PerCommit waiter spins on the watermark atomics before
@@ -233,18 +262,18 @@ const WAL_GROUP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// tests inject faults to drive the I/O-error branches deterministically
 ///.
 pub trait WalIo: Send + Sync {
-    fn open_rw(&self, path: &Path, create: bool) -> io::Result<File>;
-    fn open_read(&self, path: &Path) -> io::Result<File>;
-    fn remove(&self, path: &Path) -> io::Result<()>;
-    fn write_all(&self, file: &mut File, bytes: &[u8]) -> io::Result<()>;
-    fn sync_data(&self, file: &File) -> io::Result<()>;
-    fn set_len(&self, file: &File, len: u64) -> io::Result<()>;
-    fn metadata_len(&self, file: &File) -> io::Result<u64>;
-    fn fsync_dir(&self, path: &Path) -> io::Result<()>;
+    fn open_rw(&self, path: &Path, create: bool) -> IoResult<File>;
+    fn open_read(&self, path: &Path) -> IoResult<File>;
+    fn remove(&self, path: &Path) -> IoResult<()>;
+    fn write_all(&self, file: &mut File, bytes: &[u8]) -> IoResult<()>;
+    fn sync_data(&self, file: &File) -> IoResult<()>;
+    fn set_len(&self, file: &File, len: u64) -> IoResult<()>;
+    fn metadata_len(&self, file: &File) -> IoResult<u64>;
+    fn fsync_dir(&self, path: &Path) -> IoResult<()>;
     fn write_highwater(&self, wal_dir: &Path, high: u64) -> Result<(), WalError>;
-    fn read_dir_names(&self, dir: &Path) -> io::Result<Vec<String>>;
+    fn read_dir_names(&self, dir: &Path) -> IoResult<Vec<String>>;
     /// Creates (or truncates) a `.corrupt` forensics file for writing.
-    fn open_corrupt(&self, path: &Path) -> io::Result<File>;
+    fn open_corrupt(&self, path: &Path) -> IoResult<File>;
     /// Best-effort rename (quarantine); a failure is logged by the caller.
     fn rename(&self, from: &Path, to: &Path);
 }
@@ -253,7 +282,7 @@ pub trait WalIo: Send + Sync {
 pub struct RealWalIo;
 
 impl WalIo for RealWalIo {
-    fn open_rw(&self, path: &Path, create: bool) -> io::Result<File> {
+    fn open_rw(&self, path: &Path, create: bool) -> IoResult<File> {
         OpenOptions::new()
             .write(true)
             .read(true)
@@ -262,31 +291,31 @@ impl WalIo for RealWalIo {
             .open(path)
     }
 
-    fn open_read(&self, path: &Path) -> io::Result<File> {
+    fn open_read(&self, path: &Path) -> IoResult<File> {
         OpenOptions::new().read(true).open(path)
     }
 
-    fn remove(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_file(path)
+    fn remove(&self, path: &Path) -> IoResult<()> {
+        remove_file(path)
     }
 
-    fn write_all(&self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    fn write_all(&self, file: &mut File, bytes: &[u8]) -> IoResult<()> {
         write_all_sync(file, bytes)
     }
 
-    fn sync_data(&self, file: &File) -> io::Result<()> {
+    fn sync_data(&self, file: &File) -> IoResult<()> {
         File::sync_data(file)
     }
 
-    fn set_len(&self, file: &File, len: u64) -> io::Result<()> {
+    fn set_len(&self, file: &File, len: u64) -> IoResult<()> {
         file.set_len(len)
     }
 
-    fn metadata_len(&self, file: &File) -> io::Result<u64> {
+    fn metadata_len(&self, file: &File) -> IoResult<u64> {
         file.metadata().map(|m| m.len())
     }
 
-    fn fsync_dir(&self, path: &Path) -> io::Result<()> {
+    fn fsync_dir(&self, path: &Path) -> IoResult<()> {
         fsync_dir(path)
     }
 
@@ -294,17 +323,27 @@ impl WalIo for RealWalIo {
         write_highwater(wal_dir, high)
     }
 
-    fn read_dir_names(&self, dir: &Path) -> io::Result<Vec<String>> {
+    fn read_dir_names(&self, dir: &Path) -> IoResult<Vec<String>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
+        let entries = match read_dir(dir) {
+            | Ok(entries) => entries,
+            | Err(e) => return Err(e),
+        };
+        for entry in entries {
             // non-UTF-8 names are dropped by design (glob parses
             // &str only)
-            out.extend(entry?.file_name().into_string().ok());
+            let name = match entry {
+                | Ok(entry) => entry.file_name(),
+                | Err(e) => return Err(e),
+            };
+            if let Ok(name) = name.into_string() {
+                out.push(name);
+            }
         }
         Ok(out)
     }
 
-    fn open_corrupt(&self, path: &Path) -> io::Result<File> {
+    fn open_corrupt(&self, path: &Path) -> IoResult<File> {
         OpenOptions::new()
             .create(true)
             .write(true)
@@ -313,7 +352,7 @@ impl WalIo for RealWalIo {
     }
 
     fn rename(&self, from: &Path, to: &Path) {
-        let _ = std::fs::rename(from, to);
+        let _ = rename(from, to);
     }
 }
 
@@ -460,24 +499,32 @@ impl WalLock {
     /// lock ships with it).
     pub fn acquire(wal_dir: &Path) -> Result<WalLock, CesiumError> {
         let path = wal_dir.join("LOCK");
-        let file = OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .read(true)
-            .open(&path)
-            .map_err(|e| {
-                CesiumError::InitializationError(format!(
+            .open(&path);
+        let file = match opened {
+            | Ok(file) => file,
+            | Err(e) => {
+                error!(error = ?e, path = %path.display(), "cannot open WAL lock file");
+                return Err(CesiumError::InitializationError(format!(
                     "cannot open WAL lock file {}: {e}",
                     path.display()
-                ))
-            })?;
-        use std::os::unix::io::AsRawFd;
+                )));
+            },
+        };
         // SAFETY: plain flock on a valid fd; LOCK_NB makes contention a
         // clean failure rather than a hang.
-        let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let r = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if r != 0 {
-            let e = io::Error::last_os_error();
+            let e = Error::last_os_error();
+            error!(
+                path = %path.display(),
+                error = ?e,
+                "wal LOCK flock failed (held by another process?)"
+            );
             return Err(CesiumError::InitializationError(format!(
                 "another process appears to hold the WAL lock {}: {e}",
                 path.display()
@@ -493,24 +540,25 @@ pub struct WalManager {
     shared: Arc<WalShared>,
 }
 
-pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
-    let d = File::open(path)?;
+pub(crate) fn fsync_dir(path: &Path) -> IoResult<()> {
+    let opened = File::open(path);
+    let d = match opened {
+        | Ok(d) => d,
+        | Err(e) => return Err(e),
+    };
     d.sync_all()
 }
 
 /// Writes `bytes`, looping on short writes and EINTR (write
 /// completion rule).
-pub(crate) fn write_all_sync<W: Write>(file: &mut W, mut bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_sync<W: Write>(file: &mut W, mut bytes: &[u8]) -> IoResult<()> {
     while !bytes.is_empty() {
         match file.write(bytes) {
             | Ok(0) => {
-                return Err(io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "wal write returned 0",
-                ));
+                return Err(Error::new(ErrorKind::WriteZero, "wal write returned 0"));
             },
             | Ok(n) => bytes = &bytes[n..],
-            | Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+            | Err(e) if e.kind() == ErrorKind::Interrupted => {},
             | Err(e) => return Err(e),
         }
     }
@@ -521,7 +569,6 @@ pub(crate) fn write_all_sync<W: Write>(file: &mut W, mut bytes: &[u8]) -> io::Re
 /// fallocate on Linux; failure is non-fatal (appends still work; ENOSPC then
 /// surfaces on write).
 fn preallocate(file: &File, target: u64) {
-    use std::os::unix::io::AsRawFd;
     #[cfg(target_os = "linux")]
     {
         unsafe {
@@ -530,25 +577,26 @@ fn preallocate(file: &File, target: u64) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut store = libc::fstore_t {
-            fst_flags: libc::F_ALLOCATECONTIG,
-            fst_posmode: libc::F_PEOFPOSMODE,
+        let mut store = fstore_t {
+            fst_flags: F_ALLOCATECONTIG,
+            fst_posmode: F_PEOFPOSMODE,
             fst_offset: 0,
-            fst_length: target as libc::off_t,
+            fst_length: target as off_t,
             fst_bytesalloc: 0,
         };
         // SAFETY: fcntl with a valid fstore_t pointer.
-        let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+        let r = unsafe { fcntl(file.as_raw_fd(), F_PREALLOCATE, &mut store) };
         if r != 0 {
-            let mut store = libc::fstore_t {
-                fst_flags: libc::F_ALLOCATEALL,
-                fst_posmode: libc::F_PEOFPOSMODE,
+            let mut store = fstore_t {
+                fst_flags: F_ALLOCATEALL,
+                fst_posmode: F_PEOFPOSMODE,
                 fst_offset: 0,
-                fst_length: target as libc::off_t,
+                fst_length: target as off_t,
                 fst_bytesalloc: 0,
             };
+            // SAFETY: fcntl with a valid fstore_t pointer.
             unsafe {
-                let _ = libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store);
+                let _ = fcntl(file.as_raw_fd(), F_PREALLOCATE, &mut store);
             }
         }
         let _ = file.set_len(target);
@@ -562,19 +610,32 @@ const HIGHWATER_SIZE: usize = 20;
 ///.
 pub(super) fn write_highwater(wal_dir: &Path, high: u64) -> Result<(), WalError> {
     let path = wal_dir.join("HIGHWATER");
-    let mut file = OpenOptions::new()
+    let opened = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&path)?;
+        .open(&path);
+    let mut file = match opened {
+        | Ok(file) => file,
+        | Err(e) => return Err(From::from(e)),
+    };
     let mut buf = [0u8; HIGHWATER_SIZE];
     buf[0..8].copy_from_slice(HIGHWATER_MAGIC);
     buf[8..16].copy_from_slice(&high.to_le_bytes());
-    let crc = crc32c::crc32c(&buf[8..16]);
+    let crc = crc32c(&buf[8..16]);
     buf[16..20].copy_from_slice(&crc.to_le_bytes());
-    write_all_sync(&mut file, &buf)?;
-    file.sync_data()?;
-    fsync_dir(wal_dir)?;
+    match write_all_sync(&mut file, &buf) {
+        | Ok(()) => {},
+        | Err(e) => return Err(From::from(e)),
+    }
+    match file.sync_data() {
+        | Ok(()) => {},
+        | Err(e) => return Err(From::from(e)),
+    }
+    match fsync_dir(wal_dir) {
+        | Ok(()) => {},
+        | Err(e) => return Err(From::from(e)),
+    }
     Ok(())
 }
 
@@ -584,15 +645,21 @@ pub(super) fn write_highwater(wal_dir: &Path, high: u64) -> Result<(), WalError>
 /// GC-eligible). 0 for a missing, short, or CRC-invalid file — replay is
 /// always safe, only slower.
 pub fn read_highwater(wal_dir: &Path) -> u64 {
-    let Ok(data) = std::fs::read(wal_dir.join("HIGHWATER")) else {
+    let Ok(data) = read(wal_dir.join("HIGHWATER")) else {
         return 0;
     };
     if data.len() < HIGHWATER_SIZE || &data[0..8] != HIGHWATER_MAGIC {
         return 0;
     }
-    let high = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
-    let crc = u32::from_le_bytes(data[16..20].try_into().expect("4 bytes"));
-    if crc32c::crc32c(&data[8..16]) != crc {
+    let high = u64::from_le_bytes(match data[8..16].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    });
+    let crc = u32::from_le_bytes(match data[16..20].try_into() {
+        | Ok(b) => b,
+        | Err(_) => unreachable!("slice length statically guaranteed"),
+    });
+    if crc32c(&data[8..16]) != crc {
         return 0;
     }
     high
@@ -600,10 +667,10 @@ pub fn read_highwater(wal_dir: &Path) -> u64 {
 
 /// Cheap wall-clock stamp for file headers (forensics only, never ordering).
 fn hlc_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        | Ok(d) => d.as_nanos() as u64,
+        | Err(_) => 0,
+    }
 }
 
 impl WalManager {
@@ -644,7 +711,7 @@ impl WalManager {
             lock,
             active_memtable_id,
             resume,
-            std::sync::Arc::new(RealWalIo),
+            Arc::new(RealWalIo),
         )
     }
 
@@ -655,27 +722,28 @@ impl WalManager {
         lock: WalLock,
         active_memtable_id: u64,
         resume: Option<(PathBuf, u64, usize)>,
-        io: std::sync::Arc<dyn WalIo>,
+        io: Arc<dyn WalIo>,
     ) -> Result<WalManager, CesiumError> {
         // reopen the recovered active file (already truncated to valid_end)
         let resume_active = resume.map(|(path, _valid_end, part)| {
-            let mut file = io
-                .open_rw(&path, false)
-                .map_err(|e| CesiumError::WalError(WalError::Io(e)))?;
+            let opened = io.open_rw(&path, false);
+            let mut file = match opened {
+                | Ok(file) => file,
+                | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+            };
             // recovery already truncated the file to its last-good offset;
             // logical length is the file's (real) length
-            let logical_len = io
-                .metadata_len(&file)
-                .map_err(|e| CesiumError::WalError(WalError::Io(e)))?;
+            let measured = io.metadata_len(&file);
+            let logical_len = match measured {
+                | Ok(len) => len,
+                | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
+            };
             // writes continue at the logical end, not at offset 0 (which
             // would overwrite the header)
-            {
-                use std::io::{
-                    Seek,
-                    SeekFrom,
-                };
-                file.seek(SeekFrom::Start(logical_len))
-                    .map_err(|e| CesiumError::WalError(WalError::Io(e)))?;
+            let seeked = file.seek(SeekFrom::Start(logical_len));
+            match seeked {
+                | Ok(_) => {},
+                | Err(e) => return Err(CesiumError::WalError(WalError::Io(e))),
             }
             Ok::<ActiveFile, CesiumError>(ActiveFile {
                 memtable_id: active_memtable_id,
@@ -685,7 +753,8 @@ impl WalManager {
             })
         });
         let resume_active = match resume_active {
-            | Some(r) => Some(r?),
+            | Some(Ok(active)) => Some(active),
+            | Some(Err(e)) => return Err(e),
             | None => None,
         };
 
@@ -724,12 +793,18 @@ impl WalManager {
         // never touch a file syscall. Joined by shutdown_and_join. The
         // recovered active generation (if any) seeds the writer's state.
         let shared_for_thread = Arc::clone(&shared);
-        let handle = thread::Builder::new()
+        let spawned = Builder::new()
             .name("wal-writer".into())
-            .spawn(move || Self::writer_loop(shared_for_thread, resume_active, active_memtable_id))
-            .map_err(|e| {
-                CesiumError::InitializationError(format!("cannot spawn wal writer: {e}"))
-            })?;
+            .spawn(move || Self::writer_loop(shared_for_thread, resume_active, active_memtable_id));
+        let handle = match spawned {
+            | Ok(handle) => handle,
+            | Err(e) => {
+                error!(error = ?e, "cannot spawn wal writer thread");
+                return Err(CesiumError::InitializationError(format!(
+                    "cannot spawn wal writer: {e}"
+                )));
+            },
+        };
 
         *shared.writer.lock() = Some(handle);
 
@@ -753,9 +828,11 @@ impl WalManager {
         fill: impl FnOnce(&mut Vec<u8>),
     ) -> Result<(), CesiumError> {
         if self.shared.failed.load(Ordering::Acquire) {
+            error!("wal append rejected: sticky failure from a previous group error");
             return Err(CesiumError::WalError(WalError::StickyFailure));
         }
         if self.shared.shutdown.load(Ordering::Acquire) {
+            error!("wal append rejected: shutdown in progress");
             return Err(CesiumError::WalError(WalError::ShuttingDown));
         }
         self.shared.metrics.appends.fetch_add(1, Ordering::Relaxed);
@@ -781,7 +858,7 @@ impl WalManager {
                 let zone = (cap - soft) as f64;
                 let fill = ((pending - soft) as f64 / zone).clamp(0.0, 1.0);
                 let pace_us = 50u64 << ((fill * 5.0) as u32).min(5);
-                thread::sleep(Duration::from_micros(pace_us));
+                sleep(Duration::from_micros(pace_us));
             }
         }
 
@@ -792,9 +869,11 @@ impl WalManager {
             // that happened while parked is observed promptly)
             while q.pending_bytes > self.shared.opts.buffer_bytes {
                 if self.shared.failed.load(Ordering::Acquire) {
+                    error!("wal append aborted while parked on backpressure: sticky failure");
                     return Err(CesiumError::WalError(WalError::StickyFailure));
                 }
                 if self.shared.shutdown.load(Ordering::Acquire) {
+                    error!("wal append aborted while parked on backpressure: shutdown");
                     return Err(CesiumError::WalError(WalError::ShuttingDown));
                 }
                 self.shared
@@ -816,12 +895,19 @@ impl WalManager {
             }
             // shutdown may have fired while parked
             if self.shared.shutdown.load(Ordering::Acquire) {
+                error!("wal append rejected: shutdown observed after backpressure wait");
                 return Err(CesiumError::WalError(WalError::ShuttingDown));
             }
 
             let lsn = q.next_lsn;
             q.next_lsn += 1;
-            let mut slot = self.shared.slot_pool.lock().pop().unwrap_or_default();
+            let mut slot = match self.shared.slot_pool.lock().pop() {
+                | Some(s) => s,
+                | None => {
+                    error!("wal slot pool empty, defaulting to a fresh buffer");
+                    Vec::new()
+                },
+            };
             fill(&mut slot);
             let len = slot.len();
             q.pending_bytes += len;
@@ -853,17 +939,22 @@ impl WalManager {
                 return Ok(());
             }
             if self.shared.failed.load(Ordering::Acquire) {
+                error!(
+                    lsn,
+                    "wal append failed: sticky failure while waiting for watermark"
+                );
                 return Err(CesiumError::WalError(WalError::StickyFailure));
             }
             if self.shared.shutdown.load(Ordering::Acquire) {
                 if self.shared.covers(lsn, mode) {
                     return Ok(());
                 }
+                error!(lsn, "wal append aborted: shutdown before watermark");
                 return Err(CesiumError::WalError(WalError::ShuttingDown));
             }
             let deadline = Instant::now() + WATERMARK_SPIN;
             while Instant::now() < deadline {
-                std::hint::spin_loop();
+                spin_loop();
                 if self.shared.covers(lsn, mode) {
                     return Ok(());
                 }
@@ -901,10 +992,10 @@ impl WalManager {
     /// by the wal-writer thread at its next cycle.
     pub fn request_rotate(&self, next_memtable_id: u64) {
         let mut q = self.shared.queue.lock();
-        q.rotate_to = Some(
-            q.rotate_to
-                .map_or(next_memtable_id, |r| r.max(next_memtable_id)),
-        );
+        q.rotate_to = Some(match q.rotate_to {
+            | Some(r) => r.max(next_memtable_id),
+            | None => next_memtable_id,
+        });
         self.shared.staged_cv.notify_one();
     }
 
@@ -913,6 +1004,7 @@ impl WalManager {
     /// Cheap (no flush, no rotation) and exact.
     pub fn sync_tail(&self) -> Result<(), CesiumError> {
         if self.shared.failed.load(Ordering::Acquire) {
+            error!("wal sync_tail failed: sticky failure from a previous group error");
             return Err(CesiumError::WalError(WalError::StickyFailure));
         }
         let target = {
@@ -930,6 +1022,10 @@ impl WalManager {
                 return Ok(());
             }
             if self.shared.failed.load(Ordering::Acquire) {
+                error!(
+                    target_lsn = target,
+                    "wal sync_tail failed: sticky failure while waiting for durability"
+                );
                 return Err(CesiumError::WalError(WalError::StickyFailure));
             }
             if self.shared.shutdown.load(Ordering::Acquire) {
@@ -941,6 +1037,10 @@ impl WalManager {
                 {
                     return Ok(());
                 }
+                error!(
+                    target_lsn = target,
+                    "wal sync_tail aborted: shutdown before durability"
+                );
                 return Err(CesiumError::WalError(WalError::ShuttingDown));
             }
             let mut q = self.shared.queue.lock();
@@ -991,7 +1091,10 @@ impl WalManager {
             appends: m.appends.load(Ordering::Relaxed),
             groups: m.groups.load(Ordering::Relaxed),
             fsyncs,
-            avg_fsync_ns: if fsyncs > 0 { fsync_ns / fsyncs } else { 0 },
+            avg_fsync_ns: match fsync_ns.checked_div(fsyncs) {
+                | Some(v) => v,
+                | None => 0,
+            },
             bytes_written: m.bytes_written.load(Ordering::Relaxed),
             duplicate_crossings: m.duplicate_crossings.load(Ordering::Relaxed),
             waiting_writers: m.waiting_writers.load(Ordering::Relaxed),
@@ -1054,7 +1157,7 @@ impl WalManager {
         resume_active: Option<ActiveFile>,
         active_memtable_id: u64,
     ) {
-        crate::infra::utils::become_background_thread();
+        become_background_thread();
         let mut state = WriterState {
             active: resume_active,
             active_id: active_memtable_id,
@@ -1117,12 +1220,15 @@ impl WalManager {
                     // writer loop just comes back for the next chunk.
                     let mut drained_bytes = 0usize;
                     while !q.pending.is_empty() && drained_bytes < WAL_GROUP_CHUNK_BYTES {
-                        let rec = q.pending.pop_front().unwrap();
+                        let rec = match q.pending.pop_front() {
+                            | Some(rec) => rec,
+                            | None => break,
+                        };
                         drained_bytes += rec.payload.len();
                         staging.push(rec);
                     }
                     q.pending_bytes -= drained_bytes;
-                    force_fsync = std::mem::replace(&mut q.forced_fsync, false);
+                    force_fsync = replace(&mut q.forced_fsync, false);
                     shutdown_now = shared.shutdown.load(Ordering::Acquire);
                     drain_now = shutdown_now && !q.closed;
                     // Rotation-before-routing needs records in the same
@@ -1139,7 +1245,10 @@ impl WalManager {
                     // tag-straddling straggler would land in the wrong
                     // generation's file (wrong memtable on replay).
                     rotate_to = if !staging.is_empty() || (shutdown_now && !q.closed) {
-                        q.rotate_to.take().unwrap_or(0)
+                        match q.rotate_to.take() {
+                            | Some(r) => r,
+                            | None => 0,
+                        }
                     } else {
                         0
                     };
@@ -1160,10 +1269,8 @@ impl WalManager {
                         shared.done_cv.notify_all();
                         shared.space_cv.notify_all();
                         do_exit = true;
-                    } else if shutdown_now && q.closed && staging.is_empty() && rotate_to == 0 {
-                        do_exit = true;
                     } else {
-                        do_exit = false;
+                        do_exit = shutdown_now && q.closed && staging.is_empty() && rotate_to == 0;
                     }
                     if do_exit {
                         drop(q);
@@ -1268,7 +1375,10 @@ impl WalManager {
         let mut outcome = GroupOutcome::default();
 
         // max lsn in DRAIN order (before the stable tag sort reorders rows)
-        let group_max_lsn = staging.iter().map(|r| r.lsn).max().unwrap_or(0);
+        let group_max_lsn = match staging.iter().map(|r| r.lsn).max() {
+            | Some(max) => max,
+            | None => 0,
+        };
         if staging.is_empty() && rotate_to == 0 && !force_fsync {
             return outcome;
         }
@@ -1290,7 +1400,7 @@ impl WalManager {
         if write_error.is_none() {
             for record in &mut staging[..split] {
                 let Some(af) = state.active.as_mut() else {
-                    write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
+                    write_error = Some(WalError::Io(Error::other("wal active file missing")));
                     break;
                 };
                 let framed_len = FRAME_BUF.with(|buf| {
@@ -1298,7 +1408,10 @@ impl WalManager {
                     buf.clear();
                     fragment_into(&record.payload, af.logical_len, &mut buf);
                     let len = buf.len();
-                    shared.io.write_all(&mut af.file, &buf)?;
+                    match shared.io.write_all(&mut af.file, &buf) {
+                        | Ok(()) => {},
+                        | Err(e) => return Err(e),
+                    }
                     Ok(len)
                 });
                 match framed_len {
@@ -1309,7 +1422,7 @@ impl WalManager {
                             .bytes_written
                             .fetch_add(len as u64, Ordering::Relaxed);
                         outcome.wrote = true;
-                        written_slots.push(std::mem::take(&mut record.payload));
+                        written_slots.push(take(&mut record.payload));
                     },
                     | Err(e) => {
                         write_error = Some(WalError::Io(e));
@@ -1325,10 +1438,10 @@ impl WalManager {
             {
                 let next_part = af.part + 1;
                 let memtable_id = af.memtable_id;
-                if let Some(old) = state.active.take() {
-                    if let Err(e) = shared.io.sync_data(&old.file) {
-                        write_error = Some(WalError::Io(e));
-                    }
+                if let Some(old) = state.active.take() &&
+                    let Err(e) = shared.io.sync_data(&old.file)
+                {
+                    write_error = Some(WalError::Io(e));
                 }
                 if write_error.is_none() {
                     match Self::open_generation(shared, memtable_id, next_part) {
@@ -1344,14 +1457,14 @@ impl WalManager {
         if write_error.is_none() && rotate_to > state.active_id {
             while state.active_id < rotate_to {
                 let next_gen = state.active_id + 1;
-                if let Some(old) = state.active.take() {
-                    if let Err(e) = shared.io.sync_data(&old.file) {
-                        write_error = Some(WalError::Io(e));
-                        // restore: the old file stays active; the rotation
-                        // retries on the next group
-                        state.active = Some(old);
-                        break;
-                    }
+                if let Some(old) = state.active.take() &&
+                    let Err(e) = shared.io.sync_data(&old.file)
+                {
+                    write_error = Some(WalError::Io(e));
+                    // restore: the old file stays active; the rotation
+                    // retries on the next group
+                    state.active = Some(old);
+                    break;
                 }
                 match Self::open_generation(shared, next_gen, 0) {
                     | Ok(new_af) => {
@@ -1373,7 +1486,7 @@ impl WalManager {
         if write_error.is_none() {
             for record in &mut staging[split..] {
                 let Some(af) = state.active.as_mut() else {
-                    write_error = Some(WalError::Io(io::Error::other("wal active file missing")));
+                    write_error = Some(WalError::Io(Error::other("wal active file missing")));
                     break;
                 };
                 let framed_len = FRAME_BUF.with(|buf| {
@@ -1381,7 +1494,10 @@ impl WalManager {
                     buf.clear();
                     fragment_into(&record.payload, af.logical_len, &mut buf);
                     let len = buf.len();
-                    shared.io.write_all(&mut af.file, &buf)?;
+                    match shared.io.write_all(&mut af.file, &buf) {
+                        | Ok(()) => {},
+                        | Err(e) => return Err(e),
+                    }
                     Ok(len)
                 });
                 match framed_len {
@@ -1392,7 +1508,7 @@ impl WalManager {
                             .bytes_written
                             .fetch_add(len as u64, Ordering::Relaxed);
                         outcome.wrote = true;
-                        written_slots.push(std::mem::take(&mut record.payload));
+                        written_slots.push(take(&mut record.payload));
                     },
                     | Err(e) => {
                         write_error = Some(WalError::Io(e));
@@ -1479,13 +1595,23 @@ impl WalManager {
             part_file_name(memtable_id, part)
         };
         let path = shared.wal_dir.join(&name);
-        let mut file = shared.io.open_rw(&path, true)?;
-        let on_disk_len = shared.io.metadata_len(&file)?;
+        let opened = shared.io.open_rw(&path, true);
+        let mut file = match opened {
+            | Ok(file) => file,
+            | Err(e) => return Err(From::from(e)),
+        };
+        let measured = shared.io.metadata_len(&file);
+        let on_disk_len = match measured {
+            | Ok(len) => len,
+            | Err(e) => return Err(From::from(e)),
+        };
         let is_new = on_disk_len == 0;
-        let logical_len;
-        if is_new {
+        let logical_len = if is_new {
             let header = FileHeader::new(memtable_id, hlc_now());
-            shared.io.write_all(&mut file, &header.encode())?;
+            match shared.io.write_all(&mut file, &header.encode()) {
+                | Ok(()) => {},
+                | Err(e) => return Err(From::from(e)),
+            }
             preallocate(&file, 8 * 1024 * 1024);
             // Durability of the new file's directory entry belongs to the
             // durability tier: Off promises only process-crash survival
@@ -1494,21 +1620,25 @@ impl WalManager {
             // for tens of milliseconds. Group/PerCommit keep it: their ack
             // contract is power-loss durability.
             if shared.opts.sync_mode != WalSyncMode::Off {
-                shared.io.sync_data(&file)?;
-                shared.io.fsync_dir(&shared.wal_dir)?;
+                match shared.io.sync_data(&file) {
+                    | Ok(()) => {},
+                    | Err(e) => return Err(From::from(e)),
+                }
+                match shared.io.fsync_dir(&shared.wal_dir) {
+                    | Ok(()) => {},
+                    | Err(e) => return Err(From::from(e)),
+                }
             }
-            logical_len = FILE_HEADER_SIZE as u64;
+            FILE_HEADER_SIZE as u64
         } else {
-            logical_len = on_disk_len;
-        }
+            on_disk_len
+        };
         // writes must go to the logical length, not to EOF (preallocation
         // extended the file). Seek explicitly.
-        {
-            use std::io::{
-                Seek,
-                SeekFrom,
-            };
-            file.seek(SeekFrom::Start(logical_len))?;
+        let seeked = file.seek(SeekFrom::Start(logical_len));
+        match seeked {
+            | Ok(_) => {},
+            | Err(e) => return Err(From::from(e)),
         }
         Ok(ActiveFile {
             memtable_id,
@@ -1529,19 +1659,36 @@ struct GroupOutcome {
 /// directories (closing the dirent-durability gap that
 /// the flush path leaves open). `wal_dir`'s parent is the base; `segments/`
 /// sits beside the wal dir.
-pub(crate) fn fsync_segment_tree(segment_dir: &Path, io: &dyn WalIo) -> io::Result<()> {
+pub(crate) fn fsync_segment_tree(segment_dir: &Path, io: &dyn WalIo) -> IoResult<()> {
     // segment files
-    for name in io.read_dir_names(segment_dir)? {
+    let names = match io.read_dir_names(segment_dir) {
+        | Ok(names) => names,
+        | Err(e) => return Err(e),
+    };
+    for name in names {
         let p = segment_dir.join(&name);
         if p.is_file() {
-            let f = io.open_read(&p)?;
-            io.sync_data(&f)?;
+            let opened = io.open_read(&p);
+            let f = match opened {
+                | Ok(f) => f,
+                | Err(e) => return Err(e),
+            };
+            match io.sync_data(&f) {
+                | Ok(()) => {},
+                | Err(e) => return Err(e),
+            }
         }
     }
     // segments/<id>/ and segments/
-    io.fsync_dir(segment_dir)?;
+    match io.fsync_dir(segment_dir) {
+        | Ok(()) => {},
+        | Err(e) => return Err(e),
+    }
     if let Some(parent) = segment_dir.parent() {
-        io.fsync_dir(parent)?;
+        match io.fsync_dir(parent) {
+            | Ok(()) => {},
+            | Err(e) => return Err(e),
+        }
     }
     Ok(())
 }

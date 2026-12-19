@@ -1,12 +1,15 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
 
-use std::sync::{
-    LazyLock,
-    atomic::{
-        AtomicU64,
-        AtomicUsize,
-        Ordering,
+use std::{
+    array::from_fn,
+    sync::{
+        LazyLock,
+        atomic::{
+            AtomicU64,
+            AtomicUsize,
+            Ordering,
+        },
     },
 };
 
@@ -147,7 +150,7 @@ pub fn io_stats_snapshot() -> IoStatsSnapshot {
     IoStatsSnapshot {
         flush_count: FLUSH_COUNT.load(Ordering::Relaxed),
         flush_bytes_written: FLUSH_BYTES_WRITTEN.load(Ordering::Relaxed),
-        compact_by_level: std::array::from_fn(|i| {
+        compact_by_level: from_fn(|i| {
             (
                 COMPACT_READ_BYTES_BY_LEVEL[i].load(Ordering::Relaxed),
                 COMPACT_WRITE_BYTES_BY_LEVEL[i].load(Ordering::Relaxed),

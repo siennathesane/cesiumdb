@@ -1,9 +1,14 @@
 use std::{
+    io::{
+        Error,
+        ErrorKind,
+    },
     path::PathBuf,
     sync::Arc,
 };
 
 use bytes::Bytes;
+use tracing::error;
 
 use crate::{
     infra::{
@@ -46,6 +51,10 @@ impl SegmentBuilder {
         size: u64,
     ) -> Result<Arc<Segment>, SegmentError> {
         if size == 0 {
+            error!(
+                segment_id = id,
+                size, "failed to create segment: size must be non-zero"
+            );
             return Err(InvalidSize);
         }
 
@@ -97,8 +106,13 @@ impl SegmentBuilder {
 
         // Check if file exists and has content
         if !key_path.exists() {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+            error!(
+                segment_id = key_segment_id,
+                path = %key_path.display(),
+                "failed to open segment: key segment file not found"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::NotFound,
                 format!("Key segment file not found: {}", key_path.display()),
             )));
         }
@@ -112,8 +126,12 @@ impl SegmentBuilder {
         let key_file_size = key_mmap.len();
 
         if key_file_size < 32 {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            error!(
+                segment_id = key_segment_id,
+                key_file_size, "failed to open segment: key segment file too small"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::InvalidData,
                 format!("Key segment file too small: size={}", key_file_size),
             )));
         }
@@ -138,8 +156,12 @@ impl SegmentBuilder {
         // but reject malformed metadata (index_start=0 with blocks, or
         // index_size=0)
         if block_count > 0 && index_start == 0 {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            error!(
+                segment_id = key_segment_id,
+                block_count, "failed to open segment: non-empty segment has index_start=0"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::InvalidData,
                 format!(
                     "Invalid index location: segment has {} blocks but index_start=0",
                     block_count
@@ -148,8 +170,12 @@ impl SegmentBuilder {
         }
 
         if index_size == 0 {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            error!(
+                segment_id = key_segment_id,
+                index_size, "failed to open segment: index_size is 0"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::InvalidData,
                 "Invalid index: index_size=0".to_string(),
             )));
         }
@@ -158,8 +184,15 @@ impl SegmentBuilder {
         if block_count > 0 &&
             (index_start >= key_file_size || index_start + index_size > key_file_size)
         {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            error!(
+                segment_id = key_segment_id,
+                index_start,
+                index_size,
+                key_file_size,
+                "failed to open segment: index location out of bounds"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::InvalidData,
                 format!(
                     "Index location out of bounds: start={}, size={}, file_size={}",
                     index_start, index_size, key_file_size
@@ -178,8 +211,12 @@ impl SegmentBuilder {
                 index_start as usize..(index_start + index_size) as usize,
                 |key_index_payload| {
                     if key_index_payload.len() < MIN_INDEX_SIZE {
-                        return Err(SegmentError::IoError(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
+                        error!(
+                            payload_len = key_index_payload.len(),
+                            "failed to read key index: index payload too small"
+                        );
+                        return Err(SegmentError::IoError(Error::new(
+                            ErrorKind::InvalidData,
                             format!("Index data too small: {}", key_index_payload.len()),
                         )));
                     }
@@ -204,8 +241,13 @@ impl SegmentBuilder {
         let val_path = self.root.join(val_segment_id.to_string());
 
         if !val_path.exists() {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+            error!(
+                segment_id = val_segment_id,
+                path = %val_path.display(),
+                "failed to open segment: value segment file not found"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::NotFound,
                 format!("Value segment file not found: {}", val_path.display()),
             )));
         }
@@ -218,8 +260,12 @@ impl SegmentBuilder {
         let val_file_size = val_mmap.len();
 
         if val_file_size < 32 {
-            return Err(SegmentError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            error!(
+                segment_id = val_segment_id,
+                val_file_size, "failed to open segment: value segment file too small"
+            );
+            return Err(SegmentError::IoError(Error::new(
+                ErrorKind::InvalidData,
                 format!("Value segment file too small: size={}", val_file_size),
             )));
         }

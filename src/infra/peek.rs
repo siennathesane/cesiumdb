@@ -20,7 +20,10 @@ impl<I: Iterator> Peekable<I> {
         if self.peeked.is_none() {
             self.peeked = Some(self.iter.next());
         }
-        self.peeked.as_ref().unwrap().as_ref()
+        match self.peeked.as_ref() {
+            | Some(peeked) => peeked.as_ref(),
+            | None => unreachable!("peeked is initialized in the block above"),
+        }
     }
 
     #[inline]
@@ -28,7 +31,10 @@ impl<I: Iterator> Peekable<I> {
         if self.peeked.is_none() {
             self.peeked = Some(self.iter.next());
         }
-        self.peeked.as_mut().unwrap().as_mut()
+        match self.peeked.as_mut() {
+            | Some(peeked) => peeked.as_mut(),
+            | None => unreachable!("peeked is initialized in the block above"),
+        }
     }
 }
 
