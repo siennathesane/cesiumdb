@@ -1,0 +1,33 @@
+// CesiumDB — Zed project settings
+//
+// Settings profiles: toggle with the command palette action
+// `settings profile selector: toggle`.
+{
+  // Keep the huge target/ dir out of indexing and search.
+  "file_scan_exclusions": ["**/target", "..."],
+
+  // Make rust-analyzer's check diagnostics match the pre-commit clippy run:
+  //   cargo clippy --all-targets --all-features -- -D warnings
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "check": {
+          "command": "clippy",
+          "extraArgs": ["--all-targets", "--all-features", "--", "-D", "warnings"]
+        }
+      }
+    }
+  },
+
+  // The repo's rustfmt.toml uses nightly-only options (imports_granularity,
+  // group_imports, ...); rust-toolchain.toml pins nightly, so rust-analyzer
+  // formats with the correct rustfmt.
+  "languages": {
+    "Rust": {
+      "format_on_save": "on",
+      "formatter": "language_server",
+      "preferred_line_length": 100,
+      "wrap_guides": [80, 100]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+// CesiumDB — Zed project tasks (run with `task: spawn` in the command palette).
+[
+  {
+    "label": "nextest: run all",
+    "command": "cargo nextest run --no-fail-fast",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "nextest: coverage",
+    "command": "cargo nextest run --no-fail-fast --coverage",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "lint: clippy",
+    "command": "cargo clippy --all-targets --all-features -- -D warnings",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "lint: xtask",
+    "command": "cargo xtask lint",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "fmt: rustfmt",
+    "command": "cargo fmt --all",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  }
+]
