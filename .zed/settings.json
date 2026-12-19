@@ -8,12 +8,14 @@
 
   // Make rust-analyzer's check diagnostics match the pre-commit clippy run:
   //   cargo clippy --all-targets --all-features -- -D warnings
+  // RA's check.allTargets defaults to true and passes --all-targets itself,
+  // so it must NOT be repeated in extraArgs (cargo rejects duplicates).
   "lsp": {
     "rust-analyzer": {
       "initialization_options": {
         "check": {
           "command": "clippy",
-          "extraArgs": ["--all-targets", "--all-features", "--", "-D", "warnings"]
+          "extraArgs": ["--all-features", "--", "-D", "warnings"]
         }
       }
     }

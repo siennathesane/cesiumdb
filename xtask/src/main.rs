@@ -135,7 +135,7 @@ fn lint(args: Vec<String>) -> ExitCode {
         .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_PROFILE_DEV_PANIC", "unwind")
         .env("CARGO_PROFILE_RELEASE_PANIC", "unwind")
-        .current_dir(&root.join("tools").join("lints"))
+        .current_dir(root.join("tools").join("lints"))
         .status();
     let Ok(status) = status else {
         eprintln!("error: could not run cargo: could not spawn the build");
