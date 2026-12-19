@@ -423,8 +423,8 @@ mod tests {
     //     // Step 1: Create segment and write large data
     //     {
     //         let mut segment_arc = builder.new_segment(segment_id, seed, 4096
-    // * 50).unwrap();         let segment =
-    //             Arc::get_mut(&mut segment_arc).expect("Failed to get mutable
+    // * 50).unwrap();         let segment = Arc::get_mut(&mut
+    //   segment_arc).expect("Failed to get mutable
     // reference to segment");
     //
     //         for (key, value) in &vals {

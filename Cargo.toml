@@ -7,6 +7,12 @@ authors = ["Sienna Meridian Satterwhite <sienna@r3t.io>"]
 version = "0.3.0"
 edition = "2024"
 
+[workspace]
+# xtask joins the root workspace; tools/lints deliberately does not (its
+# rustc_private dependency universe is ABI-pinned to the toolchain — see
+# tools/lints/Cargo.toml).
+members = ["xtask"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 

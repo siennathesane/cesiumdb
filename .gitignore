@@ -1,11 +1,14 @@
-.DS_Store
-/target
-/Cargo.lock
-/.claude
-post.md
-lcov.info
-/.idea
 *.log
+.DS_Store
+/.claude
 /.envrc
-/sweep_results.txt
+/.idea
+/Cargo.lock
 /sweep_logs/
+/sweep_results.txt
+/target
+lcov.info
+
+# house-lints driver: build artifacts (own workspace, ABI-pinned to the toolchain)
+tools/lints/target/
+tools/lints/tests/fixture/target/

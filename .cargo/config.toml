@@ -25,3 +25,6 @@ strip = "none"
 codegen-units = 1
 lto = true
 opt-level = 3
+
+[alias]
+xtask = "run --package xtask --release --"
