@@ -1,0 +1,15 @@
+# Local overrides for the house-lints driver. Cargo merges configs walking
+# up from the working directory; these keys take precedence over the repo
+# root's.
+#
+# `panic = "abort"` (set repo-wide in the root .cargo/config.toml) is fatal
+# here: the driver links the toolchain's librustc_driver, which is compiled
+# with panic=unwind, and a mismatched panic runtime is a hard link error.
+# The lints crate is its own workspace, but config discovery still walks up
+# to the repo root — so this file re-pins the strategy to unwind.
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"

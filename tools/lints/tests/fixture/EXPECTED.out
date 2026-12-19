@@ -1,0 +1,89 @@
+warning: definition of forbidden `*_or_default` fn `load_or_default`
+  --> src/generated.rs:43:12
+warning: definition of forbidden `*_or_default` fn `fetch_or_default`
+  --> src/main.rs:49:8
+warning: declaration of forbidden `*_or_default` fn `load_or_default`
+  --> src/main.rs:56:8
+warning: definition of forbidden `*_or_default` fn `new_or_default`
+  --> src/main.rs:63:8
+warning: definition of forbidden `*_or_default` fn `load_or_default`
+  --> src/main.rs:69:4
+warning: error is returned without a preceding `error!` log
+  --> src/main.rs:75:5
+warning: error is returned without a preceding `error!` log
+  --> src/main.rs:81:9
+warning: error is returned without a preceding `error!` log
+  --> src/main.rs:99:9
+warning: error is returned without a preceding `error!` log
+   --> src/main.rs:119:14
+warning: error is returned without a preceding `error!` log
+   --> src/main.rs:140:9
+warning: error is returned without a preceding `error!` log
+   --> src/main.rs:148:9
+warning: use of forbidden `*_or_default` method `unwrap_or_default`
+   --> src/main.rs:186:15
+warning: use of forbidden `*_or_default` method `unwrap_or_default`
+   --> src/main.rs:188:21
+warning: use of forbidden `*_or_default` function `load_or_default`
+   --> src/main.rs:190:13
+warning: use of forbidden `*_or_default` function `new_or_default`
+   --> src/main.rs:192:13
+warning: use of forbidden `*_or_default` function `unwrap_or_default`
+   --> src/main.rs:194:13
+warning: use of fallback combinator `Option::unwrap_or`
+   --> src/main.rs:197:13
+warning: use of fallback combinator `Option::unwrap_or_else`
+   --> src/main.rs:199:13
+warning: use of fallback combinator `Option::or`
+   --> src/main.rs:201:13
+warning: use of fallback combinator `Option::or_else`
+   --> src/main.rs:203:13
+warning: use of fallback combinator `Option::map_or`
+   --> src/main.rs:205:13
+warning: use of fallback combinator `Option::map_or_else`
+   --> src/main.rs:207:13
+warning: use of fallback combinator `Option::get_or_insert`
+   --> src/main.rs:210:13
+warning: use of fallback combinator `Option::get_or_insert_with`
+   --> src/main.rs:212:13
+warning: use of fallback combinator `Option::get_or_insert_default`
+   --> src/main.rs:214:13
+warning: use of fallback combinator `Result::unwrap_or`
+   --> src/main.rs:217:13
+warning: use of fallback combinator `Result::unwrap_or_else`
+   --> src/main.rs:219:13
+warning: use of fallback combinator `Result::or`
+   --> src/main.rs:221:13
+warning: use of fallback combinator `Result::or_else`
+   --> src/main.rs:223:13
+warning: use of fallback combinator `Result::or_else`
+   --> src/main.rs:225:13
+warning: use of fallback combinator `Result::map_or`
+   --> src/main.rs:227:13
+warning: use of fallback combinator `Result::map_or_else`
+   --> src/main.rs:229:13
+warning: use of fallback combinator `Result::ok`
+   --> src/main.rs:231:13
+warning: use of fallback combinator `Option::unwrap_or`
+   --> src/main.rs:233:13
+warning: inline path `std::mem::drop` starts at a module
+   --> src/main.rs:266:5
+warning: inline path `std::mem::size_of` starts at a module
+   --> src/main.rs:268:13
+warning: inline path `house::Ordering::Relaxed` starts at a module
+   --> src/main.rs:270:13
+warning: inline path `house::Ordering::Relaxed` starts at a module
+   --> src/main.rs:274:9
+warning: inline path `crate::Marker` starts at a module
+   --> src/main.rs:278:13
+warning: inline path `crate::Marker` starts at a module
+   --> src/main.rs:289:20
+warning: import is nested inside a body: all imports must be at the top of the file
+   --> src/main.rs:309:5
+warning: import is nested inside a body: all imports must be at the top of the file
+   --> src/main.rs:319:9
+warning: `use super::*;` outside a test module
+   --> src/main.rs:341:5
+warning: import climbs more than one `super` level
+   --> src/main.rs:363:9
+warning: `fixture` (bin "fixture") generated 44 warnings (run `cargo fix --bin "fixture" -p fixture` to apply 10 suggestions)

@@ -1,0 +1,48 @@
+# Copyright (c) Sienna Satterwhite, CesiumDB Contributors
+# SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+
+[package]
+name = "cesium-lints"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-only WITH Classpath-exception-2.0"
+description = "CesiumDB house lints as a cargo subcommand: cargo cesium-lints"
+publish = false
+
+[workspace]
+# Intentionally empty: this crate must NOT join the root workspace. The
+# binary links the compiler's private crates (rustc_driver et al), which
+# are ABI-pinned to the toolchain in the repo-root rust-toolchain.toml —
+# a dependency universe incompatible with the workspace lockfile. A nested
+# [workspace] table excludes it from the root automatically; no
+# root-manifest edit needed.
+#
+# Build (run from the repo root so the pinned toolchain is what gets baked
+# in) — or just use `cargo xtask lint`, which does this on demand:
+#   RUSTC_BOOTSTRAP=1 cargo build --manifest-path tools/lints
+
+[[bin]]
+name = "cargo-cesium-lints"
+path = "src/main.rs"
+
+# Building needs RUSTC_BOOTSTRAP=1 in the environment (rustc_private crates
+# are a nightly-only concept; binaries linked against a stable toolchain's
+# sysroot use this standard escape hatch). Cargo special-cases
+# RUSTC_BOOTSTRAP and ignores [env]/config for it, so it must come from the
+# real environment.
+
+[profile.release]
+# Cargo's release default (`strip = "debuginfo"`) makes ld relay out
+# LINKEDIT and can emit a symbol string table that is not 8-byte aligned;
+# macOS 26+ dyld refuses such binaries outright ("mis-aligned LINKEDIT
+# string pool"). Keep the linker's natural layout.
+strip = "none"
+
+[profile.dev]
+strip = "none"
+
+# Deliberately NO `[lints]` table: this crate is its own workspace (see the
+# empty `[workspace]` table above — rustc_private is ABI-pinned to the
+# toolchain, not to the workspace lockfile), so workspace inheritance cannot
+# resolve, and the house lints are not meaningful to a rustc driver anyway.
