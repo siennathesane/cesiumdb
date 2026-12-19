@@ -1,5 +1,10 @@
 [profile.default]
 slow-timeout = { period = "180s", terminate-after = 3 }
 
+[profile.ci]
+# hosted windows/arm runners are 2-4x slower than dev machines; the
+# 60s-class stability tests need headroom before the terminate kicks in
+slow-timeout = { period = "600s", terminate-after = 2 }
+
 [profile.ci.junit]
 path = "junit.xml"

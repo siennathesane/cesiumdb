@@ -9,38 +9,73 @@ on:
 name: Build & Test
 
 jobs:
-  build:
-    name: Build
-    runs-on: ubuntu-latest
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    strategy:
+      # one platform failing must not cancel the others
+      fail-fast: false
+      matrix:
+        include:
+          # Linux — x86_64 + aarch64
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: linux-aarch64
+            os: ubuntu-26.04-arm
+          # macOS — aarch64 (Apple Silicon) only
+          - name: macos-aarch64
+            os: macos-latest
+          # Windows — x86_64 + aarch64
+          - name: windows-x86_64
+            os: windows-latest
+          - name: windows-aarch64
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    # nightly rust might break from time to time
+    continue-on-error: true
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
+          key: ${{ matrix.name }}
+      - name: Install latest nextest release
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Build (release)
         run: cargo build --release
-  test:
-    name: Test
+      - name: Test
+        run: cargo nextest run --profile ci
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7.1.1
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          report_type: test_results
+          files: target/nextest/ci/junit.xml
+
+  coverage:
+    name: Coverage
     runs-on: ubuntu-latest
     # nightly rust might break from time to time
     continue-on-error: true
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2 # v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Install latest nextest release
-        uses: taiki-e/install-action@v2 # v2
+        uses: taiki-e/install-action@v2
         with:
           tool: nextest
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2 # v2
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
       - name: Test with coverage
@@ -48,14 +83,14 @@ jobs:
           cargo llvm-cov --no-report nextest --profile ci
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload coverage data to codecov
-        uses: codecov/codecov-action@v5 # v5
+        uses: codecov/codecov-action@v7.1.1
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
           files: lcov.info
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7.1.1
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
