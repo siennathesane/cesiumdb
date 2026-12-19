@@ -61,8 +61,9 @@ pub(crate) struct DbInner {
     /// Updated whenever `new_memtable()` is called under state lock.
     pub(crate) curr_memtable: RwLock<Arc<Memtable>>,
     /// Cached frozen-memtables Arc to avoid state lock on the read path.
-    /// Points to the same `RwLock<Vec<Arc<Memtable>>>` held by `DbStorageState`.
-    /// Readers take the shared side; only flusher push/drain takes write.
+    /// Points to the same `RwLock<Vec<Arc<Memtable>>>` held by
+    /// `DbStorageState`. Readers take the shared side; only flusher push/drain
+    /// takes write.
     pub(crate) frozen_memtables: Arc<RwLock<Vec<Arc<Memtable>>>>,
     /// Version manager for checking L0 size without state lock
     pub(crate) version_manager: Arc<VersionManager>,
@@ -135,9 +136,10 @@ impl DbInner {
             let version = self.version_manager.current();
 
             // Check L0 (newest to oldest - reverse chronological)
-            // L0 must be checked sequentially because newer segments override older ones
-            // We need to search by key prefix (ns + key) to find any version
-            // Since timestamps are stored as (u128::MAX - ts), newest=0, oldest=u128::MAX
+            // L0 must be checked sequentially because newer segments override
+            // older ones We need to search by key prefix (ns + key) to find any
+            // version Since timestamps are stored as (u128::MAX - ts),
+            // newest=0, oldest=u128::MAX
 
             // Prepare key without timestamp for bloom filter checks.
             // Use SmallVec to avoid heap allocation for typical key sizes.
@@ -176,8 +178,8 @@ impl DbInner {
                             .map(|segment| segment.get(&key_for_bloom))
                             .collect()
                     });
-                // Results are in forward order (oldest first), so iterate backwards
-                // to preserve newest-first semantics.
+                // Results are in forward order (oldest first), so iterate
+                // backwards to preserve newest-first semantics.
                 for result in l0_results.into_iter().rev() {
                     self.l0_reads.fetch_add(1, Ordering::Relaxed);
                     match result {
@@ -229,17 +231,18 @@ impl DbInner {
         use std::ops::Bound;
 
         // Convert bounds to KeyBytes format (with namespace and timestamp)
-        // For namespace isolation, we need to ensure we only scan within the given
-        // namespace
+        // For namespace isolation, we need to ensure we only scan within the
+        // given namespace
         //
         // IMPORTANT: KeyBytes serializes timestamps as `u128::MAX - ts`, so:
         // - ts=0 (newest) serializes to MAX (sorts LAST in byte order)
         // - ts=MAX (oldest) serializes to 0 (sorts FIRST in byte order)
-        // Therefore, to scan forward seeing newest versions first, we need ts=MAX in
-        // lower bound.
+        // Therefore, to scan forward seeing newest versions first, we need
+        // ts=MAX in lower bound.
         let lower_key = match lower {
             | Bound::Included(k) => {
-                // Start with oldest version (ts=MAX serializes to 0, sorts first)
+                // Start with oldest version (ts=MAX serializes to 0, sorts
+                // first)
                 Bound::Included(KeyBytes::new(ns, Bytes::copy_from_slice(k), u128::MAX))
             },
             | Bound::Excluded(k) => {
@@ -258,8 +261,8 @@ impl DbInner {
                 Bound::Included(KeyBytes::new(ns, Bytes::copy_from_slice(k), 0))
             },
             | Bound::Excluded(k) => {
-                // Exclude all versions (ts=MAX serializes to 0, sorts first, so excluded bound
-                // excludes all)
+                // Exclude all versions (ts=MAX serializes to 0, sorts first, so
+                // excluded bound excludes all)
                 Bound::Excluded(KeyBytes::new(ns, Bytes::copy_from_slice(k), u128::MAX))
             },
             | Bound::Unbounded => {
@@ -336,7 +339,9 @@ impl DbInner {
         if !should_stall {
             return;
         }
-        let guard = self.stalls.enter(crate::compaction::stall::StallSource::L0Stop);
+        let guard = self
+            .stalls
+            .enter(crate::compaction::stall::StallSource::L0Stop);
         loop {
             let should_stall = {
                 let guard = self.state.lock();
@@ -434,9 +439,8 @@ impl DbInner {
         // batch shell lives on the stack and every remaining allocation in
         // the put path is the persisted copy (key/value bytes + memtable
         // entries), never transient scaffolding.
-        let mut _batch = smallvec::SmallVec::<[(KeyBytes, ValueBytes); 4]>::with_capacity(
-            ops.len().min(4),
-        );
+        let mut _batch =
+            smallvec::SmallVec::<[(KeyBytes, ValueBytes); 4]>::with_capacity(ops.len().min(4));
         for b in ops.iter() {
             match b {
                 | PutNs(ns, k, v, ts) => {
@@ -499,7 +503,8 @@ impl DbInner {
             | Err(e) => {
                 match e {
                     | MtError::DataExceedsMaximum => {
-                        // First entry doesn't fit - same logic as partial write loop
+                        // First entry doesn't fit - same logic as partial write
+                        // loop
                         let mut offset = 0usize;
                         let mut last_attempted = mtable.clone();
                         self.write_batch_with_swap(
@@ -584,15 +589,13 @@ impl DbInner {
         if frozen < limit as usize {
             return Ok(());
         }
-        let guard = self.stalls.enter(crate::compaction::stall::StallSource::Frozen);
+        let guard = self
+            .stalls
+            .enter(crate::compaction::stall::StallSource::Frozen);
         loop {
             let (frozen, fatal, closed) = {
                 let guard = self.state.lock();
-                (
-                    guard.frozen_count(),
-                    guard.flush_fatal(),
-                    guard.is_closed(),
-                )
+                (guard.frozen_count(), guard.flush_fatal(), guard.is_closed())
             };
             if closed {
                 // R11-4: close() permits concurrent writers — a writer
@@ -636,4 +639,3 @@ impl DbInner {
         self.state.lock().frozen_count()
     }
 }
-

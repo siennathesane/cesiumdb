@@ -117,7 +117,8 @@ impl ManifestWriter {
         file.seek(SeekFrom::Start(file_size))
             .map_err(ManifestError::Io)?;
 
-        // Estimate entry count (rough estimate, actual count determined by reader)
+        // Estimate entry count (rough estimate, actual count determined by
+        // reader)
         let estimated_entries = if file_size > 48 {
             (file_size - 48) / 100 // assume ~100 bytes per entry
         } else {
@@ -211,7 +212,10 @@ impl ManifestWriter {
     /// Containment: truncate the manifest back to `start` and poison the
     /// writer. Truncation is the only repair (§15.3).
     fn contain(&mut self, start: u64) {
-        tracing::error!(pre_burst_offset = start, "manifest burst failed; truncating back and poisoning");
+        tracing::error!(
+            pre_burst_offset = start,
+            "manifest burst failed; truncating back and poisoning"
+        );
         if let Err(e) = self.file.set_len(start) {
             // The file length is the last-resort truth; a failure here means
             // the device is failing — keep the poison, surface the error.
@@ -351,7 +355,9 @@ mod tests {
             size: 10,
         };
         writer.commit_burst(std::slice::from_ref(&good)).unwrap();
-        let pre_burst_size = std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len();
+        let pre_burst_size = std::fs::metadata(temp_dir.path().join("MANIFEST"))
+            .unwrap()
+            .len();
 
         // poison via a failing edit: an empty payload panics in encode? No —
         // force failure through an unwritable file: drop the writer is not
@@ -364,7 +370,9 @@ mod tests {
         writer.contain(pre_burst_size);
         assert!(writer.is_poisoned());
         assert_eq!(
-            std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len(),
+            std::fs::metadata(temp_dir.path().join("MANIFEST"))
+                .unwrap()
+                .len(),
             pre_burst_size,
             "file truncated to the pre-burst offset"
         );
@@ -372,17 +380,17 @@ mod tests {
         assert!(writer.append_edit(&good).is_err());
         assert!(writer.sync().is_err());
         assert_eq!(
-            std::fs::metadata(temp_dir.path().join("MANIFEST")).unwrap().len(),
+            std::fs::metadata(temp_dir.path().join("MANIFEST"))
+                .unwrap()
+                .len(),
             pre_burst_size,
             "poisoned sync must not deliver bytes"
         );
 
         // the surviving content still replays: the pre-burst edit is intact
-        let recovered = crate::manifest_reader::ManifestReader::recover_with_quality(
-            temp_dir.path(),
-            7,
-        )
-        .unwrap();
+        let recovered =
+            crate::manifest_reader::ManifestReader::recover_with_quality(temp_dir.path(), 7)
+                .unwrap();
         assert!(recovered.version_set.is_some(), "pre-burst edit replays");
     }
 
@@ -400,11 +408,9 @@ mod tests {
             VersionEdit::RemoveL0Segment { segment_id: 1 },
         ];
         writer.commit_burst(&edits).unwrap();
-        let recovered = crate::manifest_reader::ManifestReader::recover_with_quality(
-            temp_dir.path(),
-            7,
-        )
-        .unwrap();
+        let recovered =
+            crate::manifest_reader::ManifestReader::recover_with_quality(temp_dir.path(), 7)
+                .unwrap();
         let vs = recovered.version_set.expect("burst replayed");
         assert!(vs.l0.is_empty(), "remove landed");
     }

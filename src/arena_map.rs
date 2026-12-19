@@ -36,23 +36,25 @@ use std::{
     },
     ptr,
     sync::{
+        Arc,
         atomic::{
+            AtomicPtr,
             AtomicU32,
             AtomicU64,
-            AtomicPtr,
             Ordering,
         },
-        Arc,
     },
 };
 
 use bytes::Bytes;
 
-use crate::keypair::{
-    KeyBytes,
-    ValueBytes,
+use crate::{
+    keypair::{
+        KeyBytes,
+        ValueBytes,
+    },
+    utils::Deserializer,
 };
-use crate::utils::Deserializer;
 
 /// Skiplist tower height cap.
 pub(crate) const MAX_HEIGHT: usize = 16;
@@ -76,8 +78,7 @@ unsafe impl Sync for Chunk {}
 
 impl Chunk {
     fn new(size: usize) -> Self {
-        let layout =
-            std::alloc::Layout::from_size_align(size, 64).expect("arena chunk layout");
+        let layout = std::alloc::Layout::from_size_align(size, 64).expect("arena chunk layout");
         // SAFETY: size is nonzero.
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null(), "arena chunk allocation failed");
@@ -246,10 +247,7 @@ impl ArenaMap {
         let height = self.height_of(idx);
         // SAFETY: within the published node's key region.
         unsafe {
-            std::slice::from_raw_parts(
-                self.node_base(idx).add(HEADER_SIZE + 4 * height),
-                key_len,
-            )
+            std::slice::from_raw_parts(self.node_base(idx).add(HEADER_SIZE + 4 * height), key_len)
         }
     }
 
@@ -432,7 +430,6 @@ impl ArenaMap {
         }
         key.write_serialized(key_region);
         val.write_serialized(val_region);
-
 
         let node_key = self.key_slice(idx);
         let (mut preds, mut succs) = self.seek_preds(node_key);
@@ -619,7 +616,7 @@ fn random_height() -> usize {
             // seed once per thread from the hasher's random keys
             s = RandomState::new().build_hasher().finish();
             if s == 0 {
-                s = 0x9E37_79B9_7F4A_7C15;
+                s = 0x9e37_79b9_7f4a_7c15;
             }
         }
         s ^= s << 13;
@@ -827,16 +824,19 @@ mod tests {
             m.put(&k, &v).unwrap();
         }
         let all: Vec<String> = (0..10).map(|i| format!("k-{i:02}")).collect();
-        let ser = |i: u32| {
-            KeyBytes::new(0, Bytes::from(format!("k-{i:02}")), i as u128 + 1).serialize()
-        };
+        let ser =
+            |i: u32| KeyBytes::new(0, Bytes::from(format!("k-{i:02}")), i as u128 + 1).serialize();
         let users = |it: ArenaMapIterator| {
             it.map(|(k, _)| String::from_utf8(k.as_bytes().to_vec()).unwrap())
                 .collect::<Vec<_>>()
         };
 
         assert_eq!(
-            users(ArenaMapIterator::new(m.clone(), Bound::Unbounded, Bound::Unbounded)),
+            users(ArenaMapIterator::new(
+                m.clone(),
+                Bound::Unbounded,
+                Bound::Unbounded
+            )),
             all
         );
         assert_eq!(

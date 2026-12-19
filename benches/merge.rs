@@ -26,7 +26,6 @@ use rand::{
     rng,
 };
 
-
 struct TestData {
     tables: Vec<Memtable>,
     _clock: HybridLogicalClock,

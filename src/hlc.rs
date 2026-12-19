@@ -524,13 +524,14 @@ mod x86_atomic_tests {
             Ordering::Relaxed,
         ];
 
-        // Failure ordering must be no stronger than success and cannot be Release or
-        // AcqRel
+        // Failure ordering must be no stronger than success and cannot be
+        // Release or AcqRel
         let failure_orderings = [Ordering::SeqCst, Ordering::Acquire, Ordering::Relaxed];
 
         for &success_order in &success_orderings {
             for &failure_order in &failure_orderings {
-                // Skip invalid combinations where failure is stronger than success
+                // Skip invalid combinations where failure is stronger than
+                // success
                 if failure_order == Ordering::SeqCst && success_order != Ordering::SeqCst {
                     continue;
                 }

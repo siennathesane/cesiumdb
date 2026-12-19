@@ -46,8 +46,8 @@ fn disk_ids(path: &std::path::Path) -> BTreeSet<u64> {
     let mut ids = BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(path.join("segments")) {
         for e in entries.flatten() {
-            if e.path().is_dir()
-                && let Ok(id) = e.file_name().to_string_lossy().parse::<u64>()
+            if e.path().is_dir() &&
+                let Ok(id) = e.file_name().to_string_lossy().parse::<u64>()
             {
                 ids.insert(id);
             }
@@ -57,8 +57,8 @@ fn disk_ids(path: &std::path::Path) -> BTreeSet<u64> {
         let dir = path.join(format!("L{level}")).join("segments");
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
-                if e.path().is_dir()
-                    && let Ok(id) = e.file_name().to_string_lossy().parse::<u64>()
+                if e.path().is_dir() &&
+                    let Ok(id) = e.file_name().to_string_lossy().parse::<u64>()
                 {
                     ids.insert(id);
                 }
@@ -124,7 +124,10 @@ fn census_cycles(tag: &str, wal: bool, cycles: usize) {
         let db = open_opts(&dir, wal);
         let probe = format!("cycle{cycle}-key000123");
         let got = db.get(probe.as_bytes()).expect("get").is_some();
-        assert!(got, "cycle {cycle}: key written before shutdown must read back");
+        assert!(
+            got,
+            "cycle {cycle}: key written before shutdown must read back"
+        );
         db.close().expect("close");
     }
 

@@ -318,7 +318,8 @@ mod tests {
             "Error string: {}",
             err_str
         );
-        // Note: The error format doesn't include the string parameter in display
+        // Note: The error format doesn't include the string parameter in
+        // display
 
         let err = FsError::NoContiguousSpace;
         assert_eq!(

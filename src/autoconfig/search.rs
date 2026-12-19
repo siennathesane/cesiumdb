@@ -128,7 +128,6 @@ impl CoordinateDescent {
         }
         rounds.push((ParameterCategory::Compaction, compaction_cfgs));
 
-
         rounds
     }
 }

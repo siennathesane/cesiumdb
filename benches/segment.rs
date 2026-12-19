@@ -34,7 +34,6 @@ use criterion::{
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use rand::Rng;
-
 use tempfile::{
     TempDir,
     tempdir,
@@ -255,7 +254,8 @@ fn bench_segment_get(c: &mut Criterion, dir: &TempDir) {
                         (segment, keys)
                     },
                     |(segment, keys)| {
-                        // create reader at the start of each benchmark iteration
+                        // create reader at the start of each benchmark
+                        // iteration
                         let reader = Arc::get_mut(segment).unwrap().new_reader().unwrap();
                         // benchmark: perform random gets
                         let mut rng = rand::rng();

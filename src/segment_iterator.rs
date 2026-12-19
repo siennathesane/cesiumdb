@@ -46,8 +46,8 @@ impl Iterator for SegmentScanIterator {
         }
         // Keep trying until we find a valid entry or exhaust all blocks
         loop {
-            // If we don't have a current block or have reached the end of the current
-            // block, try to load the next block
+            // If we don't have a current block or have reached the end of the
+            // current block, try to load the next block
             if self.current_key_block.is_none() ||
                 self.current_key_index >=
                     self.current_key_block.as_ref().unwrap().num_entries() as usize
@@ -76,7 +76,8 @@ impl Iterator for SegmentScanIterator {
                     let key_bytes = match flag {
                         | EntryFlag::Complete => Bytes::copy_from_slice(data),
                         | EntryFlag::Start => {
-                            // For multi-block keys, we need to read the full key
+                            // For multi-block keys, we need to read the full
+                            // key
                             match self.read_full_key(flag, data) {
                                 | Ok(bytes) => bytes,
                                 | Err(e) => return Some(Err(e)),
@@ -84,12 +85,14 @@ impl Iterator for SegmentScanIterator {
                         },
                         | _ => continue, // Skip middle or end entries
                     };
-                    // Strip the value location metadata (10 bytes: u64 + u16) FIRST
-                    // Keys are stored as:
-                    // [val_block:8][val_entry:2][ns:8][user_key][inverted_ts:16]
-                    // But bounds/deserialize expect: [ns:8][user_key][inverted_ts:16]
+                    // Strip the value location metadata (10 bytes: u64 + u16)
+                    // FIRST Keys are stored as:
+                    // [val_block:8][val_entry:2][ns:8][user_key][inverted_ts:
+                    // 16] But bounds/deserialize expect:
+                    // [ns:8][user_key][inverted_ts:16]
                     let key_data = key_bytes.slice(KEY_DATA_OFFSET..);
-                    // Check if the key is within our range (using stripped key_data)
+                    // Check if the key is within our range (using stripped
+                    // key_data)
                     if !self.is_in_range(&key_data) {
                         continue; // Skip this key (out of range)
                     }
@@ -225,8 +228,8 @@ impl SegmentScanIterator {
     /// Reads a multi-block key using the shared reader helper.
     fn read_full_key(&self, flag: EntryFlag, initial_data: &[u8]) -> Result<Bytes, SegmentError> {
         // Delegate to the reader's shared multi-block entry handler
-        // Note: We use current_block_index - 1 because we've already advanced past the
-        // initial block
+        // Note: We use current_block_index - 1 because we've already advanced
+        // past the initial block
         self.reader
             .read_multiblock_entry(flag, initial_data, self.current_block_index - 1)
     }
@@ -449,7 +452,8 @@ mod tests {
         ];
         // Create blocks and write them
         for (i, (ns, key, value)) in test_keys.iter().enumerate() {
-            // Prepare key data with namespace + key + timestamp (serialized format)
+            // Prepare key data with namespace + key + timestamp (serialized
+            // format)
             let mut full_key = Vec::with_capacity(ns.len() + key.len() + 16);
             full_key.extend_from_slice(ns); // 8 bytes namespace
             full_key.extend_from_slice(key.as_ref()); // user key
@@ -538,9 +542,7 @@ mod tests {
     /// production entry format `[loc:10][ns:8][user][inv_ts:16]`, so bound
     /// positioning within a block is exercised. Value reads resolve to one
     /// shared value entry (tests assert on keys, not values).
-    fn create_multi_entry_block_reader(
-        users: &[&[u8]],
-    ) -> (SegmentReader, tempfile::TempDir) {
+    fn create_multi_entry_block_reader(users: &[&[u8]]) -> (SegmentReader, tempfile::TempDir) {
         let dir = tempdir().expect("failed to create temp dir");
         let key_path = dir.path().join("pos-key-segment");
         let key_map = Arc::new(
@@ -575,7 +577,7 @@ mod tests {
             })
             .expect("failed to write val block");
 
-        let mut key_index = Index::new(1, 0x5EED);
+        let mut key_index = Index::new(1, 0x5eed);
         key_index.inc_block_count(1);
         key_index.insert_item(&ser_key(users[0])[..8 + users[0].len()]);
         let reader = SegmentReader::new(
@@ -596,14 +598,14 @@ mod tests {
         reader
             .scan(lower, upper)
             .filter_map(|r| r.ok())
-            .map(|(k, _)| {
-                String::from_utf8_lossy(&k.as_bytes()[..]).into_owned()
-            })
+            .map(|(k, _)| String::from_utf8_lossy(&k.as_bytes()[..]).into_owned())
             .collect()
     }
 
     fn keys_1_to(n: usize) -> Vec<Vec<u8>> {
-        (1..=n).map(|i| format!("key_{i:03}").into_bytes()).collect()
+        (1..=n)
+            .map(|i| format!("key_{i:03}").into_bytes())
+            .collect()
     }
 
     #[test]
@@ -616,8 +618,7 @@ mod tests {
             Bound::Included(&ser_key(b"key_030")),
             Bound::Unbounded,
         );
-        let expected: Vec<String> =
-            (30..=60).map(|i| format!("key_{i:03}")).collect();
+        let expected: Vec<String> = (30..=60).map(|i| format!("key_{i:03}")).collect();
         assert_eq!(got, expected);
     }
 
@@ -631,8 +632,7 @@ mod tests {
             Bound::Excluded(&ser_key(b"key_030")),
             Bound::Unbounded,
         );
-        let expected: Vec<String> =
-            (31..=60).map(|i| format!("key_{i:03}")).collect();
+        let expected: Vec<String> = (31..=60).map(|i| format!("key_{i:03}")).collect();
         assert_eq!(got, expected);
     }
 
@@ -646,8 +646,7 @@ mod tests {
             Bound::Unbounded,
             Bound::Included(&ser_key(b"key_010")),
         );
-        let expected: Vec<String> =
-            (1..=10).map(|i| format!("key_{i:03}")).collect();
+        let expected: Vec<String> = (1..=10).map(|i| format!("key_{i:03}")).collect();
         assert_eq!(got, expected);
     }
 
@@ -656,11 +655,7 @@ mod tests {
         let keys = keys_1_to(60);
         let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
         let (reader, _dir) = create_multi_entry_block_reader(&users);
-        let got = scan_user_keys(
-            reader,
-            Bound::Included(&ser_key(b"aaa")),
-            Bound::Unbounded,
-        );
+        let got = scan_user_keys(reader, Bound::Included(&ser_key(b"aaa")), Bound::Unbounded);
         assert_eq!(got.len(), 60);
         assert_eq!(got[0], "key_001");
     }
@@ -670,11 +665,7 @@ mod tests {
         let keys = keys_1_to(60);
         let users: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
         let (reader, _dir) = create_multi_entry_block_reader(&users);
-        let got = scan_user_keys(
-            reader,
-            Bound::Included(&ser_key(b"zzz")),
-            Bound::Unbounded,
-        );
+        let got = scan_user_keys(reader, Bound::Included(&ser_key(b"zzz")), Bound::Unbounded);
         assert!(got.is_empty());
     }
 
@@ -689,8 +680,7 @@ mod tests {
             Bound::Included(&ser_key(b"key_0305")),
             Bound::Unbounded,
         );
-        let expected: Vec<String> =
-            (31..=60).map(|i| format!("key_{i:03}")).collect();
+        let expected: Vec<String> = (31..=60).map(|i| format!("key_{i:03}")).collect();
         assert_eq!(got, expected);
     }
 
@@ -701,8 +691,8 @@ mod tests {
         let val_index = Index::new(2, seed);
         let (reader, _dir) = create_scan_test_segment(key_index, val_index);
         // Use a key range where lower > upper
-        // Keys must be serialized format: [ns:8][user_key][timestamp:16], minimum 24
-        // bytes
+        // Keys must be serialized format: [ns:8][user_key][timestamp:16],
+        // minimum 24 bytes
         let mut lower = vec![0u8; 8]; // namespace
         lower.extend_from_slice(b"key_z"); // user key
         lower.extend_from_slice(&[0u8; 16]); // timestamp (16 bytes)
@@ -796,7 +786,8 @@ mod tests {
         // Instead of trying to scan, we'll just verify our test data setup
         // This verifies that we can create properly formatted test segments
         // with different namespaces
-        // Note: indices are now owned by the reader, so we can't check them directly
+        // Note: indices are now owned by the reader, so we can't check them
+        // directly
         assert!(reader.visible_key_blocks > 0, "Expected blocks in segment");
     }
     #[test]
@@ -833,7 +824,8 @@ mod tests {
         let key_index = Index::new(1, seed);
         let val_index = Index::new(2, seed);
         let (reader, _dir) = create_scan_test_segment(key_index, val_index);
-        // Just verify basic properties of our test setup (key index is owned by reader)
+        // Just verify basic properties of our test setup (key index is owned by
+        // reader)
         assert!(
             reader.key_index.write().block_count() > 0,
             "Expected blocks in key index"
@@ -841,24 +833,25 @@ mod tests {
         // Note: We no longer have a val_index since value locations are stored
         // in key metadata
     }
-    // Skip this test for now as it requires deeper changes to handle multi-block
-    // keys properly #[test]
+    // Skip this test for now as it requires deeper changes to handle
+    // multi-block keys properly #[test]
     // fn test_segment_scan_iterator_multi_block_keys() {
     //     let seed = 42i64;
     //     let key_index = Index::new(1, seed);
     //     let val_index = Index::new(2, seed);
     //
-    //     let (reader, _dir) = create_multi_block_segment(&key_index, &val_index);
+    //     let (reader, _dir) = create_multi_block_segment(&key_index,
+    // &val_index);
     //
     //     // Scan all keys
     //     let iter = reader.scan(Bound::Unbounded, Bound::Unbounded);
     //
     //     let results: Vec<_> = iter.collect();
     //
-    //     // We expect to see keys from multi-block entries properly reconstructed
-    //     // This test is a simplification - in a real test we'd need proper
-    // multi-block setup     assert!(results.len() > 0, "Expected at least some
-    // results for multi-block segment"); }
+    //     // We expect to see keys from multi-block entries properly
+    // reconstructed     // This test is a simplification - in a real test we'd
+    // need proper multi-block setup     assert!(results.len() > 0, "Expected at
+    // least some results for multi-block segment"); }
     #[test]
     fn test_segment_scan_iterator_errors() {
         let seed = 42i64;

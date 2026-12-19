@@ -8,9 +8,11 @@
 //! Usage: census_exact <dir> <num_keys> <ops_total> <threads> <seed>
 
 use cesiumdb::DbOptions;
-use rand::rngs::StdRng;
-use rand::Rng;
-use rand::SeedableRng;
+use rand::{
+    Rng,
+    SeedableRng,
+    rngs::StdRng,
+};
 
 fn key_for(idx: u64) -> Vec<u8> {
     let mut key = format!("user{}", idx).into_bytes();
@@ -20,11 +22,17 @@ fn key_for(idx: u64) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = args.get(1).cloned().unwrap_or_else(|| "/tmp/census_db".into());
+    let dir = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "/tmp/census_db".into());
     let num: u64 = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(2_000_000);
     let ops: u64 = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(num);
     let threads: u64 = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(8);
-    let seed: u64 = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(1779858607);
+    let seed: u64 = args
+        .get(5)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1779858607);
 
     // Replay the bench streams: per thread, (idx draw, value draw) pairs,
     // count_per_thread = ops / threads.

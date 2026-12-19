@@ -14,7 +14,10 @@ fn key_for(idx: u64) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = args.get(1).cloned().unwrap_or_else(|| "/tmp/census_db".into());
+    let dir = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "/tmp/census_db".into());
     let num: u64 = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(50_000);
     let threads: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(8);
 
@@ -38,26 +41,28 @@ fn main() {
             let found = found.clone();
             let misses = misses.clone();
             let next = next.clone();
-            s.spawn(move || loop {
-                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
-                if start >= num {
-                    break;
-                }
-                let end = (start + chunk).min(num);
-                let mut local_found = 0u64;
-                let mut local_miss: Vec<u64> = Vec::new();
-                for i in start..end {
-                    if db.get(&key_for(i)).unwrap().is_some() {
-                        local_found += 1;
-                    } else if local_miss.len() < 8 {
-                        local_miss.push(i);
+            s.spawn(move || {
+                loop {
+                    let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= num {
+                        break;
                     }
-                }
-                found.fetch_add(local_found, std::sync::atomic::Ordering::Relaxed);
-                if !local_miss.is_empty() {
-                    let mut m = misses.lock().unwrap();
-                    if m.len() < 64 {
-                        m.push((start, local_miss[0]));
+                    let end = (start + chunk).min(num);
+                    let mut local_found = 0u64;
+                    let mut local_miss: Vec<u64> = Vec::new();
+                    for i in start..end {
+                        if db.get(&key_for(i)).unwrap().is_some() {
+                            local_found += 1;
+                        } else if local_miss.len() < 8 {
+                            local_miss.push(i);
+                        }
+                    }
+                    found.fetch_add(local_found, std::sync::atomic::Ordering::Relaxed);
+                    if !local_miss.is_empty() {
+                        let mut m = misses.lock().unwrap();
+                        if m.len() < 64 {
+                            m.push((start, local_miss[0]));
+                        }
                     }
                 }
             });
@@ -73,7 +78,10 @@ fn main() {
         100.0 * total as f64 / num as f64
     );
     let m = misses.lock().unwrap();
-    println!("first misses (chunk_start, first_missing_in_chunk): {:?}", &m[..m.len().min(32)]);
+    println!(
+        "first misses (chunk_start, first_missing_in_chunk): {:?}",
+        &m[..m.len().min(32)]
+    );
 
     // Sequential missing-range pass (single thread, exact boundaries).
     let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -81,12 +89,12 @@ fn main() {
     for i in 0..num {
         let hit = db.get(&key_for(i)).unwrap().is_some();
         match (hit, run_start) {
-            (false, None) => run_start = Some(i),
-            (true, Some(s)) => {
+            | (false, None) => run_start = Some(i),
+            | (true, Some(s)) => {
                 ranges.push((s, i - 1));
                 run_start = None;
-            }
-            _ => {}
+            },
+            | _ => {},
         }
     }
     if let Some(s) = run_start {

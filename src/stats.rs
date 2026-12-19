@@ -144,7 +144,12 @@ pub(crate) fn record_flush(bytes_written: u64) {
 /// Records one installed compaction's I/O against its input/output levels.
 /// Sessions and plain jobs both funnel through [`crate::compaction::executor`]
 /// installs, so this is the single accounting point.
-pub(crate) fn record_compaction(input_level: u8, output_level: u8, bytes_read: u64, bytes_written: u64) {
+pub(crate) fn record_compaction(
+    input_level: u8,
+    output_level: u8,
+    bytes_read: u64,
+    bytes_written: u64,
+) {
     let read_idx = (input_level as usize).min(MAX_TRACKED_LEVEL);
     let write_idx = (output_level as usize).min(MAX_TRACKED_LEVEL);
     COMPACT_READ_BYTES_BY_LEVEL[read_idx].fetch_add(bytes_read, Ordering::Relaxed);

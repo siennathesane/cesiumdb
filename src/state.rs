@@ -355,7 +355,12 @@ impl DbStorageState {
         if let (Some(path), Some(sweep)) = (&base_path, &sweep_result) {
             let mut max_id = version_manager.peek_next_segment_id();
             for dir in segment_dirs(path) {
-                if let Ok(id) = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").parse::<u64>() {
+                if let Ok(id) = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .parse::<u64>()
+                {
                     max_id = max_id.max(id + 1);
                 }
             }
@@ -366,9 +371,9 @@ impl DbStorageState {
             let _ = path;
         }
 
-        // Initialize segment registry and compaction manager if base_path is provided.
-        // The engine starts AFTER the sweep: a live session's shadow outputs
-        // can never be quarantined out from under a manifest reference.
+        // Initialize segment registry and compaction manager if base_path is
+        // provided. The engine starts AFTER the sweep: a live session's shadow
+        // outputs can never be quarantined out from under a manifest reference.
         let registry = base_path
             .as_ref()
             .map(|path| Arc::new(SegmentRegistry::new(path.as_ref().clone())));
@@ -770,11 +775,10 @@ impl DbStorageState {
     /// 1. Freezes the current memtable (WAL rotation tail closes)
     /// 2. Drains the WAL committer
     /// 3. Joins flusher + sweeper
-    /// 4. WAL off: seals every frozen memtable — with WAL off a memtable's
-    ///    only durability is its flush, so the seal completes a flush
-    ///    already owed (§16). WAL on: NO seal — the WAL replays every acked
-    ///    write at next open; sealing would only create a second recovery
-    ///    copy.
+    /// 4. WAL off: seals every frozen memtable — with WAL off a memtable's only
+    ///    durability is its flush, so the seal completes a flush already owed
+    ///    (§16). WAL on: NO seal — the WAL replays every acked write at next
+    ///    open; sealing would only create a second recovery copy.
     /// 5. Drops the compaction manager, syncs the manifest (poison-inert).
     pub fn shutdown(&mut self) -> Result<(), crate::errs::CesiumError> {
         // R11-4: the closed flag goes up FIRST so parked writers unblock
@@ -830,7 +834,9 @@ impl DbStorageState {
             return Err(CesiumError::ManifestError(e));
         }
         if self.flush_fatal.load(Ordering::Acquire) {
-            return Err(CesiumError::ManifestError(crate::errs::ManifestError::Poisoned));
+            return Err(CesiumError::ManifestError(
+                crate::errs::ManifestError::Poisoned,
+            ));
         }
 
         Ok(())
@@ -899,9 +905,9 @@ impl DbStorageState {
                     return Err(CesiumError::ManifestError(e));
                 },
                 | Err(SealError::Transient(e)) => {
-                    return Err(CesiumError::FsError(FsError::IoError(std::io::Error::other(
-                        format!("seal failed: {e}"),
-                    ))));
+                    return Err(CesiumError::FsError(FsError::IoError(
+                        std::io::Error::other(format!("seal failed: {e}")),
+                    )));
                 },
             }
         }
@@ -939,8 +945,8 @@ enum SealError {
 ///
 /// 1. empty-memtable guard (exists once, here — R1-14);
 /// 2. create the segment pair;
-/// 3. segment-tree fsync — the seal OWNS it (R7-4), gated on the WAL's
-///    attest requirement (the Off-tier skip is unchanged);
+/// 3. segment-tree fsync — the seal OWNS it (R7-4), gated on the WAL's attest
+///    requirement (the Off-tier skip is unchanged);
 /// 4. manifest add via `commit_burst` (one sync, truncating containment —
 ///    R5-8's rollback: on ANY failure the created pair is self-deleted);
 /// 5. one atomic version update;
@@ -964,10 +970,7 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
     }
 
     let segment_id = env.version_manager.next_segment_id();
-    let segment_path = env
-        .base_path
-        .join("segments")
-        .join(segment_id.to_string());
+    let segment_path = env.base_path.join("segments").join(segment_id.to_string());
 
     // 2. create the pair. A failure here leaves a PARTIAL dir on disk
     // (R9-10) — self-delete before returning, or the retry at a new id
@@ -1017,7 +1020,10 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
             key_range: (min_key, max_key),
             size: segment.size_in_bytes(),
         };
-        if let Err(e) = manifest_writer.lock().commit_burst(std::slice::from_ref(&edit)) {
+        if let Err(e) = manifest_writer
+            .lock()
+            .commit_burst(std::slice::from_ref(&edit))
+        {
             // rollback (R5-8): self-delete the created pair and book its
             // bytes to shadow under the flush tag (R6-4c); the retry
             // re-runs the seal at a new id ONLY while the writer is
@@ -1028,10 +1034,10 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
             );
             let _ = std::fs::remove_dir_all(&segment_path);
             return match e {
-                crate::errs::ManifestError::Poisoned => Err(SealError::Fatal(e)),
-                other => Err(SealError::Transient(
-                    crate::errs::SegmentError::IoError(std::io::Error::other(other.to_string())),
-                )),
+                | crate::errs::ManifestError::Poisoned => Err(SealError::Fatal(e)),
+                | other => Err(SealError::Transient(crate::errs::SegmentError::IoError(
+                    std::io::Error::other(other.to_string()),
+                ))),
             };
         }
     }
@@ -1042,8 +1048,7 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
     });
 
     // 6. reclaim signal — post-commit only (R3-7/R7-4)
-    env.sweeper
-        .enqueue(memtable.id(), segment_path.clone());
+    env.sweeper.enqueue(memtable.id(), segment_path.clone());
 
     // R9-12/R2-4: flush counters book on SEAL SUCCESS only — the historical
     // site was inside flush_memtable, before the tree-fsync and commit_burst
@@ -1071,7 +1076,6 @@ fn seal_memtable(env: &FlushEnv, memtable: Arc<Memtable>) -> Result<(), SealErro
     if !frozen.is_empty() && Arc::ptr_eq(&frozen[0], &memtable) {
         frozen.remove(0);
     }
-
 
     tracing::info!(
         segment_id = segment_id,
@@ -1108,7 +1112,8 @@ impl Drop for DbStorageState {
             let _ = handle.join();
         }
 
-        // Drop compaction manager (its Drop impl joins bg_thread + shuts down executor)
+        // Drop compaction manager (its Drop impl joins bg_thread + shuts down
+        // executor)
         self.compaction_manager.take();
     }
 }
@@ -1314,18 +1319,17 @@ fn dir_block_bytes(dir: &Path) -> u64 {
 
 /// The open-time orphan sweep (A9/D5, supersedes the WAL-gated M2c sweep):
 ///
-/// 1. AGE: at a CLEAN open, quarantined dirs whose hour prefix is older
-///    than [`ORPHAN_GRACE_HOURS`] are deleted (recovery material is only
-///    destroyed by a healthy open). Aged entries must parse
-///    `<unix_hours>-<id>` (R7-11); non-parsing entries are left alone and
-///    counted.
+/// 1. AGE: at a CLEAN open, quarantined dirs whose hour prefix is older than
+///    [`ORPHAN_GRACE_HOURS`] are deleted (recovery material is only destroyed
+///    by a healthy open). Aged entries must parse `<unix_hours>-<id>` (R7-11);
+///    non-parsing entries are left alone and counted.
 /// 2. CENSUS: every quarantined dir counts into `orphan_dirs`/`orphan_bytes`
 ///    (block truth) — the operator alarm is the orphan_bytes slope.
 /// 3. QUARANTINE: under ANY replay quality, every unreferenced segment dir
 ///    renames into `orphans/<unix_hours>-<id>.<n>` — the name is
-///    collision-uniquified (R5-6), and a rename failure is a HARD open
-///    error: warn-and-continue is exactly how a collidable stale dir
-///    survives in place.
+///    collision-uniquified (R5-6), and a rename failure is a HARD open error:
+///    warn-and-continue is exactly how a collidable stale dir survives in
+///    place.
 ///
 /// Returns the swept ids (for segment-id init) and the census.
 fn orphan_sweep(
@@ -1334,8 +1338,7 @@ fn orphan_sweep(
     replay_clean: bool,
 ) -> Result<SweepResult, CesiumError> {
     let orphans_dir = base_path.join("orphans");
-    std::fs::create_dir_all(&orphans_dir)
-        .map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
+    std::fs::create_dir_all(&orphans_dir).map_err(|e| CesiumError::FsError(FsError::IoError(e)))?;
 
     let now_hours = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

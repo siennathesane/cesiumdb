@@ -93,9 +93,10 @@ impl SegmentReader {
         key_index: Arc<parking_lot::RwLock<Index>>,
     ) -> Result<Self, SegmentError> {
         let segment_size = key_handle.len();
-        // Read metadata from the end of the file to get the authoritative block count.
-        // Only trust it if the index + metadata fit exactly at the end (properly closed
-        // segment). Otherwise fall back to heuristics for test segments / old files.
+        // Read metadata from the end of the file to get the authoritative block
+        // count. Only trust it if the index + metadata fit exactly at the end
+        // (properly closed segment). Otherwise fall back to heuristics for test
+        // segments / old files.
         let metadata_block_count = if segment_size >= 32 {
             match key_handle.read_range(segment_size - 32..segment_size, |slice| {
                 Metadata::from(Bytes::copy_from_slice(slice))
@@ -124,7 +125,8 @@ impl SegmentReader {
         } else if index_blocks > 0 {
             index_blocks
         } else if segment_size >= DEFAULT_SEGMENT_SIZE as usize {
-            // Large pre-allocated file with 0 blocks in metadata - this is an empty segment
+            // Large pre-allocated file with 0 blocks in metadata - this is an
+            // empty segment
             0
         } else {
             // Small file or test segment - use file size
@@ -261,7 +263,8 @@ impl SegmentReader {
                 buffer.extend_from_slice(&data);
                 let mut current_block_index = val_block_index + 1;
                 let mut found_end = false;
-                // Check if we have more blocks to read - if not, this is corrupted
+                // Check if we have more blocks to read - if not, this is
+                // corrupted
                 if current_block_index >= self.visible_val_blocks {
                     return Err(CorruptedBlock);
                 }
@@ -362,14 +365,15 @@ impl SegmentReader {
         let start_block = match lower_bound {
             | Bound::Included(key) | Bound::Excluded(key) => {
                 // Strip timestamp (last 16 bytes) before index lookup
-                // Index hashes [ns:8][user_key] to map all versions to same block
-                // A bound shorter than a serialized key ([ns:8][user][inv:16],
-                // min 24 bytes) — e.g. a degenerate empty segment range — has
-                // no meaningful index probe; start from the beginning and let
-                // the range filter decide.
+                // Index hashes [ns:8][user_key] to map all versions to same
+                // block A bound shorter than a serialized key
+                // ([ns:8][user][inv:16], min 24 bytes) — e.g. a degenerate
+                // empty segment range — has no meaningful index probe; start
+                // from the beginning and let the range filter decide.
                 if key.len() >= 24 {
                     let key_without_ts = &key[..key.len() - 16];
-                    // Use the index to find the block that would contain this key
+                    // Use the index to find the block that would contain this
+                    // key
                     match self.key_index.read().get_block(key_without_ts) {
                         | Some(block_offset) => block_offset as usize,
                         | None => 0, // Start from the beginning if not found
@@ -377,7 +381,7 @@ impl SegmentReader {
                 } else {
                     0
                 }
-            }
+            },
             | Bound::Unbounded => 0, // Start from the beginning
         };
         SegmentScanIterator::new(self, (lower_bound, upper_bound), start_block)

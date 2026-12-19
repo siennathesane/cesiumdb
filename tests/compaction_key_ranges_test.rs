@@ -24,8 +24,8 @@ fn test_l0_to_l1_compaction_with_key_ranges() {
         db.sync().unwrap();
     }
 
-    // Trigger compaction - if key ranges were empty, overlap detection would fail
-    // and compaction wouldn't work correctly
+    // Trigger compaction - if key ranges were empty, overlap detection would
+    // fail and compaction wouldn't work correctly
     db.compact().unwrap();
 
     // Wait for compaction to complete

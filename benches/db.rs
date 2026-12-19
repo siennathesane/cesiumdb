@@ -23,7 +23,6 @@ use rand::{
     rngs::ThreadRng,
 };
 
-
 static KB: usize = 1024;
 // Test fewer sizes to reduce memory pressure
 static PAYLOAD_SIZES: [usize; 4] = [KB, 4 * KB, 16 * KB, 32 * KB];
@@ -81,7 +80,8 @@ pub fn db_put_batch(c: &mut Criterion) {
                 BenchmarkId::new(format!("batch/{}/size", batch_size), size),
                 size,
                 |b, &size| {
-                    // Create a fresh database for each sub-benchmark to prevent thread accumulation
+                    // Create a fresh database for each sub-benchmark to prevent
+                    // thread accumulation
                     let db = db_builder();
 
                     // Create batch with actual batch_size items

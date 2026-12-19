@@ -139,8 +139,8 @@ struct MetricsCollector {
     scan_count: AtomicU64,
     error_count: AtomicU64,
 
-    // Simple latency histogram (7 buckets: <1µs, 1-10µs, 10-100µs, 100µs-1ms, 1-10ms, 10-100ms,
-    // >100ms)
+    // Simple latency histogram (7 buckets: <1µs, 1-10µs, 10-100µs, 100µs-1ms,
+    // 1-10ms, 10-100ms, >100ms)
     latency_buckets: [AtomicU64; 7],
     min_micros: AtomicU64,
     max_micros: AtomicU64,
@@ -1171,10 +1171,11 @@ fn print_final_report(
 
 // Helper to extract verifier from workload (type erasure workaround)
 fn get_verifier_from_workload(_workload: &Arc<dyn Workload>) -> Option<Arc<ShadowVerifier>> {
-    // Since we can't downcast trait objects easily, we'll use a different approach:
-    // Each workload will need to expose its verifier. For now, we'll skip this
-    // and just not print verification stats (or refactor the workload trait).
-    // TODO: Consider adding a method to Workload trait to expose verifier.
+    // Since we can't downcast trait objects easily, we'll use a different
+    // approach: Each workload will need to expose its verifier. For now, we'll
+    // skip this and just not print verification stats (or refactor the workload
+    // trait). TODO: Consider adding a method to Workload trait to expose
+    // verifier.
     None
 }
 

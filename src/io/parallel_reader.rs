@@ -164,9 +164,9 @@ impl ParallelReader {
             // Read the block from the segment using the internal API
             let offset = task.block_index * BLOCK_SIZE;
 
-            // CRITICAL: Clone the Arc to ensure the Map stays alive during the read
-            // If we just borrow &Arc<Map>, the task could be dropped mid-read causing
-            // SIGBUS
+            // CRITICAL: Clone the Arc to ensure the Map stays alive during the
+            // read If we just borrow &Arc<Map>, the task could be dropped
+            // mid-read causing SIGBUS
             let handle = match task.block_type {
                 | BlockType::Key => Arc::clone(task.reader.key_handle()),
                 | BlockType::Value => Arc::clone(task.reader.val_handle()),
@@ -188,7 +188,8 @@ impl ParallelReader {
                 continue;
             }
 
-            // Read the block data directly to Bytes (zero-copy for read-only maps)
+            // Read the block data directly to Bytes (zero-copy for read-only
+            // maps)
             let bytes = match handle.read_bytes(offset..offset + BLOCK_SIZE) {
                 | Ok(bytes) => bytes,
                 | Err(_) => {
@@ -409,7 +410,8 @@ mod tests {
             let _ = parallel_reader.recv();
         }
 
-        // Check buffer pool stats - Note: buffer pool not currently used in real impl
+        // Check buffer pool stats - Note: buffer pool not currently used in
+        // real impl
         let _stats = parallel_reader.buffer_pool_stats();
 
         parallel_reader.shutdown();

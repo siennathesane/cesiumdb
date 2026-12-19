@@ -356,7 +356,9 @@ mod tests {
     fn test_recover_version_set_no_manifest() {
         let temp_dir = TempDir::new().unwrap();
 
-        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7)
+            .unwrap()
+            .version_set;
         assert!(result.is_none());
     }
 
@@ -369,7 +371,9 @@ mod tests {
             let _writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
         }
 
-        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7)
+            .unwrap()
+            .version_set;
         assert!(result.is_some());
 
         let version = result.unwrap();
@@ -389,7 +393,9 @@ mod tests {
             writer.sync().unwrap();
         }
 
-        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7)
+            .unwrap()
+            .version_set;
         let version = result.unwrap();
         assert_eq!(version.sequence, 123);
     }
@@ -481,7 +487,9 @@ mod tests {
     #[test]
     fn test_missing_manifest_is_fresh_start() {
         let temp_dir = TempDir::new().unwrap();
-        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7).unwrap().version_set;
+        let result = ManifestReader::recover_with_quality(temp_dir.path(), 7)
+            .unwrap()
+            .version_set;
         assert!(
             result.is_none(),
             "missing manifest ⇒ Ok(None): a fresh start"
@@ -495,16 +503,26 @@ mod probe_regress {
     /// navigation (find_segment_for_key_binary) for a scan-visible key.
     #[test]
     fn probe_real_manifest_navigation() {
-        use crate::manifest_reader::ManifestReader;
-        use crate::version::VersionEdit;
+        use crate::{
+            manifest_reader::ManifestReader,
+            version::VersionEdit,
+        };
         let base = std::path::Path::new("/tmp/cesiumdb_read");
         if !base.exists() {
             return; // probe DB absent — nothing to inspect
         }
         let recovered = ManifestReader::recover_with_quality(base, 7).unwrap();
         let version = recovered.version_set.expect("version present");
-        println!("quality={:?} l0={} total_segments={:?}", recovered.quality, version.l0.len(),
-            version.levels.iter().map(|l| l.segments.len()).collect::<Vec<_>>());
+        println!(
+            "quality={:?} l0={} total_segments={:?}",
+            recovered.quality,
+            version.l0.len(),
+            version
+                .levels
+                .iter()
+                .map(|l| l.segments.len())
+                .collect::<Vec<_>>()
+        );
 
         // bookkeeping live-set: pure add/remove accounting, no opens
         let mut reader2 = ManifestReader::open(base).unwrap();
@@ -512,12 +530,18 @@ mod probe_regress {
         let mut live: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut kind_counts = std::collections::BTreeMap::new();
         for e in &edits2 {
-            *kind_counts.entry(format!("{:?}", std::mem::discriminant(e))).or_insert(0) += 1;
+            *kind_counts
+                .entry(format!("{:?}", std::mem::discriminant(e)))
+                .or_insert(0) += 1;
             match e {
-                | VersionEdit::AddL0Segment { segment_id, size, .. } => {
+                | VersionEdit::AddL0Segment {
+                    segment_id, size, ..
+                } => {
                     live.insert(*segment_id, *size);
                 },
-                | VersionEdit::AddSegment { segment_id, size, .. } => {
+                | VersionEdit::AddSegment {
+                    segment_id, size, ..
+                } => {
                     live.insert(*segment_id, *size);
                 },
                 | VersionEdit::RemoveL0Segment { segment_id } => {
@@ -544,7 +568,10 @@ mod probe_regress {
                 level.level_num,
                 level.segments.len(),
                 level.key_ranges.len(),
-                level.key_ranges.first().map(|r| (r.segment_id, r.start.len(), r.end.len()))
+                level
+                    .key_ranges
+                    .first()
+                    .map(|r| (r.segment_id, r.start.len(), r.end.len()))
             );
         }
 
@@ -553,7 +580,12 @@ mod probe_regress {
         key.extend_from_slice(b"user1000000000000000");
         for level in &version.levels {
             let hit = level.find_segment_for_key_binary(&key);
-            println!("L{} binary_search({:?}) = {:?}", level.level_num, key.len(), hit);
+            println!(
+                "L{} binary_search({:?}) = {:?}",
+                level.level_num,
+                key.len(),
+                hit
+            );
         }
     }
 }
@@ -572,10 +604,11 @@ mod probe_regress2 {
             "read_probe_db: quality={:?} l0={:?} per_level={:?}",
             recovered.quality,
             recovered.version_set.as_ref().map(|v| v.l0.len()),
-            recovered
-                .version_set
-                .as_ref()
-                .map(|v| v.levels.iter().map(|l| l.segments.len()).collect::<Vec<_>>())
+            recovered.version_set.as_ref().map(|v| v
+                .levels
+                .iter()
+                .map(|l| l.segments.len())
+                .collect::<Vec<_>>())
         );
         let _ = ManifestReader::open(base);
     }
@@ -585,8 +618,10 @@ mod probe_regress2 {
 mod probe_regress3 {
     #[test]
     fn probe_skipped_segment_reasons() {
-        use crate::manifest_reader::ManifestReader;
-        use crate::version::VersionEdit;
+        use crate::{
+            manifest_reader::ManifestReader,
+            version::VersionEdit,
+        };
         let base = std::path::Path::new("/tmp/cesiumdb_read");
         if !base.exists() {
             return;
@@ -601,9 +636,12 @@ mod probe_regress3 {
                 {
                     let (lvl, sid, empty_range) = match edit {
                         | VersionEdit::AddL0Segment { segment_id, .. } => (0u8, *segment_id, false),
-                        | VersionEdit::AddSegment { level, segment_id, key_range, .. } => {
-                            (*level, *segment_id, key_range.0.is_empty())
-                        },
+                        | VersionEdit::AddSegment {
+                            level,
+                            segment_id,
+                            key_range,
+                            ..
+                        } => (*level, *segment_id, key_range.0.is_empty()),
                         | _ => continue,
                     };
                     // where is the file, if anywhere?
@@ -620,7 +658,10 @@ mod probe_regress3 {
                             break;
                         }
                     }
-                    println!("FAIL L{} seg={} empty_range={} file={} err={}", lvl, sid, empty_range, loc, e);
+                    println!(
+                        "FAIL L{} seg={} empty_range={} file={} err={}",
+                        lvl, sid, empty_range, loc, e
+                    );
                 }
             }
         }

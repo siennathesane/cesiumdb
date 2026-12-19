@@ -9,13 +9,13 @@
 //! KEY-side file (mmap, sequential prefetch), reading each 4 KiB block's
 //! first and last entry keys. From the table:
 //!
-//! - **clean cuts** are boundaries where the dedup prefix (serialized key
-//!   minus the 16-byte inv_ts tail) of `last_key(block i)` differs from
-//!   `first_key(block i+1)` — a version group or tombstone pair cannot
-//!   straddle such a cut, which is what makes per-slice dedup globally
-//!   correct (kills R4-1);
-//! - **range bytes** (S4 booking) interpolate key-side bytes
-//!   block-granularly from the cumulative counters.
+//! - **clean cuts** are boundaries where the dedup prefix (serialized key minus
+//!   the 16-byte inv_ts tail) of `last_key(block i)` differs from
+//!   `first_key(block i+1)` — a version group or tombstone pair cannot straddle
+//!   such a cut, which is what makes per-slice dedup globally correct (kills
+//!   R4-1);
+//! - **range bytes** (S4 booking) interpolate key-side bytes block-granularly
+//!   from the cumulative counters.
 //!
 //! Cost, stated honestly: one key-side sequential pass per input segment
 //! per session, at admission. The key side is the small side of the
@@ -118,9 +118,7 @@ impl FenceTable {
             return true;
         }
         // find the first block whose first_key >= k
-        let idx = self
-            .blocks
-            .partition_point(|b| b.first_key.as_ref() < k);
+        let idx = self.blocks.partition_point(|b| b.first_key.as_ref() < k);
         if idx == 0 {
             // cut before the first key: nothing on the left
             return true;
@@ -133,8 +131,8 @@ impl FenceTable {
         // k. The entries flanking k therefore live in block idx-1 — either
         // both inside it (k within its key span) or split at its boundary.
         let prev = &self.blocks[idx - 1];
-        if let Some(cur) = self.blocks.get(idx)
-            && cur.first_key.as_ref() == k
+        if let Some(cur) = self.blocks.get(idx) &&
+            cur.first_key.as_ref() == k
         {
             // cut exactly at a block boundary: fence-only check
             return dedup_prefix(&prev.last_key) != dedup_prefix(&cur.first_key);
@@ -165,18 +163,14 @@ impl FenceTable {
         if self.blocks.is_empty() {
             return (0, 0);
         }
-        let first = self
-            .blocks
-            .partition_point(|b| b.last_key.as_ref() < start);
-        let last = self
-            .blocks
-            .partition_point(|b| b.first_key.as_ref() < end);
+        let first = self.blocks.partition_point(|b| b.last_key.as_ref() < start);
+        let last = self.blocks.partition_point(|b| b.first_key.as_ref() < end);
         if first >= last {
             return (0, 0);
         }
         let span = &self.blocks[first..last];
-        let key_bytes = span.last().unwrap().cum_key_bytes
-            - if first == 0 {
+        let key_bytes = span.last().unwrap().cum_key_bytes -
+            if first == 0 {
                 0
             } else {
                 self.blocks[first - 1].cum_key_bytes
@@ -184,8 +178,8 @@ impl FenceTable {
         let val_bytes: u64 = span
             .iter()
             .map(|b| {
-                (b.last_val_loc.0.saturating_sub(b.first_val_loc.0) + 1)
-                    * crate::block::BLOCK_SIZE as u64
+                (b.last_val_loc.0.saturating_sub(b.first_val_loc.0) + 1) *
+                    crate::block::BLOCK_SIZE as u64
             })
             .sum();
         (key_bytes, val_bytes)
@@ -204,9 +198,7 @@ impl FenceTable {
     pub fn clean_boundaries(&self) -> impl Iterator<Item = &Bytes> {
         self.blocks
             .windows(2)
-            .filter(|w| {
-                dedup_prefix(&w[0].last_key) != dedup_prefix(&w[1].first_key)
-            })
+            .filter(|w| dedup_prefix(&w[0].last_key) != dedup_prefix(&w[1].first_key))
             .map(|w| &w[1].first_key)
     }
 
@@ -275,8 +267,8 @@ pub(crate) fn cut_clean_global(
     }
     let q = dedup_prefix(c);
     for (table, seg) in tables {
-        if let Some(key) = table.find_prefix_key(seg, q)
-            && key.as_ref() < c
+        if let Some(key) = table.find_prefix_key(seg, q) &&
+            key.as_ref() < c
         {
             return false;
         }
@@ -400,15 +392,18 @@ fn cache() -> &'static FenceCache {
 /// Memoized [`scan_fence`].
 pub(crate) fn fence_for(segment: &Arc<Segment>) -> Arc<FenceTable> {
     let key = Arc::as_ptr(segment) as usize;
-    if let Some((weak, table)) = cache().map.lock().expect("fence cache").get(&key)
-        && weak.upgrade().is_some()
+    if let Some((weak, table)) = cache().map.lock().expect("fence cache").get(&key) &&
+        weak.upgrade().is_some()
     {
         return Arc::clone(table);
     }
     let table = Arc::new(scan_fence(segment));
     let mut map = cache().map.lock().expect("fence cache");
     let mut order = cache().order.lock().expect("fence cache order");
-    map.insert(key, (std::sync::Arc::downgrade(segment), Arc::clone(&table)));
+    map.insert(
+        key,
+        (std::sync::Arc::downgrade(segment), Arc::clone(&table)),
+    );
     order.push(key);
     if order.len() > cache().capacity {
         let evict = order.remove(0);
@@ -493,7 +488,9 @@ mod tests {
         std::fs::create_dir_all(&seg_dir).unwrap();
         let builder = crate::segment_builder::SegmentBuilder::new(seg_dir.clone()).unwrap();
         let seed = 7;
-        let segment = builder.new_segment(30, seed, crate::segment::DEFAULT_SEGMENT_SIZE).unwrap();
+        let segment = builder
+            .new_segment(30, seed, crate::segment::DEFAULT_SEGMENT_SIZE)
+            .unwrap();
         let seg_arc = match Arc::try_unwrap(segment) {
             | Ok(s) => s,
             | Err(_) => panic!("fresh segment must be uniquely owned"),
@@ -566,11 +563,7 @@ mod tests {
     /// The group's byte-largest key (the oldest version), read from the
     /// segment — used only by the test above to pick a strictly-interior
     /// cut.
-    fn table_find_group_max(
-        table: &FenceTable,
-        seg: &Segment,
-        q: &[u8],
-    ) -> Bytes {
+    fn table_find_group_max(table: &FenceTable, seg: &Segment, q: &[u8]) -> Bytes {
         // scan blocks for prefix q's block, then read entries
         for (i, b) in table.blocks.iter().enumerate() {
             if dedup_prefix(&b.first_key) <= q && q <= dedup_prefix(&b.last_key) {
@@ -583,9 +576,9 @@ mod tests {
                 let block = ReadOnlyBlock::deserialize(bytes);
                 let mut max = None;
                 for j in 0..block.num_entries() as usize {
-                    if let Some((flag, entry)) = block.get(j)
-                        && flag == EntryFlag::Complete
-                        && entry.len() >= 27
+                    if let Some((flag, entry)) = block.get(j) &&
+                        flag == EntryFlag::Complete &&
+                        entry.len() >= 27
                     {
                         let key = &entry[10..];
                         if dedup_prefix(key) == q {
@@ -629,7 +622,10 @@ mod tests {
         let b = mk(2, &["a", "hot", "j"], 1_000);
         let ta = scan_fence(&a);
         let tb = scan_fence(&b);
-        let tables = vec![(Arc::new(ta), Arc::clone(&a)), (Arc::new(tb), Arc::clone(&b))];
+        let tables = vec![
+            (Arc::new(ta), Arc::clone(&a)),
+            (Arc::new(tb), Arc::clone(&b)),
+        ];
 
         let q = {
             let mut v = DEFAULT_NS.to_le_bytes().to_vec();

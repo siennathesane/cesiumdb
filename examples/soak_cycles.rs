@@ -21,7 +21,12 @@ fn census(db: &cesiumdb::Db, cycles: usize, from: u64, step: u64, count: u64) ->
         if db.get(&key_for(idx)).unwrap().is_some() {
             found += 1;
         } else {
-            println!("MISS cycle={} idx={} key={:?}", cycles, idx, String::from_utf8_lossy(&key_for(idx)));
+            println!(
+                "MISS cycle={} idx={} key={:?}",
+                cycles,
+                idx,
+                String::from_utf8_lossy(&key_for(idx))
+            );
         }
         let _ = cycles;
     }

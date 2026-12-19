@@ -55,11 +55,11 @@ impl super::WalManager {
     ///    liveness: log, retain the WAL file, retry next pass.
     /// 2. contiguity: every generation between gc_next and N must be absent
     ///    (already unlinked or never created) before N may be unlinked; N ≥
-    ///    active generation ⇒ defer (liveness guard: the leader may still
-    ///    hold the file open for stragglers).
-    /// 3. HIGHWATER write + fdatasync + dir fsync — all under the gc mutex
-    ///    so HIGHWATER is single-writer end to end. Any error ⇒ keep file,
-    ///    retry (correctness-neutral; replay is idempotent).
+    ///    active generation ⇒ defer (liveness guard: the leader may still hold
+    ///    the file open for stragglers).
+    /// 3. HIGHWATER write + fdatasync + dir fsync — all under the gc mutex so
+    ///    HIGHWATER is single-writer end to end. Any error ⇒ keep file, retry
+    ///    (correctness-neutral; replay is idempotent).
     /// 4. fdatasync every part of the file (Group/Off tails).
     /// 5. unlink every part; fsync wal dir.
     fn run_gc_passes(&self) {

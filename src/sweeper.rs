@@ -21,11 +21,11 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
+        Arc,
         atomic::{
             AtomicBool,
             Ordering,
         },
-        Arc,
     },
     thread,
     time::Duration,
@@ -130,12 +130,14 @@ mod tests {
     fn sealed_segment(base: &std::path::Path, id: u64) -> PathBuf {
         use crate::{
             compact::flush_memtable,
-            hlc::HLC,
-            hlc::HybridLogicalClock,
+            hlc::{
+                HLC,
+                HybridLogicalClock,
+            },
             keypair::{
+                DEFAULT_NS,
                 KeyBytes,
                 ValueBytes,
-                DEFAULT_NS,
             },
             memtable::Memtable,
         };
@@ -146,7 +148,11 @@ mod tests {
         let key = format!("key-{id}");
         memtable
             .put(
-                KeyBytes::new(DEFAULT_NS, Bytes::from(key.clone()), HybridLogicalClock::new().time()),
+                KeyBytes::new(
+                    DEFAULT_NS,
+                    Bytes::from(key.clone()),
+                    HybridLogicalClock::new().time(),
+                ),
                 ValueBytes::new(DEFAULT_NS, Bytes::from(format!("value-{id}"))),
             )
             .unwrap();
@@ -187,7 +193,10 @@ mod tests {
         let handle = sweeper.spawn(Some(Arc::clone(&wal)), Arc::clone(&shutdown));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while wal_dir.join(format::file_name(0)).exists() {
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for reclaim");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for reclaim"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         shutdown.store(true, Ordering::Release);
@@ -215,6 +224,9 @@ mod tests {
         sweeper.run(None, &shutdown);
 
         // no WAL: the segment dir is untouched by the sweeper
-        assert!(seg_check.exists(), "reclaim-only sweeper without a wal does nothing");
+        assert!(
+            seg_check.exists(),
+            "reclaim-only sweeper without a wal does nothing"
+        );
     }
 }

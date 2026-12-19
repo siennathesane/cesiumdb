@@ -5,7 +5,6 @@
 //! `--features count_allocs`, which also swaps the crate's mimalloc
 //! global allocator for the counting allocator defined below).
 
-
 #[cfg(all(test, feature = "count_allocs"))]
 mod alloc_tests {
     //! Steady-state allocation gate (run with --features count_allocs):
@@ -17,14 +16,16 @@ mod alloc_tests {
         time::Duration,
     };
 
-    use crate::count_alloc::{
-        reset,
-        thread_count,
-    };
-    use crate::wal::{
-        WalManager,
-        WalOptions,
-        WalSyncMode,
+    use crate::{
+        count_alloc::{
+            reset,
+            thread_count,
+        },
+        wal::{
+            WalManager,
+            WalOptions,
+            WalSyncMode,
+        },
     };
 
     fn temp_wal_dir(tag: &str) -> std::path::PathBuf {
@@ -49,8 +50,9 @@ mod alloc_tests {
         }
     }
 
-    use crate::wal::format::WalOp;
     use bytes::Bytes;
+
+    use crate::wal::format::WalOp;
 
     fn put(ns: u64, ts: u128, key: &[u8], value: &[u8]) -> WalOp {
         WalOp::Put {
@@ -68,14 +70,7 @@ mod alloc_tests {
         let dir = temp_wal_dir("zero_alloc");
         let lock = WalManager::acquire_lock(&dir).unwrap();
         let wal = Arc::new(
-            WalManager::open(
-                dir.clone(),
-                opts(WalSyncMode::Group),
-                lock,
-                0,
-                None,
-            )
-            .unwrap(),
+            WalManager::open(dir.clone(), opts(WalSyncMode::Group), lock, 0, None).unwrap(),
         );
 
         // warmup: slots, scratch, frame buffer, timers
@@ -129,14 +124,7 @@ mod alloc_tests {
         let dir = temp_wal_dir("alloc_trace");
         let lock = WalManager::acquire_lock(&dir).unwrap();
         let wal = Arc::new(
-            WalManager::open(
-                dir.clone(),
-                opts(WalSyncMode::Group),
-                lock,
-                0,
-                None,
-            )
-            .unwrap(),
+            WalManager::open(dir.clone(), opts(WalSyncMode::Group), lock, 0, None).unwrap(),
         );
         for i in 0..200u64 {
             wal.append(
@@ -154,6 +142,3 @@ mod alloc_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
-
-
-

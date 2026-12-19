@@ -418,7 +418,11 @@ pub fn encode_batch_kv(batch: &[(KeyBytes, ValueBytes)]) -> Bytes {
         .iter()
         .map(|(k, v)| {
             let key_len = 1 + 8 + 16 + 4 + k.as_bytes().len() + 1;
-            let val_len = if v.is_tombstone() { 4 } else { 4 + v.as_bytes().len() };
+            let val_len = if v.is_tombstone() {
+                4
+            } else {
+                4 + v.as_bytes().len()
+            };
             key_len + val_len
         })
         .sum();
@@ -838,62 +842,60 @@ pub fn scan_file(
 #[cfg(test)]
 mod tests {
 
-        /// The direct batch encoder must be byte-identical to the WalOp
-        /// encoder — replay cannot tell which write path produced a record.
-        #[test]
-        fn append_batch_encoding_matches_walop_encoding() {
-            use crate::{
-                keypair::{
-                    DEFAULT_NS,
-                    KeyBytes,
-                    ValueBytes,
-                },
-            };
-            use bytes::Bytes;
+    /// The direct batch encoder must be byte-identical to the WalOp
+    /// encoder — replay cannot tell which write path produced a record.
+    #[test]
+    fn append_batch_encoding_matches_walop_encoding() {
+        use bytes::Bytes;
 
-            let mut batch = Vec::new();
-            let mut ops = Vec::new();
-            for i in 0..50u64 {
-                let user = format!("k{i}");
-                let key = Bytes::from(user.clone());
-                let ts = 1000 + i as u128;
-                if i % 7 == 3 {
-                    batch.push((
-                        KeyBytes::new(DEFAULT_NS, key.clone(), ts),
-                        ValueBytes::new_tombstone(DEFAULT_NS),
-                    ));
-                    ops.push(WalOp::Delete {
-                        ns: DEFAULT_NS,
-                        ts,
-                        key,
-                    });
-                } else {
-                    let value = Bytes::from(format!("value-{i}"));
-                    batch.push((
-                        KeyBytes::new(DEFAULT_NS, key.clone(), ts),
-                        ValueBytes::new(DEFAULT_NS, value.clone()),
-                    ));
-                    ops.push(WalOp::Put {
-                        ns: DEFAULT_NS,
-                        ts,
-                        key,
-                        value,
-                    });
-                }
+        use crate::keypair::{
+            DEFAULT_NS,
+            KeyBytes,
+            ValueBytes,
+        };
+
+        let mut batch = Vec::new();
+        let mut ops = Vec::new();
+        for i in 0..50u64 {
+            let user = format!("k{i}");
+            let key = Bytes::from(user.clone());
+            let ts = 1000 + i as u128;
+            if i % 7 == 3 {
+                batch.push((
+                    KeyBytes::new(DEFAULT_NS, key.clone(), ts),
+                    ValueBytes::new_tombstone(DEFAULT_NS),
+                ));
+                ops.push(WalOp::Delete {
+                    ns: DEFAULT_NS,
+                    ts,
+                    key,
+                });
+            } else {
+                let value = Bytes::from(format!("value-{i}"));
+                batch.push((
+                    KeyBytes::new(DEFAULT_NS, key.clone(), ts),
+                    ValueBytes::new(DEFAULT_NS, value.clone()),
+                ));
+                ops.push(WalOp::Put {
+                    ns: DEFAULT_NS,
+                    ts,
+                    key,
+                    value,
+                });
             }
-
-            let direct = encode_batch_kv(&batch);
-            let via_ops = encode_batch(&ops);
-            assert_eq!(direct, via_ops, "encoders diverged");
-
-            // the in-place slot-pool encoders must be byte-identical too
-            let mut buf = Vec::new();
-            encode_batch_kv_into(&batch, &mut buf);
-            assert_eq!(buf, direct, "encode_batch_kv_into diverged");
-            encode_batch_into(&ops, &mut buf);
-            assert_eq!(buf, via_ops, "encode_batch_into diverged");
         }
 
+        let direct = encode_batch_kv(&batch);
+        let via_ops = encode_batch(&ops);
+        assert_eq!(direct, via_ops, "encoders diverged");
+
+        // the in-place slot-pool encoders must be byte-identical too
+        let mut buf = Vec::new();
+        encode_batch_kv_into(&batch, &mut buf);
+        assert_eq!(buf, direct, "encode_batch_kv_into diverged");
+        encode_batch_into(&ops, &mut buf);
+        assert_eq!(buf, via_ops, "encode_batch_into diverged");
+    }
 
     use super::*;
 

@@ -216,7 +216,8 @@ impl Index {
             new_bloom.insert(hash);
         }
 
-        // Sort and dedup by hash (keep first occurrence for block_offset_entries)
+        // Sort and dedup by hash (keep first occurrence for
+        // block_offset_entries)
         hashes.sort_unstable_by_key(|(h, _)| *h);
         hashes.dedup_by_key(|(h, _)| *h);
 
@@ -823,7 +824,11 @@ mod tests {
             })
             .collect();
 
-        index.rebuild_bloom_from_keys(keys.iter().enumerate().map(|(i, k)| (k.as_slice(), i as u64)));
+        index.rebuild_bloom_from_keys(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_slice(), i as u64)),
+        );
 
         // pre-serialization: every key must be contained
         for key in &keys {
@@ -1038,8 +1043,8 @@ mod tests {
 
     #[test]
     fn test_get_namespace_block_searches_by_namespace_not_block() {
-        // This test specifically validates that the function searches by namespace
-        // and not by block offset, which was the bug.
+        // This test specifically validates that the function searches by
+        // namespace and not by block offset, which was the bug.
         let seed = 100;
         let mut index = Index::new(1, seed);
 
@@ -1075,8 +1080,8 @@ mod tests {
             "Should find namespace 300 at block 2"
         );
 
-        // These should not be found (proving we're searching by namespace, not block
-        // offset)
+        // These should not be found (proving we're searching by namespace, not
+        // block offset)
         assert_eq!(
             index.get_namespace_block(1),
             None,
@@ -1094,8 +1099,9 @@ mod tests {
         );
 
         // More specifically, test that we're NOT finding by block values
-        // If the bug existed and we searched by the second field (block offset),
-        // searching for "1" might incorrectly find the entry for namespace 50
+        // If the bug existed and we searched by the second field (block
+        // offset), searching for "1" might incorrectly find the entry for
+        // namespace 50
         assert_eq!(
             index.get_namespace_block(49),
             None,
@@ -1110,8 +1116,9 @@ mod tests {
 
     #[test]
     fn test_get_namespace_block_returns_from_correct_array() {
-        // This test validates that the function returns values from ns_offset_entries
-        // and not from block_offset_entries, which was part of the bug
+        // This test validates that the function returns values from
+        // ns_offset_entries and not from block_offset_entries, which was part
+        // of the bug
         let seed = 100;
         let mut index = Index::new(1, seed);
 

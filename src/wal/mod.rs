@@ -20,20 +20,20 @@
 //!
 //! Two invariants carry the correctness of the handoff:
 //!
-//! - **Quiet-release (normative):** the tenure guard is dropped only inside
-//!   a queue critical section that verified the pending queue is empty and
-//!   no rotation/forced-fsync flag is pending. Any record pushed after that
-//!   check finds the tenure free and leads its own group — no lost record,
-//!   no stranded queue.
-//! - **Wake discipline:** watermark publishes are Release `fetch_max`es on
-//!   the `written_lsn`/`durable_lsn` atomics; waiters check them lock-free
-//!   (a bounded spin, then a `done_cv` park). Waiters are woken only by the
-//!   events that can complete them: tenure release, a durable advance,
-//!   failure, or shutdown. A publish never wakes the park herd.
-//! - **Flag-only rotation:** `request_rotate` never touches files (callers
-//!   hold the outer state mutex); the flag is consumed from a leader's
-//!   snapshot, from `sync_tail`, or from the shutdown drain — all of which
-//!   self-lead when the tenure is free.
+//! - **Quiet-release (normative):** the tenure guard is dropped only inside a
+//!   queue critical section that verified the pending queue is empty and no
+//!   rotation/forced-fsync flag is pending. Any record pushed after that check
+//!   finds the tenure free and leads its own group — no lost record, no
+//!   stranded queue.
+//! - **Wake discipline:** watermark publishes are Release `fetch_max`es on the
+//!   `written_lsn`/`durable_lsn` atomics; waiters check them lock-free (a
+//!   bounded spin, then a `done_cv` park). Waiters are woken only by the events
+//!   that can complete them: tenure release, a durable advance, failure, or
+//!   shutdown. A publish never wakes the park herd.
+//! - **Flag-only rotation:** `request_rotate` never touches files (callers hold
+//!   the outer state mutex); the flag is consumed from a leader's snapshot,
+//!   from `sync_tail`, or from the shutdown drain — all of which self-lead when
+//!   the tenure is free.
 //!
 //! Measured note (2026-09-24, superseded committer-thread design): a 200 µs
 //! group-linger window REDUCED Group throughput 27.1K → 17.2K ops/s — under
@@ -53,11 +53,10 @@
 mod gc;
 mod recovery;
 
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, feature = "count_allocs"))]
 mod alloc_gate;
-
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::VecDeque,
@@ -727,13 +726,7 @@ impl WalManager {
         let shared_for_thread = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("wal-writer".into())
-            .spawn(move || {
-                Self::writer_loop(
-                    shared_for_thread,
-                    resume_active,
-                    active_memtable_id,
-                )
-            })
+            .spawn(move || Self::writer_loop(shared_for_thread, resume_active, active_memtable_id))
             .map_err(|e| {
                 CesiumError::InitializationError(format!("cannot spawn wal writer: {e}"))
             })?;
@@ -839,7 +832,6 @@ impl WalManager {
             });
             lsn
         };
-
 
         // All file writes belong to the wal-writer thread (SM-W): wake it,
         // then wait for this record's tier watermark.
@@ -1104,15 +1096,14 @@ impl WalManager {
                     // always true here; a queue-checking predicate is the
                     // only thing that lets the writer wake for appends.
                     // Group idle-tail fsync falls due ⇒ wake too
-                    while q.pending.is_empty()
-                        && !q.forced_fsync
-                        && !shared.shutdown.load(Ordering::Acquire)
-                        && !(mode == WalSyncMode::Group
-                            && state.active.is_some()
-                            && shared.written_lsn.load(Ordering::Acquire)
-                                > shared.durable_lsn.load(Ordering::Acquire)
-                            && state.last_fsync.elapsed()
-                                >= shared.opts.fsync_interval)
+                    while q.pending.is_empty() &&
+                        !q.forced_fsync &&
+                        !shared.shutdown.load(Ordering::Acquire) &&
+                        !(mode == WalSyncMode::Group &&
+                            state.active.is_some() &&
+                            shared.written_lsn.load(Ordering::Acquire) >
+                                shared.durable_lsn.load(Ordering::Acquire) &&
+                            state.last_fsync.elapsed() >= shared.opts.fsync_interval)
                     {
                         shared.staged_cv.wait_for(&mut q, idle_tick);
                     }
@@ -1125,9 +1116,7 @@ impl WalManager {
                     // hold ~µs and smooths the disk write pattern too. The
                     // writer loop just comes back for the next chunk.
                     let mut drained_bytes = 0usize;
-                    while !q.pending.is_empty()
-                        && drained_bytes < WAL_GROUP_CHUNK_BYTES
-                    {
+                    while !q.pending.is_empty() && drained_bytes < WAL_GROUP_CHUNK_BYTES {
                         let rec = q.pending.pop_front().unwrap();
                         drained_bytes += rec.payload.len();
                         staging.push(rec);
@@ -1149,9 +1138,7 @@ impl WalManager {
                     // with an empty group rotates EARLY, and a later
                     // tag-straddling straggler would land in the wrong
                     // generation's file (wrong memtable on replay).
-                    rotate_to = if !staging.is_empty()
-                        || (shutdown_now && !q.closed)
-                    {
+                    rotate_to = if !staging.is_empty() || (shutdown_now && !q.closed) {
                         q.rotate_to.take().unwrap_or(0)
                     } else {
                         0
@@ -1168,9 +1155,7 @@ impl WalManager {
                         if let Some(af) = state.active.take() {
                             let _ = shared.io.sync_data(&af.file);
                         }
-                        shared
-                            .active_generation
-                            .store(u64::MAX, Ordering::Release);
+                        shared.active_generation.store(u64::MAX, Ordering::Release);
                         q.closed = true;
                         shared.done_cv.notify_all();
                         shared.space_cv.notify_all();
@@ -1190,11 +1175,11 @@ impl WalManager {
                 // bytes remain — bound the power-loss window even when
                 // writes have stopped.
                 if staging.is_empty() && rotate_to == 0 && !force_fsync {
-                    if mode == WalSyncMode::Group
-                        && state.active.is_some()
-                        && shared.written_lsn.load(Ordering::Acquire)
-                            > shared.durable_lsn.load(Ordering::Acquire)
-                        && state.last_fsync.elapsed() >= shared.opts.fsync_interval
+                    if mode == WalSyncMode::Group &&
+                        state.active.is_some() &&
+                        shared.written_lsn.load(Ordering::Acquire) >
+                            shared.durable_lsn.load(Ordering::Acquire) &&
+                        state.last_fsync.elapsed() >= shared.opts.fsync_interval
                     {
                         if Self::fsync_active(&shared, &mut state.active) {
                             let w = shared.written_lsn.load(Ordering::Acquire);
@@ -1228,11 +1213,11 @@ impl WalManager {
                 // Group: interval fsync after a group when the window
                 // elapsed (under load this is the per-group bound; the
                 // idle-tail check above covers between groups).
-                if mode == WalSyncMode::Group
-                    && state.last_fsync.elapsed() >= shared.opts.fsync_interval
-                    && shared.written_lsn.load(Ordering::Acquire)
-                        > shared.durable_lsn.load(Ordering::Acquire)
-                    && Self::fsync_active(&shared, &mut state.active)
+                if mode == WalSyncMode::Group &&
+                    state.last_fsync.elapsed() >= shared.opts.fsync_interval &&
+                    shared.written_lsn.load(Ordering::Acquire) >
+                        shared.durable_lsn.load(Ordering::Acquire) &&
+                    Self::fsync_active(&shared, &mut state.active)
                 {
                     let w = shared.written_lsn.load(Ordering::Acquire);
                     shared.durable_lsn.fetch_max(w, Ordering::Release);
@@ -1293,7 +1278,6 @@ impl WalManager {
         staging.sort_by_key(|r| r.target);
         let split = staging.partition_point(|r| r.target <= state.active_id);
 
-
         let mut write_error: Option<WalError> = None;
 
         // lazy creation for fresh DBs
@@ -1320,7 +1304,10 @@ impl WalManager {
                 match framed_len {
                     | Ok(len) => {
                         af.logical_len += len as u64;
-                        shared.metrics.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+                        shared
+                            .metrics
+                            .bytes_written
+                            .fetch_add(len as u64, Ordering::Relaxed);
                         outcome.wrote = true;
                         written_slots.push(std::mem::take(&mut record.payload));
                     },
@@ -1400,7 +1387,10 @@ impl WalManager {
                 match framed_len {
                     | Ok(len) => {
                         af.logical_len += len as u64;
-                        shared.metrics.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+                        shared
+                            .metrics
+                            .bytes_written
+                            .fetch_add(len as u64, Ordering::Relaxed);
                         outcome.wrote = true;
                         written_slots.push(std::mem::take(&mut record.payload));
                     },
@@ -1555,9 +1545,3 @@ pub(crate) fn fsync_segment_tree(segment_dir: &Path, io: &dyn WalIo) -> io::Resu
     }
     Ok(())
 }
-
-
-
-
-
-

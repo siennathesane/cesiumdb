@@ -115,7 +115,6 @@ impl DbOptions {
         self
     }
 
-
     /// Sets the maximum number of memtables before blocking writes.
     ///
     /// This is the num_memtable_limit parameter.

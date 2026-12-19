@@ -242,7 +242,11 @@ impl BenchmarkResult {
         // found/sec is NOT the rate — a low-hit-rate workload would otherwise
         // underreport reads by the miss ratio. "(X of Y found)" only appears
         // when hits were tracked.
-        let rate_label = if self.found > 0 { "reads/sec" } else { "ops/sec" };
+        let rate_label = if self.found > 0 {
+            "reads/sec"
+        } else {
+            "ops/sec"
+        };
         let found_suffix = if self.found > 0 {
             format!(" ({} of {} found)", self.found, self.ops)
         } else {
@@ -402,13 +406,13 @@ fn run_workers(
                 let mut lat = LocalLatencies::new();
                 let mut done = 0u64;
                 loop {
-                    if let Some(count) = count_per_thread
-                        && done >= count
+                    if let Some(count) = count_per_thread &&
+                        done >= count
                     {
                         break;
                     }
-                    if let Some(deadline) = deadline
-                        && Instant::now() >= deadline
+                    if let Some(deadline) = deadline &&
+                        Instant::now() >= deadline
                     {
                         break;
                     }
@@ -891,7 +895,12 @@ fn run_waitforcompaction(db: &Arc<Db>, args: &Args) {
     }
 }
 
-fn run_benchmark(bench_name: &str, db: &Arc<Db>, args: &Args, user_bytes: u64) -> Option<BenchmarkResult> {
+fn run_benchmark(
+    bench_name: &str,
+    db: &Arc<Db>,
+    args: &Args,
+    user_bytes: u64,
+) -> Option<BenchmarkResult> {
     match bench_name {
         | "fillseq" => Some(run_fillseq(db, args)),
         | "fillrandom" => Some(run_fillrandom(db, args, "fillrandom")),
