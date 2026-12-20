@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Write-stall telemetry, split by source (design M0 / COMPACTION_REPORT
-//! finding F6): the L0-stop gate and the frozen-memtable-capacity gate are
-//! different failure modes with different fixes. Conflating them made stall
-//! attribution impossible — every conclusion about stalls had to be inferred
-//! from tail latencies.
+//! finding F6): the gates are different failure modes with different fixes.
+//! Conflating them made stall attribution impossible — every conclusion
+//! about stalls had to be inferred from tail latencies.
+//!
+//! The L0-stop source (and its telemetry fields, which read zero) returns
+//! with the compaction redesign.
 
 use std::{
     sync::atomic::{
@@ -38,10 +40,6 @@ impl StallMetrics {
     /// to the matching exit.
     pub fn enter(&self, source: StallSource) -> StallGuard<'_> {
         match source {
-            | StallSource::L0Stop => {
-                self.l0_stop_events.fetch_add(1, Ordering::Relaxed);
-                self.l0_stop_writers.fetch_add(1, Ordering::Relaxed);
-            },
             | StallSource::Frozen => {
                 self.frozen_events.fetch_add(1, Ordering::Relaxed);
                 self.frozen_writers.fetch_add(1, Ordering::Relaxed);
@@ -57,10 +55,6 @@ impl StallMetrics {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StallSource {
-    /// The compaction-driven write rail — unlit while compaction is being
-    /// redesigned; kept for the public `StallSnapshot` shape.
-    #[allow(dead_code)]
-    L0Stop,
     Frozen,
 }
 
@@ -76,12 +70,6 @@ impl Drop for StallGuard<'_> {
     fn drop(&mut self) {
         let ns = self.entered.elapsed().as_nanos() as u64;
         match self.source {
-            | StallSource::L0Stop => {
-                self.metrics.l0_stop_writers.fetch_sub(1, Ordering::Relaxed);
-                self.metrics
-                    .l0_stop_ns_total
-                    .fetch_add(ns, Ordering::Relaxed);
-            },
             | StallSource::Frozen => {
                 self.metrics.frozen_writers.fetch_sub(1, Ordering::Relaxed);
                 self.metrics
@@ -124,18 +112,18 @@ mod tests {
     fn enter_exit_accumulates_per_source() {
         let m = StallMetrics::default();
         {
-            let g = m.enter(StallSource::L0Stop);
-            let _ = &g;
+            let _g = m.enter(StallSource::Frozen);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        {
-            let _g = m.enter(StallSource::Frozen);
-        }
         let s = m.snapshot();
-        assert_eq!(s.l0_stop_events, 1);
-        assert_eq!(s.l0_stop_writers, 0, "gauge released on drop");
-        assert!(s.l0_stop_ns_total > 0);
         assert_eq!(s.frozen_events, 1);
-        assert_eq!(s.frozen_writers, 0);
+        assert_eq!(s.frozen_writers, 0, "gauge released on drop");
+        assert!(s.frozen_ns_total > 0);
+        // the L0-stop rail is unlit while compaction is being redesigned:
+        // its telemetry stays pinned at zero (a nonzero cell means a booking
+        // site came back without the engine)
+        assert_eq!(s.l0_stop_events, 0);
+        assert_eq!(s.l0_stop_writers, 0);
+        assert_eq!(s.l0_stop_ns_total, 0);
     }
 }

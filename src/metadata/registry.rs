@@ -32,10 +32,6 @@ use crate::segment::Segment;
 /// - A delete queue for segments that should be removed
 /// - Physical file deletion when segments are no longer referenced
 pub(crate) struct SegmentRegistry {
-    /// Base path for the database (used to compute segment paths if not
-    /// explicitly stored)
-    base_path: PathBuf,
-
     /// Currently live segment IDs (in the current version)
     live_segments: RwLock<HashSet<u64>>,
 
@@ -56,9 +52,8 @@ pub(crate) struct SegmentRegistry {
 
 impl SegmentRegistry {
     /// Creates a new empty registry
-    pub(crate) fn new(base_path: PathBuf) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            base_path,
             live_segments: RwLock::new(HashSet::new()),
             segments: RwLock::new(HashMap::new()),
             pending_deletion: RwLock::new(HashSet::new()),
@@ -78,25 +73,6 @@ impl SegmentRegistry {
 
         live.insert(id);
         segments.insert(id, (segment, path));
-    }
-
-    /// Marks a segment for deletion
-    ///
-    /// The segment is removed from the live set but kept in the registry
-    /// until all references are dropped.
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub(crate) fn mark_for_deletion(&self, segment_id: u64) {
-        let mut live = self.live_segments.write();
-        let mut pending = self.pending_deletion.write();
-
-        live.remove(&segment_id);
-        pending.insert(segment_id);
-    }
-
-    /// Returns the number of live segments
-    #[allow(dead_code)]
-    pub(crate) fn live_count(&self) -> usize {
-        self.live_segments.read().len()
     }
 
     /// Attempts to delete segments pending deletion
@@ -171,11 +147,5 @@ impl SegmentRegistry {
         }
 
         (count, bytes_freed)
-    }
-
-    /// Returns the base path for segment files
-    #[allow(dead_code)]
-    pub(crate) fn base_path(&self) -> &PathBuf {
-        &self.base_path
     }
 }

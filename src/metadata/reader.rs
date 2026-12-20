@@ -298,8 +298,7 @@ mod tests {
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
             let edit = VersionEdit::UpdateSequence { sequence: 42 };
-            writer.append_edit(&edit).unwrap();
-            writer.sync().unwrap();
+            writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
         }
 
         // Read it back
@@ -321,31 +320,24 @@ mod tests {
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
 
-            writer
-                .append_edit(&VersionEdit::AddL0Segment {
+            let edits = vec![
+                VersionEdit::AddL0Segment {
                     segment_id: 1,
                     key_range: (b"a".to_vec(), b"z".to_vec()),
                     size: 1000,
-                })
-                .unwrap();
-
-            writer
-                .append_edit(&VersionEdit::AddSegment {
+                },
+                VersionEdit::AddSegment {
                     level: 1,
                     segment_id: 2,
                     key_range: (b"a".to_vec(), b"m".to_vec()),
                     size: 2000,
-                })
-                .unwrap();
-
-            writer
-                .append_edit(&VersionEdit::RemoveSegment {
+                },
+                VersionEdit::RemoveSegment {
                     level: 1,
                     segment_id: 2,
-                })
-                .unwrap();
-
-            writer.sync().unwrap();
+                },
+            ];
+            writer.commit_burst(&edits).unwrap();
         }
 
         // Read them back
@@ -390,10 +382,8 @@ mod tests {
         // Write sequence update
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-            writer
-                .append_edit(&VersionEdit::UpdateSequence { sequence: 123 })
-                .unwrap();
-            writer.sync().unwrap();
+            let edit = VersionEdit::UpdateSequence { sequence: 123 };
+            writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
         }
 
         let result = ManifestReader::recover_with_quality(temp_dir.path(), 7)
@@ -411,13 +401,11 @@ mod tests {
         // Write valid edits then corrupt the file
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-            writer
-                .append_edit(&VersionEdit::UpdateSequence { sequence: 1 })
-                .unwrap();
-            writer
-                .append_edit(&VersionEdit::UpdateSequence { sequence: 2 })
-                .unwrap();
-            writer.sync().unwrap();
+            let edits = vec![
+                VersionEdit::UpdateSequence { sequence: 1 },
+                VersionEdit::UpdateSequence { sequence: 2 },
+            ];
+            writer.commit_burst(&edits).unwrap();
         }
 
         // Append garbage to the file
@@ -460,10 +448,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
-            writer
-                .append_edit(&VersionEdit::UpdateSequence { sequence: 1 })
-                .unwrap();
-            writer.sync().unwrap();
+            let edit = VersionEdit::UpdateSequence { sequence: 1 };
+            writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
 
             // hand-craft an entry with an unknown type but a valid CRC over
             // its payload: the reader must still reject it

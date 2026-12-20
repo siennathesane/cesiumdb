@@ -409,13 +409,6 @@ impl Segment {
         self.key_writer.lock().is_none()
     }
 
-    /// Read-only key-side mmap handle. None while the segment is still
-    /// open for writes.
-    #[allow(dead_code)]
-    pub(crate) fn key_map(&self) -> Option<Arc<Map>> {
-        self.key_handle.clone()
-    }
-
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     pub fn write(&self, key: &[u8], val: &[u8]) -> Result<(), SegmentError> {
         if self.key_writer.lock().is_none() {

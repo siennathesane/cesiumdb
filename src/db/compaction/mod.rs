@@ -19,9 +19,7 @@
 
 mod stall;
 
-#[allow(unused_imports)] // reserved: the redesigned compaction will use StallGuard
 pub use stall::{
-    StallGuard,
     StallMetrics,
     StallSnapshot,
     StallSource,

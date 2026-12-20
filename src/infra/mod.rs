@@ -11,7 +11,6 @@ pub(crate) mod block_alloc;
 pub(crate) mod bloom;
 pub(crate) mod errs;
 pub(crate) mod index;
-pub(crate) mod io;
 pub(crate) mod map;
 pub(crate) mod peek;
 pub(crate) mod stats;

@@ -278,9 +278,9 @@ pub struct DbStorageState {
     seal_lock: Arc<Mutex<()>>,
     /// Data-directory LOCK (flock): held by EVERY open — both WAL modes —
     /// from before manifest replay until the state drops (§20, R7-12).
-    /// Acquisition order: this LOCK → wal/LOCK.
-    #[allow(dead_code)]
-    dir_lock: Option<crate::wal::WalLock>,
+    /// Acquisition order: this LOCK → wal/LOCK. Never read: held purely for
+    /// its Drop, which releases the flock exactly when the state dies.
+    _dir_lock: Option<crate::wal::WalLock>,
     /// Set when the manifest writer poisons itself (§15.3): the flusher
     /// stops sealing, writers surface a storage error instead of parking
     /// forever, and shutdown reports it.
@@ -439,7 +439,7 @@ impl DbStorageState {
         // outputs can never be quarantined out from under a manifest reference.
         let registry = base_path
             .as_ref()
-            .map(|path| Arc::new(SegmentRegistry::new(path.as_ref().clone())));
+            .map(|_path| Arc::new(SegmentRegistry::new()));
 
         // R5-10 (U6 parity at open): every replay-recovered segment
         // registers into the registry, so mark_for_deletion on consumed
@@ -639,7 +639,7 @@ impl DbStorageState {
                 None
             },
             wal,
-            dir_lock,
+            _dir_lock: dir_lock,
             flush_fatal: Arc::clone(&flush_fatal),
             closed: Arc::new(AtomicBool::new(false)),
             sweeper,
@@ -1314,7 +1314,6 @@ fn orphan_sweep(
     }
 
     let mut swept = 0usize;
-    let mut surviving_max: u64 = 0;
     for dir in segment_dirs(base_path) {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -1322,7 +1321,6 @@ fn orphan_sweep(
         let Ok(id) = name.parse::<u64>() else {
             continue;
         };
-        surviving_max = surviving_max.max(id);
         if referenced.contains(&id) {
             continue;
         }
@@ -1354,23 +1352,12 @@ fn orphan_sweep(
         tracing::info!(swept, clean = replay_clean, "orphan sweep complete");
     }
 
-    Ok(SweepResult {
-        swept,
-        deleted,
-        orphan_ids,
-        surviving_max,
-    })
+    Ok(SweepResult { orphan_ids })
 }
 
 struct SweepResult {
-    #[allow(dead_code)]
-    swept: usize,
-    #[allow(dead_code)]
-    deleted: usize,
     /// ids parsed from quarantined names — id-init takes the max (R7-11)
     orphan_ids: Vec<u64>,
-    #[allow(dead_code)]
-    surviving_max: u64,
 }
 
 #[cfg(test)]

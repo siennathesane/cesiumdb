@@ -47,19 +47,11 @@ use crate::{
 /// Manifest writer with burst-commit containment
 pub struct ManifestWriter {
     file: File,
-    #[allow(dead_code)] // reserved for the compaction redesign
-    base_path: PathBuf,
     /// write offset — the file's logical length (appends are sequential)
     offset: u64,
-    entries_written: AtomicU64,
     /// stock gauge: total bytes ever written to the current manifest file
     /// (rotation-reset in the historical sense; there is no rotation now)
     bytes_written: AtomicU64,
-    /// cumulative FLOW counter (R6-8/R10-12): every byte ever appended,
-    /// NEVER rewound by containment — the stock gauge rewrites itself to
-    /// the pre-burst offset on a burst failure, erasing history; this
-    /// counter does not.
-    bytes_appended_total: AtomicU64,
     /// poisoned: a failed burst truncated the file back to a consistent
     /// prefix. Appends and syncs fail fast; the flusher surfaces this as a
     /// fatal error (§15.3 — poisoning is a fatal, observable state).
@@ -103,11 +95,8 @@ impl ManifestWriter {
 
         Ok(Self {
             file,
-            base_path,
             offset,
-            entries_written: AtomicU64::new(0),
             bytes_written: AtomicU64::new(offset),
-            bytes_appended_total: AtomicU64::new(offset),
             poisoned: false,
         })
     }
@@ -133,33 +122,12 @@ impl ManifestWriter {
             | Err(e) => return Err(ManifestError::Io(e)),
         }
 
-        // Estimate entry count (rough estimate, actual count determined by
-        // reader)
-        let estimated_entries = if file_size > 48 {
-            (file_size - 48) / 100 // assume ~100 bytes per entry
-        } else {
-            0
-        };
-
         Ok(Self {
             file,
-            base_path,
             offset: file_size,
-            entries_written: AtomicU64::new(estimated_entries),
             bytes_written: AtomicU64::new(file_size),
-            bytes_appended_total: AtomicU64::new(file_size),
             poisoned: false,
         })
-    }
-
-    /// Append a VersionEdit to the manifest. Fail-fast when poisoned (R7-5).
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn append_edit(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
-        if self.poisoned {
-            error!("manifest append refused: the writer is poisoned");
-            return Err(ManifestError::Poisoned);
-        }
-        self.append_edit_unchecked(edit)
     }
 
     fn append_edit_unchecked(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
@@ -185,10 +153,7 @@ impl ManifestWriter {
         self.offset += entry_bytes.len() as u64;
 
         // Update counters
-        self.entries_written.fetch_add(1, Ordering::Release);
         self.bytes_written
-            .fetch_add(entry_bytes.len() as u64, Ordering::Release);
-        self.bytes_appended_total
             .fetch_add(entry_bytes.len() as u64, Ordering::Release);
 
         Ok(())
@@ -263,37 +228,6 @@ impl ManifestWriter {
         self.bytes_written.store(start, Ordering::Release);
         self.poisoned = true;
     }
-
-    /// True once a burst has failed and the writer refuses all further work.
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// Get the number of entries written
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn entry_count(&self) -> u64 {
-        self.entries_written.load(Ordering::Acquire)
-    }
-
-    /// Get the current file size in bytes
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn file_size(&self) -> u64 {
-        self.bytes_written.load(Ordering::Acquire)
-    }
-
-    /// Cumulative bytes ever appended (never rewound) — the R6-8 flow
-    /// counter; `file_size` remains the stock gauge.
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn bytes_appended_total(&self) -> u64 {
-        self.bytes_appended_total.load(Ordering::Acquire)
-    }
-
-    /// Returns the base path for the manifest directory
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub fn base_path(&self) -> &PathBuf {
-        &self.base_path
-    }
 }
 
 #[cfg(test)]
@@ -305,18 +239,16 @@ mod tests {
     #[test]
     fn test_create_manifest() {
         let temp_dir = TempDir::new().unwrap();
-        let writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 12345).unwrap();
-
-        assert_eq!(writer.entry_count(), 0);
-        assert_eq!(writer.file_size(), 48); // header size
-        assert!(!writer.is_poisoned());
+        let _writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 12345).unwrap();
 
         let manifest_path = temp_dir.path().join("MANIFEST");
         assert!(manifest_path.exists());
+        // header only: 48 bytes of header, nothing else appended
+        assert_eq!(std::fs::metadata(manifest_path).unwrap().len(), 48);
     }
 
     #[test]
-    fn test_append_edit() {
+    fn test_burst_appends_and_grows_file() {
         let temp_dir = TempDir::new().unwrap();
         let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
 
@@ -326,26 +258,35 @@ mod tests {
             size: 4096,
         };
 
-        writer.append_edit(&edit).unwrap();
-        assert_eq!(writer.entry_count(), 1);
-        assert!(writer.file_size() > 48);
+        writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
+        assert!(
+            std::fs::metadata(temp_dir.path().join("MANIFEST"))
+                .unwrap()
+                .len() >
+                48
+        );
     }
 
     #[test]
-    fn test_multiple_edits() {
+    fn test_multiple_edits_in_one_burst() {
         let temp_dir = TempDir::new().unwrap();
         let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
 
-        for i in 0..10 {
-            let edit = VersionEdit::AddL0Segment {
+        let edits: Vec<VersionEdit> = (0..10)
+            .map(|i| VersionEdit::AddL0Segment {
                 segment_id: i,
                 key_range: (vec![i as u8], vec![i as u8 + 1]),
                 size: 1000 + i,
-            };
-            writer.append_edit(&edit).unwrap();
-        }
+            })
+            .collect();
+        writer.commit_burst(&edits).unwrap();
 
-        assert_eq!(writer.entry_count(), 10);
+        // all ten edits replay from the manifest
+        let recovered =
+            crate::metadata::reader::ManifestReader::recover_with_quality(temp_dir.path(), 7)
+                .unwrap();
+        let vs = recovered.version_set.expect("burst replayed");
+        assert_eq!(vs.segments.len(), 10);
     }
 
     #[test]
@@ -356,13 +297,17 @@ mod tests {
         {
             let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
             let edit = VersionEdit::UpdateSequence { sequence: 42 };
-            writer.append_edit(&edit).unwrap();
-            writer.sync().unwrap();
+            writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
         }
 
-        // Reopen and verify
-        let writer = ManifestWriter::open_existing(temp_dir.path().to_path_buf()).unwrap();
-        assert!(writer.file_size() > 48);
+        // Reopen and verify: the file grew past the header
+        let _writer = ManifestWriter::open_existing(temp_dir.path().to_path_buf()).unwrap();
+        assert!(
+            std::fs::metadata(temp_dir.path().join("MANIFEST"))
+                .unwrap()
+                .len() >
+                48
+        );
     }
 
     #[test]
@@ -371,7 +316,7 @@ mod tests {
         let mut writer = ManifestWriter::create(temp_dir.path().to_path_buf(), 0).unwrap();
 
         let edit = VersionEdit::UpdateSequence { sequence: 100 };
-        writer.append_edit(&edit).unwrap();
+        writer.commit_burst(std::slice::from_ref(&edit)).unwrap();
         writer.sync().unwrap();
 
         // File should exist and have data
@@ -408,7 +353,6 @@ mod tests {
         // unit test exercises `contain` semantics via a tiny wrapper: append
         // succeeds, then the burst is truncated by direct call.
         writer.contain(pre_burst_size);
-        assert!(writer.is_poisoned());
         assert_eq!(
             std::fs::metadata(temp_dir.path().join("MANIFEST"))
                 .unwrap()
@@ -417,7 +361,7 @@ mod tests {
             "file truncated to the pre-burst offset"
         );
         // every later append and sync fails fast without touching the file
-        assert!(writer.append_edit(&good).is_err());
+        assert!(writer.commit_burst(std::slice::from_ref(&good)).is_err());
         assert!(writer.sync().is_err());
         assert_eq!(
             std::fs::metadata(temp_dir.path().join("MANIFEST"))

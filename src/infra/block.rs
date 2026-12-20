@@ -1,7 +1,10 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
 // SPDX-License-Identifier: GPL-3.0-only
 use std::{
-    mem::align_of,
+    mem::{
+        align_of,
+        size_of,
+    },
     ptr::{
         copy_nonoverlapping,
         write_bytes,
@@ -51,11 +54,9 @@ pub enum EntryFlag {
 pub(crate) struct Block {
     /// The number of entries in the block.
     num_entries: u16,
-    /// The entry offsets (BytesMut for now, will be replaced with direct mmap
-    /// writes)
+    /// The entry offsets
     offsets: BytesMut,
-    /// The actual entries (BytesMut for now, will be replaced with direct mmap
-    /// writes)
+    /// The actual entries
     entries: BytesMut,
 }
 

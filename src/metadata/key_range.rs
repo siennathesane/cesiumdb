@@ -30,31 +30,6 @@ impl KeyRange {
             segment_id,
         }
     }
-
-    /// Checks if this range contains the given key
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub(crate) fn contains(&self, key: &[u8]) -> bool {
-        key >= self.start.as_slice() && key <= self.end.as_slice()
-    }
-
-    /// Checks if this range overlaps with another range
-    #[allow(dead_code)]
-    pub(crate) fn overlaps(&self, other: &KeyRange) -> bool {
-        self.start.as_slice() <= other.end.as_slice() &&
-            other.start.as_slice() <= self.end.as_slice()
-    }
-
-    /// Checks if this range is strictly before another range
-    #[allow(dead_code)]
-    pub(crate) fn is_before(&self, other: &KeyRange) -> bool {
-        self.end.as_slice() < other.start.as_slice()
-    }
-
-    /// Checks if this range is strictly after another range
-    #[allow(dead_code)]
-    pub(crate) fn is_after(&self, other: &KeyRange) -> bool {
-        self.start.as_slice() > other.end.as_slice()
-    }
 }
 
 impl PartialOrd for KeyRange {

@@ -157,12 +157,6 @@ impl VersionSet {
         self.add_segment(segment, key_range);
     }
 
-    /// Compatibility alias for the old L0-remove site.
-    #[allow(dead_code)] // reserved for the compaction redesign
-    pub(crate) fn remove_from_l0(&mut self, segment_id: u64) -> Option<Arc<Segment>> {
-        self.remove_segment(segment_id)
-    }
-
     /// Creates a new version set with an incremented sequence number
     pub fn next_version(&self) -> Self {
         Self {

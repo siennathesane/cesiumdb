@@ -72,14 +72,6 @@ pub(crate) fn record_orphans(dirs: u64, bytes: u64) {
     ORPHAN_BYTES.store(bytes, Ordering::Relaxed);
 }
 
-#[allow(dead_code)]
-pub(crate) fn orphan_census() -> (u64, u64) {
-    (
-        ORPHAN_DIRS.load(Ordering::Relaxed),
-        ORPHAN_BYTES.load(Ordering::Relaxed),
-    )
-}
-
 /// Shadow IO: real device bytes written by producer classes that never
 /// became visible data — abandoned seal pairs (§16 rollback). The session
 /// producer and the shadow-read ledger died with the compaction engine;

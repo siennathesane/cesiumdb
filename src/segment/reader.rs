@@ -47,10 +47,7 @@ use crate::{
         },
         DEFAULT_SEGMENT_SIZE,
         Metadata,
-        iterator::{
-            RawSegmentScanIterator,
-            SegmentScanIterator,
-        },
+        iterator::SegmentScanIterator,
     },
 };
 
@@ -370,16 +367,6 @@ impl SegmentReader {
         }
     }
 
-    /// Returns a reference to the key map handle
-    pub(crate) fn key_handle(&self) -> &Arc<Map> {
-        &self.key_handle
-    }
-
-    /// Returns a reference to the value map handle
-    pub(crate) fn val_handle(&self) -> &Arc<Map> {
-        &self.val_handle
-    }
-
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
     /// Internal method to read a single block directly from the map.
     fn read_block_at(
@@ -443,39 +430,6 @@ impl SegmentReader {
             | Bound::Unbounded => 0, // Start from the beginning
         };
         SegmentScanIterator::new(self, (lower_bound, upper_bound), start_block)
-    }
-
-    /// Create a raw scan iterator for compaction (zero-copy, no
-    /// deserialization).
-    ///
-    /// Same logic as `scan()` but returns `RawSegmentScanIterator` which yields
-    /// `RawEntry` instead of `(KeyBytes, ValueBytes)`.
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all, level = "debug"))]
-    #[allow(dead_code)] // served the compaction raw merge; reserved for the compaction redesign
-    pub(crate) fn scan_raw(
-        self,
-        lower_bound: Bound<&[u8]>,
-        upper_bound: Bound<&[u8]>,
-    ) -> RawSegmentScanIterator {
-        let start_block = match lower_bound {
-            | Bound::Included(key) | Bound::Excluded(key) => {
-                // A bound shorter than a serialized key (min 24 bytes) has no
-                // meaningful index probe — e.g. a degenerate empty segment
-                // range reaching the compaction hull. Start from block 0 and
-                // let the range filter decide; never panic or underflow.
-                if key.len() >= 24 {
-                    let key_without_ts = &key[..key.len() - 16];
-                    match self.key_index.read().get_block(key_without_ts) {
-                        | Some(block_offset) => block_offset as usize,
-                        | None => 0,
-                    }
-                } else {
-                    0
-                }
-            },
-            | Bound::Unbounded => 0,
-        };
-        RawSegmentScanIterator::new(self, (lower_bound, upper_bound), start_block)
     }
 }
 
