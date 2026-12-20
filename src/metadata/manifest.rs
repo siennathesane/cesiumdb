@@ -34,7 +34,7 @@ use bytes::{
     Bytes,
     BytesMut,
 };
-use crc32fast::hash;
+use crc32c::crc32c;
 use tracing::error;
 
 use crate::infra::errs::ManifestError;
@@ -137,7 +137,7 @@ pub struct EditEntry {
 impl EditEntry {
     /// Create a new edit entry
     pub fn new(edit_type: u8, payload: Bytes) -> Self {
-        let crc32 = hash(&payload);
+        let crc32 = crc32c(&payload);
         Self {
             edit_type,
             payload,
@@ -185,7 +185,7 @@ impl EditEntry {
         let payload = data.split_to(payload_len as usize);
 
         // Verify CRC
-        let computed_crc = hash(&payload);
+        let computed_crc = crc32c(&payload);
         if computed_crc != crc32 {
             error!(
                 expected = crc32,
