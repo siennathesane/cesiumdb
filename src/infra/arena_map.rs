@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Arena-backed concurrent insert-only skiplist for the memtable
 //! (design: docs/ARENA_SKIPLIST_DESIGN.md).

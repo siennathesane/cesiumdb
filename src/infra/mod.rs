@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Storage primitives with no engine knowledge: raw IO, block framing and
 //! allocation, memory-mapped maps, the arena, bloom filters, the block

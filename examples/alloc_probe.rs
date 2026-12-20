@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Throwaway allocation probe: counts allocations for fixed put/get
 //! workloads through the crate's counting allocator. Build with

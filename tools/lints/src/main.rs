@@ -1,4 +1,6 @@
-//! `cargo cesium-lints` — CesiumDB house lints as a cargo subcommand.
+// SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
+
+//! `cargo sunbeam-lints` — Sunbeam Labs house lints as a cargo subcommand.
 //!
 //! One compiled binary, two roles:
 //!
@@ -6,7 +8,7 @@
 //!   with this binary installed as `RUSTC_WORKSPACE_WRAPPER`, so the lints
 //!   compiled into it run on every workspace member. `--deny` upgrades the
 //!   diagnostics to hard errors.
-//! * **rustc wrapper** (when `CESIUM_LINTS_DRIVER=1`, which the subcommand sets
+//! * **rustc wrapper** (when `SUNBEAM_LINTS_DRIVER=1`, which the subcommand sets
 //!   for the inner cargo): behaves as the compiler with the house lints
 //!   registered into the `LintStore` — the same architecture as
 //!   `clippy-driver`, minus any dylib loading. No dylint machinery, no lint
@@ -29,7 +31,7 @@ use std::process::{
     ExitCode,
 };
 
-use cesium_lints::{
+use sunbeam_lints::{
     FALLBACK_METHODS,
     FallbackMethods,
     MODULE_PATHS,
@@ -46,9 +48,9 @@ use cesium_lints::{
 
 /// Set by the subcommand for the inner `cargo check`; its presence flips
 /// invocations of this binary into rustc-wrapper (compiler) mode.
-const DRIVER_ENV: &str = "CESIUM_LINTS_DRIVER";
+const DRIVER_ENV: &str = "SUNBEAM_LINTS_DRIVER";
 
-const USAGE: &str = "usage: cargo cesium-lints [--manifest-path <path>] [--workspace] \
+const USAGE: &str = "usage: cargo sunbeam-lints [--manifest-path <path>] [--workspace] \
                      [-p <spec>] [--deny] [--fix] [-V] [-- <cargo check args>]";
 
 fn main() -> ExitCode {
@@ -113,9 +115,9 @@ fn driver_main() {
     }
     if args.len() <= 1 || args.iter().any(|arg| arg == "-V") {
         println!(
-            "cargo-cesium-lints {} (rustc {})",
+            "cargo-sunbeam-lints {} (rustc {})",
             env!("CARGO_PKG_VERSION"),
-            env!("CESIUM_RUSTC_COMMIT")
+            env!("SUNBEAM_RUSTC_COMMIT")
         );
         return;
     }
@@ -152,8 +154,8 @@ fn subcommand_main() -> ExitCode {
     let mut passthrough: Vec<String> = Vec::new();
 
     let mut argv = std::env::args().skip(1).peekable();
-    // `cargo cesium-lints …` may forward the subcommand name as argv[1].
-    if argv.peek().map(String::as_str) == Some("cesium-lints") {
+    // `cargo sunbeam-lints …` may forward the subcommand name as argv[1].
+    if argv.peek().map(String::as_str) == Some("sunbeam-lints") {
         argv.next();
     }
     while let Some(arg) = argv.next() {
@@ -167,11 +169,10 @@ fn subcommand_main() -> ExitCode {
             | "--fix" => fix = true,
             | "-V" | "--version" => {
                 println!(
-                    "cargo-cesium-lints {} (rustc {})",
+                    "cargo-sunbeam-lints {} (rustc {})",
                     env!("CARGO_PKG_VERSION"),
-                    env!("CESIUM_RUSTC_COMMIT")
+                    env!("SUNBEAM_RUSTC_COMMIT")
                 );
-                return ExitCode::SUCCESS;
             },
             | "-h" | "--help" => {
                 println!("{USAGE}");
@@ -277,7 +278,7 @@ fn subcommand_main() -> ExitCode {
 }
 
 fn toolchain_check() -> Result<(), String> {
-    let baked = env!("CESIUM_RUSTC_COMMIT");
+    let baked = env!("SUNBEAM_RUSTC_COMMIT");
     let active = rustc_output(&["-vV"]);
     let active = active
         .lines()

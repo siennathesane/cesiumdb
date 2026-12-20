@@ -1,12 +1,6 @@
-[![codecov](https://codecov.io/gh/siennathesane/cesiumdb/graph/badge.svg?token=D7RBD3OX2U)](https://codecov.io/gh/siennathesane/cesiumdb)
-
 # CesiumDB
 
 A key-value store focused on performance.
-
-# Usage Note: Beta Software
-
-CesiumDB is in beta. The API is stable and the database itself is stable — the core LSM-tree (memtables, levels L0–L7, flushes, and compaction) is fully functional and extensively tested. The on-disk format is stable. The remaining work is tuning out the last performance kinks, particularly around compaction stall behaviour under heavy concurrent write load.
 
 ## Inspiration
 
@@ -164,7 +158,11 @@ An alphabetical list of things I'd like to actually do for the long-term safety 
 
 ## License
 
-CesiumDB is licensed under GPL v3.0 with the Class Path Exception. This means you can safely link to CesiumDB in your
-project. So it's safe for corporate consumption, just not closed-source modification :simple_smile:
+CesiumDB is licensed under GPL v3.0. That means any software you distribute that links CesiumDB must itself be GPL —
+fine for internal use, for services you run on your own infrastructure, and for open-source projects; not fine for
+shipping a closed-source product. If you would like a non-GPL or commercial license, please reach out :simple_smile:
 
-If you would like a non-GPL license, please reach out :simple_smile:
+The developer tooling is separate: `sunbeam-callgraph` (`tools/callgraph/`) and `sunbeam-lints` (`tools/lints/`) are
+proprietary, source-available software licensed under the Sunbeam Labs Source-Available License 1.0
+(`LicenseRef-Sunbeam-Source-Available`) — see each directory's `LICENSE` file. They may be read and studied in the
+repository, but not modified, redistributed, or executed outside their permitted use.

@@ -1,3 +1,5 @@
+// Copyright (c) Sienna Satterwhite, CesiumDB Contributors
+// SPDX-License-Identifier: GPL-3.0-only
 use std::{
     fmt::{
         Debug,

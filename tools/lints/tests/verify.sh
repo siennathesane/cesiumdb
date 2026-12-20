@@ -1,6 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
 # Verifies both house lints end to end, exactly as a user would run them:
-# builds the cargo-cesium-lints binary, runs it as a subcommand over
+# builds the cargo-sunbeam-lints binary, runs it as a subcommand over
 # tests/fixture, and diffs the diagnostics against EXPECTED.out (one golden
 # line per EXPECT site; CLEAN sites must stay silent).
 set -eu

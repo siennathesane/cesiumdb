@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Exact-census probe: replays the bench fillrandom RNG streams (same seeds,
 //! same draw order) to recover the exact set of keys written, then checks

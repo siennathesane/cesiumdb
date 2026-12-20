@@ -1,0 +1,239 @@
+SUNBEAM LABS SOURCE-AVAILABLE LICENSE
+Version 1.0 — 20 December 2026
+
+Copyright (c) 2026 Sunbeam Labs, B.V. All rights reserved.
+
+SPDX license identifier: LicenseRef-Sunbeam-Source-Available
+
+This identifier is NOT an SPDX License List identifier. It is an SPDX
+conformant "LicenseRef-" expression (SPDX Annex E) reserved for this
+license; use it in package manifests and SBOMs. Source files may carry
+the line:  SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
+
+
+1. Scope and status
+
+1.1  This License governs the software, its source code, and accompanying
+     documentation and media made available by Sunbeam Labs, B.V.
+     ("Licensor"), a company organised under the laws of the Netherlands
+     with its registered office in Utrecht, the Netherlands, registered
+     with the Dutch Chamber of Commerce under number 42234531, in public
+     source repositories controlled by Licensor (collectively, the
+     "Software").
+
+1.2  The Software is source-available proprietary software. It is NOT
+     open source software: it is not licensed under any OSI-approved
+     license, FSF-recognized free software license, or SPDX License List
+     identifier, and no rights are granted beyond those expressly stated
+     in this License. The Software is protected by copyright and other
+     intellectual property laws, including the Dutch Copyright Act
+     (Auteurswet 1912) and related European Union directives. That the
+     source code can be read free of charge does not make it free
+     software and does not place it in the public domain.
+
+2. Access and acceptance
+
+2.1  By accessing, viewing, downloading, or reproducing the Software
+     through its public repository or another channel controlled by
+     Licensor, the individual or organisation doing so ("Licensee")
+     accepts this License; a Licensee acting for an organisation
+     declares that it is authorised to bind it. Access or use without
+     acceptance is not permitted.
+
+2.2  Availability of the Software is at Licensor's sole discretion.
+     Licensor may make any repository private, restrict access, or
+     discontinue publication at any time. Licensee has no entitlement
+     to continued availability, to updates, or to new versions.
+
+3. Grant
+
+3.1  Subject to full compliance with this License, Licensor grants
+     Licensee a dedicated, non-exclusive, non-transferable,
+     non-sublicensable license to read, view, and study the source code
+     of the Software for reference purposes.
+
+3.2  Licensee may reproduce the Software solely as and to the extent
+     necessary to exercise section 3.1, including obtaining a checkout
+     of the repository (for example by cloning), local working copies,
+     caches, renderings of the source, and backups of such copies.
+     Reproduction for any other purpose is not granted.
+
+3.3  Nothing beyond sections 3.1 and 3.2 is granted. Without limiting
+     that, this License does not grant any right to:
+
+     (a)  modify, adapt, merge, or create derivative works of the
+          Software;
+
+     (b)  distribute, sublicense, sell, rent, lease, lend, or otherwise
+          transfer or make available the Software or copies of it, in
+          whole or in part, in source or any other form; or
+
+     (c)  install, execute, operate, or deploy the Software or anything
+          derived from it, or offer any such use to others as a product
+          or service.
+
+     All rights not expressly granted are reserved.
+
+4. Restrictions
+
+     Except as permitted by this License or mandatory law, Licensee
+     shall not, and shall not permit others to:
+
+     (a)  copy or reproduce the Software beyond section 3.2;
+
+     (b)  modify, adapt, or merge the Software, or create derivative
+          works of it; viewing patches, diffs, or proposed changes is
+          reading, but applying them to produce a modified version is
+          not permitted;
+
+     (c)  distribute, republish, mirror, or make the Software available
+          through any other repository, package registry, archive,
+          product, or service;
+
+     (d)  remove, alter, or obscure any copyright, trademark, or other
+          proprietary notices in the Software;
+
+     (e)  use Licensor's names, logos, or trademarks without prior
+          written consent; or
+
+     (f)  use the Software, or its design or functionality, as a basis
+          to design, develop, or market a functionally similar or
+          competing product or service.
+
+5. Reverse engineering
+
+5.1  Where mandatory law grants Licensee rights of decompilation or
+     reverse engineering for interoperability — including Article 6 of
+     Directive 2009/24/EC as implemented in Article 45d of the
+     Auteurswet — those rights remain unaffected. Before exercising
+     them, Licensee shall first request from Licensor the information
+     needed for the intended interoperable use, to the extent such
+     information is reasonably available.
+
+6. Open Source Components
+
+6.1  The Software may depend on or incorporate components distributed
+     under open source licenses ("Open Source Components"), identified
+     in the accompanying notices or software bill of materials. Open
+     Source Components remain subject to their own licenses; this
+     License does not modify, restrict, or supersede the rights those
+     licenses grant, and Licensor grants no rights in them beyond those
+     licenses.
+
+7. Intellectual property
+
+7.1  Licensor retains all right, title, and interest in and to the
+     Software, including all copyrights and other intellectual property
+     rights, in all jurisdictions, and in all modifications and
+     derivative works of the Software, to the maximum extent permitted
+     by law.
+
+7.2  If Licensee communicates suggestions, ideas, or feedback regarding
+     the Software, Licensee grants Licensor a perpetual, irrevocable,
+     royalty-free license to use them without restriction or
+     attribution.
+
+8. Public availability
+
+8.1  Publication of the Software in a public repository grants no
+     rights beyond this License. The ability to read the Software free
+     of charge, the absence of technical restrictions on it, and any
+     silence of Licensor do not widen, waive, or imply any grant under
+     this License.
+
+9. Text and data mining; machine learning
+
+9.1  Licensee has no right to mine text and data from the Software, or
+     to extract, retain, or analyse its content, for the purpose of
+     training, fine-tuning, validating, or evaluating machine learning
+     models or systems, or to develop datasets for such purposes. This
+     section reserves those rights in an appropriate manner within the
+     meaning of Article 4(3) of Directive (EU) 2019/790.
+
+10. No warranty
+
+10.1 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+     EXPRESS OR IMPLIED, INCLUDING ANY WARRANTY OF MERCHANTABILITY,
+     FITNESS FOR A PARTICULAR PURPOSE, TITLE, OR NON-INFRINGEMENT, AND
+     WITHOUT ANY WARRANTY THAT THE SOFTWARE IS ERROR-FREE OR
+     UNINTERRUPTED, to the maximum extent permitted by applicable law.
+
+11. Liability
+
+11.1 To the maximum extent permitted by applicable law, Licensor is not
+     liable for any damages, whether direct, indirect, or consequential,
+     including lost profit, lost savings, business interruption, or the
+     cost of recovery or reconstitution of lost data or systems.
+
+11.2 The limitations in this section do not apply where and to the
+     extent mandatory law does not allow them, including in the event of
+     intent or deliberate recklessness (opzet of bewuste roekeloosheid)
+     on the part of Licensor or of the members of its management within
+     the meaning of Article 6:103 of the Dutch Civil Code.
+
+12. Term and termination
+
+12.1 This License takes effect upon acceptance and continues until
+     terminated.
+
+12.2 It terminates immediately upon breach of section 4 or 9, and
+     terminates automatically if Licensee materially breaches any other
+     provision and fails to cure that breach within thirty (30) days
+     after written notice. Licensor may also terminate at any time with
+     thirty (30) days' written notice.
+
+12.3 Upon termination, Licensee shall cease all access to the Software
+     and delete all copies in its possession or control, including
+     copies made under section 3.2. Sections 3.3 and 4 through 11 and
+     13 through 16 survive termination. Rights in Open Source Components
+     under their own licenses are unaffected.
+
+13. Export control and sanctions
+
+13.1 Licensee shall comply with all applicable export control and
+     sanctions laws and regulations of the Netherlands, the European
+     Union, and other applicable jurisdictions, and represents that it
+     is not a person or entity subject to such sanctions.
+
+14. Assignment
+
+14.1 Licensee may not assign or transfer this License or the rights
+     granted under it without Licensor's prior written consent. Licensor
+     may assign this License freely, including to an Affiliate or a
+     successor in any reorganization.
+
+15. General
+
+15.1 This License constitutes the entire agreement between Licensee and
+     Licensor concerning the Software and supersedes any prior
+     statements, unless a separate signed agreement expressly states
+     otherwise.
+
+15.2 Licensor may publish amended versions of this License; they apply
+     only to Software received after publication of the amended version
+     and do not retroactively change the terms of Software already
+     obtained under a prior version.
+
+15.3 If any provision of this License is held invalid or unenforceable,
+     the remaining provisions remain in force, and the invalid provision
+     is replaced by a valid provision that most closely reflects its
+     intent, in accordance with Dutch law on the reasonable
+     interpretation of agreements. This applies equally to any gap that
+     requires regulation.
+
+15.4 No failure to enforce any provision is a waiver of it or of any
+     other provision.
+
+16. Governing law and jurisdiction
+
+16.1 This License is governed by the laws of the Netherlands. The United
+     Nations Convention on Contracts for the International Sale of Goods
+     (Vienna, 1980) does not apply.
+
+16.2 All disputes arising out of or in connection with this License
+     shall be submitted to the exclusive jurisdiction of the competent
+     court in the district of Licensor's registered seat. Licensee
+     submits to that jurisdiction.
+
+16.3 This License is drafted in English; the English text governs. A
+     translation is provided only for convenience.

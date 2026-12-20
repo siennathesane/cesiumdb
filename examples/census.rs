@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Census probe: open an existing DB and check reachability of every key in
 //! the bench's `user{idx}` keyspace. Usage: census <dir> <num_keys> [threads]

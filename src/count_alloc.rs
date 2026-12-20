@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Counting global allocator (feature `count_allocs`): per-thread
 //! allocation counters for the zero-allocation regression gates. Installed

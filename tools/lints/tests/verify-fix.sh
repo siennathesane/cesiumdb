@@ -1,6 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
 # Verifies the autofix path end to end: copies the fixture to a temp tree,
-# runs `cargo cesium-lints --fix` against it (the real cargo fix + rustfix
+# runs `cargo sunbeam-lints --fix` against it (the real cargo fix + rustfix
 # engine, exactly as a user would), and diffs the fixed source against
 # EXPECTED.fixed. Machine-applicable suggestions must be applied; eager
 # combinators, non-fixable closure shapes, and unlogged returns must remain

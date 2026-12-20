@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
+
 //! Machine-generated source-file detection for the style lints.
 //!
 //! Pure `std` by design: rustc_private dylibs cannot link into a `cargo
@@ -5,9 +7,18 @@
 //! is unit-tested standalone (`tests/unit-generated.sh` compiles this file
 //! directly with `rustc --test`).
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::HashMap,
+    path::{
+        Component,
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Mutex,
+        OnceLock,
+    },
+};
 
 /// Path-shape test: the cargo build-script output layout
 /// `…/build/<crate>-<hash>/out/<file>` — a literal `build` component, up to
@@ -17,15 +28,15 @@ pub fn is_generated_path(path: &Path) -> bool {
     let mut since_build = None;
     for comp in path.components() {
         match comp {
-            Component::Normal(s) if s == "build" => since_build = Some(0),
-            Component::Normal(s) if s == "out" && matches!(since_build, Some(d) if d <= 2) => {
+            | Component::Normal(s) if s == "build" => since_build = Some(0),
+            | Component::Normal(s) if s == "out" && matches!(since_build, Some(d) if d <= 2) => {
                 return true;
-            }
-            Component::Normal(_) => match &mut since_build {
-                Some(d) if *d <= 2 => *d += 1,
-                _ => since_build = None,
             },
-            _ => {}
+            | Component::Normal(_) => match &mut since_build {
+                | Some(d) if *d <= 2 => *d += 1,
+                | _ => since_build = None,
+            },
+            | _ => {},
         }
     }
     false
@@ -58,8 +69,8 @@ pub fn is_generated_content_cached(path: &Path) -> bool {
         return *verdict;
     }
     let verdict = match std::fs::read(path) {
-        Ok(bytes) => is_generated_text(&String::from_utf8_lossy(&bytes)),
-        Err(_) => false,
+        | Ok(bytes) => is_generated_text(&String::from_utf8_lossy(&bytes)),
+        | Err(_) => false,
     };
     guard.insert(path.to_path_buf(), verdict);
     verdict
@@ -67,8 +78,13 @@ pub fn is_generated_content_cached(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_attr_anchored_line, is_generated_path, is_generated_text};
     use std::path::Path;
+
+    use super::{
+        is_attr_anchored_line,
+        is_generated_path,
+        is_generated_text,
+    };
 
     #[test]
     fn target_build_out_layout_is_generated() {
@@ -87,7 +103,9 @@ mod tests {
         assert!(!is_generated_path(Path::new("src/generated/types.rs")));
         // `out` without a preceding literal `build` component is not cargo
         // build-script output.
-        assert!(!is_generated_path(Path::new("target/debug/out/probe.v1.rs")));
+        assert!(!is_generated_path(Path::new(
+            "target/debug/out/probe.v1.rs"
+        )));
         assert!(!is_generated_path(Path::new(
             "target/debug/build/probe.v1.rs"
         )));
@@ -113,7 +131,9 @@ mod tests {
 
     #[test]
     fn handwritten_files_have_no_marker() {
-        assert!(!is_generated_text("use std::fmt::Display;\n\nfn main() {}\n"));
+        assert!(!is_generated_text(
+            "use std::fmt::Display;\n\nfn main() {}\n"
+        ));
         assert!(!is_generated_text(""));
         // The marker only counts in the header: past 256 characters it is
         // body text, not a generator banner.
@@ -127,7 +147,9 @@ mod tests {
             "    #[arg(long, env = \"PORT\", default_value = \"3100\")]"
         ));
         assert!(is_attr_anchored_line("#[derive(Debug, Clone)]"));
-        assert!(is_attr_anchored_line("  #[serde(rename_all = \"kebab-case\")]"));
+        assert!(is_attr_anchored_line(
+            "  #[serde(rename_all = \"kebab-case\")]"
+        ));
     }
 
     #[test]

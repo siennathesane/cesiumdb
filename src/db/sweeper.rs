@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! IO-X flush sweeper — RECLAIM-ONLY (COMPACTION_DATAFLOW §15.3, R7-4).
 //!

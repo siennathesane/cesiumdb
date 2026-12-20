@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
 # Unit tests for the machine-generated-file classifiers (src/generated.rs).
 #
 # The crate's lib links rustc_private dylibs, which cannot link into a

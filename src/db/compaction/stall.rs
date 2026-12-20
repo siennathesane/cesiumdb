@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Write-stall telemetry, split by source (design M0 / COMPACTION_REPORT
 //! finding F6): the L0-stop gate and the frozen-memtable-capacity gate are

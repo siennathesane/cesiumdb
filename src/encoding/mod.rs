@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Key/value representation and ordering: the key/value byte types, the
 //! hybrid-logical clock, hashing, and SIMD-accelerated key comparison.

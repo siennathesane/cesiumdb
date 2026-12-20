@@ -1,6 +1,6 @@
-# cesium-lints
+# sunbeam-lints
 
-CesiumDB house lints, shipped as a compiled cargo subcommand. The `cargo
+Sunbeam Labs lints, shipped as a compiled cargo subcommand. The `cargo
 xtask lint` entry point builds it on demand and runs it over the crate:
 
 ```sh
@@ -10,7 +10,7 @@ cargo xtask lint --release  # build the driver in release first
 cargo xtask lint -- --workspace
 ```
 
-Everything after `--` is forwarded to the linter; `cargo cesium-lints -h`
+Everything after `--` is forwarded to the linter; `cargo sunbeam-lints -h`
 lists its options.
 
 ## The lints
@@ -164,7 +164,7 @@ toolchain has drifted. Manual equivalent:
 ```sh
 rustup component add rustc-dev --toolchain nightly
 RUSTC_BOOTSTRAP=1 cargo build --manifest-path tools/lints
-tools/lints/target/debug/cargo-cesium-lints --deny
+tools/lints/target/debug/cargo-sunbeam-lints --deny
 ```
 
 That single binary is the whole tool. It is the cargo subcommand *and* the

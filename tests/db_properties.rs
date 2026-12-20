@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite <sienna@r3t.io>
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Property-based tests for the CesiumDB public interface.
 //!

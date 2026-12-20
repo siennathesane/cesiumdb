@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! WAL test suite: unit tests, fault-injection tests, worker-loop tests
 //! (WAL_DESIGN §10). Kept in a sibling file to keep the implementation

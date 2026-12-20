@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Child process for tests/wal_crash.rs: writes acked records and kills
 //! itself with SIGKILL at the requested operation. Each ack appends the key

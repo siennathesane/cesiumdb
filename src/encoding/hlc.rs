@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 #[cfg(target_arch = "aarch64")]
 use std::sync::atomic::AtomicU128 as StdAtomicU128;

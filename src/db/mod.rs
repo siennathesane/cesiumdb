@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Engine orchestration: database state and lifecycle, options, the
 //! read/write cores, the flush (seal) path, the sweeper, and the

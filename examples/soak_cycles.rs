@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Throwaway soak probe: populate once, then reopen+read cycles —
 //! verifies correctness and referenced-size stay stable across cycles.

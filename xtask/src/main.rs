@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `cargo xtask` — developer automation for CesiumDB.
 //!
@@ -22,9 +22,15 @@ tasks:
   lint [--release] [args…]   run the house lints over the crate
                              (default: --deny; --fix swaps the mode;
                              everything else passes through to
-                             cargo-cesium-lints; `--` forwards cargo args)
+                             cargo-sunbeam-lints; `--` forwards cargo args)
   bench [args…]              run the db_bench-style benchmark binary
                              (args pass through to `bench`)
+  callgraph [--release] [args…]
+                             generate/traverse the workspace callgraph via
+                             the vendored sunbeam-callgraph tool
+                             (default: writes target/callgraph.json;
+                             args pass through — traverse/mcp pass straight
+                             through; `--release` builds the tool in release)
 
 options:
   -h, --help                 print this message";
@@ -39,6 +45,7 @@ fn main() -> ExitCode {
     match argv.next().as_deref() {
         | Some("lint") => lint(argv.collect()),
         | Some("bench") => bench(argv.collect()),
+        | Some("callgraph") => callgraph(argv.collect()),
         | Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -80,6 +87,86 @@ fn bench(args: Vec<String>) -> ExitCode {
     // workspace members share the root target dir
     let bin = root.join("target").join("debug").join("bench");
     match Command::new(&bin).args(&args).current_dir(&root).status() {
+        | Ok(status) if status.success() => ExitCode::SUCCESS,
+        | Ok(_) => ExitCode::FAILURE,
+        | Err(error) => {
+            eprintln!("error: could not run {}: {error}", bin.display());
+            ExitCode::FAILURE
+        },
+    }
+}
+
+/// Builds the vendored cargo-callgraph tool (its own self-rooted workspace —
+/// see tools/callgraph/Cargo.toml) and runs it against the repository.
+///
+/// Default invocation writes `target/callgraph.json` so `cargo xtask
+/// callgraph` is useful bare; explicit `--json`/`--dot` win, and the
+/// `traverse`/`mcp` subcommands pass straight through untouched.
+fn callgraph(args: Vec<String>) -> ExitCode {
+    let root = repo_root();
+    let callgraph_dir = root.join("tools").join("callgraph");
+    let tool_manifest = callgraph_dir.join("Cargo.toml");
+    if !tool_manifest.exists() {
+        eprintln!(
+            "error: callgraph tool not found at {}",
+            tool_manifest.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let mut release = false;
+    let mut passthrough: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            | "--release" => release = true,
+            | _ => passthrough.push(arg),
+        }
+    }
+
+    // 1. Build the tool. Its workspace inherits no config from the repo root
+    //    beyond .cargo/config.toml discovery walking up (panic = abort — fine
+    //    for a pure-Rust CLI; tools/lints needed unwind only for
+    //    librustc_driver, which this does not link).
+    let profile = if release { "release" } else { "debug" };
+    let mut build = Command::new("cargo");
+    build.args(["build", "-q"]);
+    if release {
+        build.arg("--release");
+    }
+    let status = build.current_dir(&callgraph_dir).status();
+    let Ok(status) = status else {
+        eprintln!("error: could not run cargo: could not spawn the build");
+        return ExitCode::FAILURE;
+    };
+    if !status.success() {
+        eprintln!("error: building cargo-sunbeam-callgraph failed");
+        return ExitCode::FAILURE;
+    }
+
+    // 2. Run it from the repo root so manifest auto-detection lands on the
+    //    repository's Cargo.toml.
+    let bin = callgraph_dir
+        .join("target")
+        .join(profile)
+        .join("cargo-sunbeam-callgraph");
+
+    // Default output when the caller asked for neither JSON nor DOT and is
+    // not running a subcommand (traverse reads a graph, mcp serves one).
+    let subcommand = passthrough
+        .first()
+        .is_some_and(|arg| arg == "traverse" || arg == "mcp" || arg == "--help" || arg == "-V");
+    let mut command = Command::new(&bin);
+    if !subcommand &&
+        !passthrough
+            .iter()
+            .any(|arg| arg == "--json" || arg == "--dot")
+    {
+        let default_out = root.join("target").join("callgraph.json");
+        println!("no --json/--dot given; writing {}", default_out.display());
+        command.arg("--json").arg(&default_out);
+    }
+    command.args(&passthrough).current_dir(&root);
+    match command.status() {
         | Ok(status) if status.success() => ExitCode::SUCCESS,
         | Ok(_) => ExitCode::FAILURE,
         | Err(error) => {
@@ -142,7 +229,7 @@ fn lint(args: Vec<String>) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if !status.success() {
-        eprintln!("error: building cargo-cesium-lints failed");
+        eprintln!("error: building cargo-sunbeam-lints failed");
         return ExitCode::FAILURE;
     }
 
@@ -156,7 +243,7 @@ fn lint(args: Vec<String>) -> ExitCode {
         .join("lints")
         .join("target")
         .join(profile)
-        .join("cargo-cesium-lints");
+        .join("cargo-sunbeam-lints");
     let mut command = Command::new(&bin);
     if !passthrough.iter().any(|arg| arg == "--fix") {
         command.arg("--deny");

@@ -1,5 +1,5 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Shutdown-cycle census (COMPACTION_DATAFLOW §16 gate, A5): repeated
 //! shutdowns with pending frozen memtables, in BOTH WAL modes. At every

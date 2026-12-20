@@ -1,4 +1,6 @@
-//! CesiumDB house lints.
+// SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
+
+//! Sunbeam Labs house lints.
 //!
 //! Hosts the house lints:
 //!
@@ -25,19 +27,19 @@
 //!   neither does a log in a different branch.
 //!
 //! `nested_imports` and the lazy subset of `fallback_methods` carry
-//! machine-applicable autofixes: run `cargo cesium-lints --fix` (or
+//! machine-applicable autofixes: run `cargo sunbeam-lints --fix` (or
 //! `cargo xtask lint --fix`) and the
 //! driver's suggestions are applied by cargo's rustfix engine (see README).
 //!
 //! Run with:
 //!
 //! ```text
-//! cargo cesium-lints --manifest-path <path> [--deny | --fix]
+//! cargo sunbeam-lints --manifest-path <path> [--deny | --fix]
 //! ```
 //!
 //! See this crate's README for recipes and the fixture test.
 //!
-//! The lints are linked directly into the `cargo-cesium-lints` binary
+//! The lints are linked directly into the `cargo-sunbeam-lints` binary
 //! (`src/main.rs`), which embeds the compiler driver — no dylint, no lint
 //! dylibs, and zero crates.io dependencies, so the
 //! tool builds offline against the pinned toolchain.
@@ -1095,9 +1097,9 @@ fn in_test_context(cx: &LateContext<'_>, start: rustc_span::def_id::LocalDefId) 
                         }
                     },
                     // `#[cfg(…)]`: the parsed trace carries the cfg entries.
-                    | rustc_attr_ir::Attribute::Parsed(
-                        rustc_attr_ir::AttributeKind::CfgTrace(entries),
-                    ) => {
+                    | rustc_attr_ir::Attribute::Parsed(rustc_attr_ir::AttributeKind::CfgTrace(
+                        entries,
+                    )) => {
                         if entries.iter().any(|(entry, _)| cfg_selects_test(entry)) {
                             return true;
                         }

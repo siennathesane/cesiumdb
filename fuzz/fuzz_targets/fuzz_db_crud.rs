@@ -1,20 +1,35 @@
 // Copyright (c) Sienna Meridian Satterwhite
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 
 #![no_main]
 
 use std::collections::HashMap;
 
-use cesiumdb::{Db, DbOptions};
-use libfuzzer_sys::arbitrary::Arbitrary;
-use libfuzzer_sys::fuzz_target;
+use cesiumdb::{
+    Db,
+    DbOptions,
+};
+use libfuzzer_sys::{
+    arbitrary::Arbitrary,
+    fuzz_target,
+};
 
 // A single operation against the database.
 #[derive(Arbitrary, Debug)]
 enum Op {
-    Put { ns: u8, key: Vec<u8>, value: Vec<u8> },
-    Get { ns: u8, key: Vec<u8> },
-    Delete { ns: u8, key: Vec<u8> },
+    Put {
+        ns: u8,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Get {
+        ns: u8,
+        key: Vec<u8>,
+    },
+    Delete {
+        ns: u8,
+        key: Vec<u8>,
+    },
     Sync,
     Compact,
 }
@@ -74,7 +89,7 @@ fuzz_target!(|ops: Vec<Op>| {
 
     for op in ops {
         match op {
-            Op::Put { ns, key, value } => {
+            | Op::Put { ns, key, value } => {
                 // libfuzzer can generate empty keys; skip them because
                 // CesiumDB requires keys to be non-empty.
                 if key.is_empty() {
@@ -82,32 +97,30 @@ fuzz_target!(|ops: Vec<Op>| {
                 }
                 let _ = db.put_ns(ns as u64, &key, &value);
                 model.put(ns, key, value);
-            }
-            Op::Get { ns, key } => {
+            },
+            | Op::Get { ns, key } => {
                 if key.is_empty() {
                     continue;
                 }
                 let actual = db.get_ns(ns as u64, &key);
                 let expected = model.get(ns, &key);
                 match actual {
-                    Ok(Some(v)) if !v.is_empty() => {
+                    | Ok(Some(v)) if !v.is_empty() => {
                         assert_eq!(
                             v.as_ref(),
                             expected.as_deref().unwrap_or_default(),
                             "get mismatch for ns={ns}, key={key:?}"
                         );
-                    }
-                    Ok(None) => {
-                        assert!(
-                            expected.is_none(),
-                            "expected Some for ns={ns}, key={key:?}"
-                        );
-                    }
-                    Ok(Some(v)) if v.is_empty() && expected == Some(Vec::new()) => {}
-                    Err(_) => {
-                        // Errors are acceptable during fuzzing (e.g. I/O issues)
-                    }
-                    _ => {
+                    },
+                    | Ok(None) => {
+                        assert!(expected.is_none(), "expected Some for ns={ns}, key={key:?}");
+                    },
+                    | Ok(Some(v)) if v.is_empty() && expected == Some(Vec::new()) => {},
+                    | Err(_) => {
+                        // Errors are acceptable during fuzzing (e.g. I/O
+                        // issues)
+                    },
+                    | _ => {
                         if let Some(ref exp) = expected {
                             assert_eq!(
                                 actual.unwrap().unwrap().as_ref(),
@@ -115,23 +128,23 @@ fuzz_target!(|ops: Vec<Op>| {
                                 "get mismatch for ns={ns}, key={key:?}"
                             );
                         }
-                    }
+                    },
                 }
-            }
-            Op::Delete { ns, key } => {
+            },
+            | Op::Delete { ns, key } => {
                 if key.is_empty() {
                     continue;
                 }
                 let _ = db.delete_ns(ns as u64, &key);
                 model.delete(ns, &key);
-            }
-            Op::Sync => {
+            },
+            | Op::Sync => {
                 let _ = db.sync();
-            }
-            Op::Compact => {
+            },
+            | Op::Compact => {
                 let _ = db.compact();
                 wait_for_compaction(&db);
-            }
+            },
         }
     }
 
@@ -140,19 +153,19 @@ fuzz_target!(|ops: Vec<Op>| {
         for (key, expected) in map {
             let actual = db.get_ns(*ns as u64, key);
             match actual {
-                Ok(Some(v)) => {
+                | Ok(Some(v)) => {
                     assert_eq!(
                         v.as_ref(),
                         expected.as_slice(),
                         "final mismatch for ns={ns}, key={key:?}"
                     );
-                }
-                Ok(None) => {
+                },
+                | Ok(None) => {
                     panic!("final mismatch for ns={ns}, key={key:?}: expected Some, got None");
-                }
-                Err(_) => {
+                },
+                | Err(_) => {
                     // Errors are acceptable during fuzzing
-                }
+                },
             }
         }
     }

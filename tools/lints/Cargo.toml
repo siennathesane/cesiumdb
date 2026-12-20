@@ -1,13 +1,11 @@
-# Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-# SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+# SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
 
 [package]
-name = "cesium-lints"
+name = "sunbeam-lints"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
-license = "GPL-3.0-only WITH Classpath-exception-2.0"
-description = "CesiumDB house lints as a cargo subcommand: cargo cesium-lints"
+license = "LicenseRef-Sunbeam-Source-Available"
+description = "Sunbeam Labs internal linter"
 publish = false
 
 [workspace]
@@ -23,7 +21,7 @@ publish = false
 #   RUSTC_BOOTSTRAP=1 cargo build --manifest-path tools/lints
 
 [[bin]]
-name = "cargo-cesium-lints"
+name = "cargo-sunbeam-lints"
 path = "src/main.rs"
 
 # Building needs RUSTC_BOOTSTRAP=1 in the environment (rustc_private crates

@@ -1,10 +1,9 @@
-// Copyright (c) Sienna Satterwhite, CesiumDB Contributors
-// SPDX-License-Identifier: GPL-3.0-only WITH Classpath-exception-2.0
+// SPDX-License-Identifier: LicenseRef-Sunbeam-Source-Available
 
 //! Bakes two facts about the toolchain compiling this package into the
 //! binary:
 //!
-//! * `CESIUM_RUSTC_COMMIT` — the rustc commit hash. The binary embeds the
+//! * `SUNBEAM_RUSTC_COMMIT` — the rustc commit hash. The binary embeds the
 //!   compiler (links `librustc_driver`), so it can only lint with the toolchain
 //!   it was built against; the subcommand compares this hash against the active
 //!   toolchain and refuses to run a mismatched binary.
@@ -39,7 +38,7 @@ fn main() {
         .filter(|hash| !hash.is_empty() && *hash != "unknown")
         .expect("could not determine the rustc commit hash")
         .to_string();
-    println!("cargo:rustc-env=CESIUM_RUSTC_COMMIT={commit}");
+    println!("cargo:rustc-env=SUNBEAM_RUSTC_COMMIT={commit}");
 
     let sysroot = rustc_output(&["--print", "sysroot"]);
     let sysroot = sysroot.trim();

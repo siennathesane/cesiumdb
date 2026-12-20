@@ -1,0 +1,53 @@
+[package]
+name = "sunbeam-callgraph"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Sunbeam-Source-Available"
+authors = ["Sunbeam Labs Engineering <hello@sunbeamlabs.eu>"]
+publish = false
+
+# Self-rooted workspace: It must NOT join the repository's
+# root workspace — the ra_ap_* / rmcp dependency universe is large and
+# version-pinned, and CI builds only the root package.
+[workspace]
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+indexmap = "2"
+petgraph = "0.6"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+regex = "1"
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+indexmap.workspace = true
+petgraph.workspace = true
+ra_ap_base_db = "0.0.337"
+ra_ap_hir = "0.0.337"
+ra_ap_ide = "0.0.337"
+ra_ap_ide_db = "0.0.337"
+ra_ap_load-cargo = "0.0.337"
+ra_ap_paths = "0.0.337"
+ra_ap_project_model = "0.0.337"
+ra_ap_syntax = "0.0.337"
+ra_ap_vfs = "0.0.337"
+rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+tokio = { workspace = true, features = ["io-std", "macros", "rt-multi-thread"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
+[[bin]]
+name = "cargo-sunbeam-callgraph"
+path = "src/main.rs"

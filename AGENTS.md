@@ -4,6 +4,12 @@ This is an advanced LSM-tree database designed to maximumize performance.
 
 Under no circumstances are you allowed to lower, work around, or otherwise make an attempt to escape linting or testing requirements.
 
+# Licensing
+
+CesiumDB is distributed under an OSI-compatible license. However, the callgraph & linter tools are proprietary, source-available, non-modifiable, and non-distributable. You may not modify or distribute the callgraph & linter tools in any way.
+
+The tools are licensed under the Sunbeam Labs Source-Available License 1.0 (`LicenseRef-Sunbeam-Source-Available`): `sunbeam-callgraph` in `tools/callgraph/`, `sunbeam-lints` in `tools/lints/` — each directory carries the full license text in its LICENSE file.
+
 # Testing
 
 This project uses nextest, a next-generation test runner for Rust. To run tests, use: `cargo nextest run --no-fail-fast`.
