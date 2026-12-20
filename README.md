@@ -25,109 +25,11 @@ It's ✨ __FAST__ ✨ and has a few interesting features:
 * Hybrid Logical Clock (HLC) for deterministic versioning
 * Memory-mapped segment files with bloom-filter-accelerated lookups
 
-### How _Fast_ is Fast?
-
-Here are some benchmarks from the built-in `bench` binary (Apple Silicon M1 Pro, release build, 8 threads, ~5 GiB dataset):
-
-| Workload | Value Size | Ops/sec | µs/op | MB/s | P99.99 |
-|----------|-----------|---------|-------|------|--------|
-| fillrandom | 400 B | ~450K | 2.2 | 173 | 320 ms |
-| overwrite  | 400 B | ~470K | 2.1 | 180 | 170 ms |
-
-Compared to RocksDB 9.9.3 with the same configuration:
-
-| Workload | CesiumDB ops/sec | RocksDB ops/sec | Speed-up |
-|----------|------------------|-----------------|----------|
-| fillrandom | ~452K | ~105K | **4.3×** |
-| overwrite  | ~470K | ~108K | **4.4×** |
-
-The benchmark uses realistic LSM-tree defaults (exponential level growth, 128 MiB memtables, etc.).
-You can reproduce the comparison with the included script:
-
-```bash
-./compare_bench.sh fillrandom   # or overwrite, readrandom, readwhilewriting
-```
-
-Internal micro-benchmarks:
-
-* Bloom filter lookups: ~860 _picoseconds_
-* Merge operator: ~115 ms for a full table scan of 800,000 keys across 8 memtables
-
-## Usage
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-cesiumdb = "0.1.0"
-```
-
-And use:
-
-```rust
-use cesiumdb::{Db, DbOptions};
-
-let mut opts = DbOptions::default();
-opts.data_dir(std::path::PathBuf::from("/var/lib/cesiumdb"));
-let db = Db::open(opts);
-
-// simple put/get
-db.put(b"key", b"value").unwrap();
-let value = db.get(b"key").unwrap();
-
-// with a namespace
-db.put_ns(1, b"key", b"value").unwrap();
-let value = db.get_ns(1, b"key").unwrap();
-```
-
-See the [API documentation](https://docs.rs/cesiumdb) for more information.
-
-## Namespaces are not Column Families
-
-CesiumDB uses a construct I call "namespacing". It's a way for data of a similar type to be grouped together, but it is
-not stored separately than other namespaced data. Namespaces are ultimately glorified range markers to ensure fast data
-lookups across a large set of internal data, and a bit of a way to make it easy for users to manage their data. I would
-argue namespaces are closer to tables than column families.
-
-## Hybrid Logical Clocks
-
-CesiumDB does let you bring your own hybrid logical clock implementation for key versioning. This is useful if you have
-a specific HLC implementation you want to use, or if you want to use a different clock entirely. This is done by
-implementing the `HLC` trait and passing it to the `DbOptions` clock setter. However, if you can provide a more precise
-clock than the provided one, please submit an issue or PR so we can all benefit from it.
-
-## Benchmarking
-
-A `db_bench`-style benchmark binary is included:
-
-```bash
-cargo build --release -p xtask --bin bench
-
-# 1M random writes, 400 B values, 8 threads
-./target/release/bench --benchmarks=fillrandom,stats --num=1000000 --threads=8
-```
-
-# Realistic defaults (exponential level growth, larger memtables)
-./benchmark.sh fillrandom
-
-# Head-to-head comparison with RocksDB
-./compare_bench.sh fillrandom   # or overwrite, readrandom, readwhilewriting
-```
-
-`benchmark.sh` uses sensible LSM defaults out of the box (`TARGET_FILE_SIZE_MULTIPLIER=10`,
-128 MiB memtables, etc.). You can override any setting via environment variables—see the
-script header for the full list.
-
 ## Unsafety: Or... How To Do Dangerous Things Safely
 
-There is a non-trivial amount of `unsafe` code. Most of it is related to the internal implementation with `mmap` (which
-cannot be made safe) and its entrypoints (the handlers and such). I also make use of pointer arithmetic on
-memory-mapped file locations. This is one of the areas where safety comes at the cost of performance. However, if you
-can find a way to make it safe, please submit an issue or PR. I would love to see it!
+There is a non-trivial amount of `unsafe` code. Most of it is related to the internal implementation with `mmap` (which cannot be made safe) and its entrypoints (the handlers and such). I also make use of pointer arithmetic on memory-mapped file locations. This is one of the areas where safety comes at the cost of performance. However, if you can find a way to make it safe, please submit an issue or PR. I would love to see it!
 
-There is ✨ __EXTENSIVE__ ✨ testing around the `unsafe` code, and I am confident in its correctness. My
-goal is to keep this project at a high degree of code coverage with tests to help continue to ensure said confidence.
-However, if you find a bug, please submit an issue or PR.
+There is ✨ __EXTENSIVE__ ✨ testing around the `unsafe` code, and I am confident in its correctness. My goal is to keep this project at a high degree of code coverage with tests to help continue to ensure said confidence. However, if you find a bug, please submit an issue or PR.
 
 ## Contributing
 
