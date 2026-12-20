@@ -33,8 +33,7 @@ There is ✨ __EXTENSIVE__ ✨ testing around the `unsafe` code, and I am confid
 
 ## Contributing
 
-Contributions are welcome! Please submit a PR with your changes. If you're unsure about the changes, please submit an
-issue first.
+Contributions are welcome! Please submit a PR with your changes. If you're unsure about the changes, please submit an issue first.
 
 ## To Do's
 
@@ -62,9 +61,6 @@ An alphabetical list of things I'd like to actually do for the long-term safety 
 
 CesiumDB is licensed under GPL v3.0. That means any software you distribute that links CesiumDB must itself be GPL —
 fine for internal use, for services you run on your own infrastructure, and for open-source projects; not fine for
-shipping a closed-source product. If you would like a non-GPL or commercial license, please reach out :simple_smile:
+shipping a closed-source product. If you would like a non-GPL or commercial license, please reach out :)
 
-The developer tooling is separate: `sunbeam-callgraph` (`tools/callgraph/`) and `sunbeam-lints` (`tools/lints/`) are
-proprietary, source-available software licensed under the Sunbeam Labs Source-Available License 1.0
-(`LicenseRef-Sunbeam-Source-Available`) — see each directory's `LICENSE` file. They may be read and studied in the
-repository, but not modified, redistributed, or executed outside their permitted use.
+The developer tooling is separate: [`sunbeam-callgraph`](tools/callgraph/) and [`sunbeam-lints`](tools/lints/) are proprietary, source-available software licensed under the Sunbeam Labs Source-Available License 1.0 — see each directory's `LICENSE` file. They may be read and studied in the repository, but not modified, redistributed, or executed outside their permitted use.
