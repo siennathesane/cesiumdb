@@ -139,9 +139,15 @@ unsafe fn simd_memcmp_avx2(a: &[u8], b: &[u8]) -> Ordering {
 
     // Process 32-byte chunks with AVX2
     while offset + 32 <= len {
-        // SAFETY: We've verified the offset is in bounds
-        let chunk_a = _mm256_loadu_si256(a.as_ptr().add(offset) as *const __m256i);
-        let chunk_b = _mm256_loadu_si256(b.as_ptr().add(offset) as *const __m256i);
+        // SAFETY: offset + 32 <= len for both slices, so the pointer
+        // arithmetic and the 32-byte unaligned loads stay in bounds of `a`
+        // and `b`.
+        let (chunk_a, chunk_b) = unsafe {
+            (
+                _mm256_loadu_si256(a.as_ptr().add(offset) as *const __m256i),
+                _mm256_loadu_si256(b.as_ptr().add(offset) as *const __m256i),
+            )
+        };
 
         let cmp = _mm256_cmpeq_epi8(chunk_a, chunk_b);
         let mask = _mm256_movemask_epi8(cmp);
@@ -170,9 +176,15 @@ unsafe fn simd_memcmp_sse2(a: &[u8], b: &[u8]) -> Ordering {
 
     // Process 16-byte chunks with SSE2
     while offset + 16 <= len {
-        // SAFETY: We've verified the offset is in bounds
-        let chunk_a = _mm_loadu_si128(a.as_ptr().add(offset) as *const __m128i);
-        let chunk_b = _mm_loadu_si128(b.as_ptr().add(offset) as *const __m128i);
+        // SAFETY: offset + 16 <= len for both slices, so the pointer
+        // arithmetic and the 16-byte unaligned loads stay in bounds of `a`
+        // and `b`.
+        let (chunk_a, chunk_b) = unsafe {
+            (
+                _mm_loadu_si128(a.as_ptr().add(offset) as *const __m128i),
+                _mm_loadu_si128(b.as_ptr().add(offset) as *const __m128i),
+            )
+        };
 
         let cmp = _mm_cmpeq_epi8(chunk_a, chunk_b);
         let mask = _mm_movemask_epi8(cmp);

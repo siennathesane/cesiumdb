@@ -595,6 +595,9 @@ pub(crate) fn write_all_sync<W: Write>(file: &mut W, mut bytes: &[u8]) -> IoResu
 fn preallocate(file: &File, target: u64) {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `fallocate` on a valid open file descriptor only reserves
+        // space in place; the result is ignored by contract (failure is
+        // non-fatal — ENOSPC then surfaces on write).
         unsafe {
             let _ = libc::fallocate(file.as_raw_fd(), 0, 0, target as i64);
         }

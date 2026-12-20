@@ -515,8 +515,12 @@ mod tests {
             // Write block to map
             let offset = i * BLOCK_SIZE;
             let block_range = offset..(offset + BLOCK_SIZE);
-            map.write_to_range(block_range, |slice| unsafe {
-                block.finalize(slice.as_mut_ptr());
+            map.write_to_range(block_range, |slice| {
+                // SAFETY: `slice` is exactly BLOCK_SIZE bytes of the map
+                // reserved above; `finalize` writes only within it.
+                unsafe {
+                    block.finalize(slice.as_mut_ptr());
+                }
             })
             .unwrap();
         }

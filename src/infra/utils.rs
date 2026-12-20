@@ -19,6 +19,9 @@ pub trait Deserializer {
 /// after 6-7 ms, with the write tail scaling with runqueue depth.
 pub(crate) fn become_background_thread() {
     #[cfg(target_os = "linux")]
+    // SAFETY: `setpriority(PRIO_PROCESS, …)` only lowers the calling
+    // thread's scheduling priority; `gettid()` identifies this same thread,
+    // so no foreign thread's state is touched.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as u32, 10);
     }

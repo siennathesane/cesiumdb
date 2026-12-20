@@ -532,13 +532,21 @@ mod tests {
             // Write blocks
             let offset = i * BLOCK_SIZE;
             key_map
-                .write_to_range(offset..(offset + BLOCK_SIZE), |slice| unsafe {
-                    key_block.finalize(slice.as_mut_ptr());
+                .write_to_range(offset..(offset + BLOCK_SIZE), |slice| {
+                    // SAFETY: `slice` is exactly BLOCK_SIZE bytes of the
+                    // freshly grown map; `finalize` writes only within it.
+                    unsafe {
+                        key_block.finalize(slice.as_mut_ptr());
+                    }
                 })
                 .expect("Failed to write key block");
             val_map
-                .write_to_range(offset..(offset + BLOCK_SIZE), |slice| unsafe {
-                    val_block.finalize(slice.as_mut_ptr());
+                .write_to_range(offset..(offset + BLOCK_SIZE), |slice| {
+                    // SAFETY: `slice` is exactly BLOCK_SIZE bytes of the
+                    // freshly grown map; `finalize` writes only within it.
+                    unsafe {
+                        val_block.finalize(slice.as_mut_ptr());
+                    }
                 })
                 .expect("Failed to write value block");
             // Update indexes - strip timestamp before indexing (last 16 bytes)
@@ -624,13 +632,21 @@ mod tests {
             .expect("failed to add value entry");
 
         key_map
-            .write_to_range(0..BLOCK_SIZE, |slice| unsafe {
-                key_block.finalize(slice.as_mut_ptr());
+            .write_to_range(0..BLOCK_SIZE, |slice| {
+                // SAFETY: `slice` is exactly BLOCK_SIZE bytes of the
+                // freshly grown map; `finalize` writes only within it.
+                unsafe {
+                    key_block.finalize(slice.as_mut_ptr());
+                }
             })
             .expect("failed to write key block");
         val_map
-            .write_to_range(0..BLOCK_SIZE, |slice| unsafe {
-                val_block.finalize(slice.as_mut_ptr());
+            .write_to_range(0..BLOCK_SIZE, |slice| {
+                // SAFETY: `slice` is exactly BLOCK_SIZE bytes of the
+                // freshly grown map; `finalize` writes only within it.
+                unsafe {
+                    val_block.finalize(slice.as_mut_ptr());
+                }
             })
             .expect("failed to write val block");
 

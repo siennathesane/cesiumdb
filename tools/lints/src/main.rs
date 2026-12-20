@@ -100,13 +100,14 @@ impl rustc_driver::Callbacks for HouseLints {
 fn driver_main() {
     let mut args: Vec<String> = std::env::args().collect();
     // When cargo runs this binary as RUSTC_WORKSPACE_WRAPPER, it passes the
-    // real rustc binary path as the first argument (RUSTC_WRAPPER protocol);
-    // the embedded compiler replaces it, so drop it.
+    // real rustc binary as the first argument (RUSTC_WRAPPER protocol) —
+    // often as a bare "rustc" that only resolves via PATH and never as a
+    // file relative to our cwd, and as "rustc.exe" on Windows. The embedded
+    // compiler replaces it, so drop it by name, not by filesystem check.
     if args.len() > 2 &&
         std::path::Path::new(&args[1])
-            .file_name()
-            .is_some_and(|name| name == "rustc") &&
-        std::path::Path::new(&args[1]).is_file()
+            .file_stem()
+            .is_some_and(|name| name == "rustc")
     {
         args.remove(1);
     }

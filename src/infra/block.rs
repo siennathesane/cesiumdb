@@ -630,6 +630,8 @@ mod tests {
     fn test_finalize_empty_block() {
         let block = Block::new();
         let mut buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(buffer.as_mut_ptr());
         }
@@ -643,6 +645,8 @@ mod tests {
         let entry = [1, 2, 3, 4];
         block.add_entry(&entry, EntryFlag::Complete).unwrap();
         let mut buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(buffer.as_mut_ptr());
         }
@@ -661,6 +665,8 @@ mod tests {
         block.add_entry(&entry1, EntryFlag::Complete).unwrap();
         block.add_entry(&entry2, EntryFlag::Complete).unwrap();
         let mut buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(buffer.as_mut_ptr());
         }
@@ -683,6 +689,8 @@ mod tests {
         block.add_entry(&entry, EntryFlag::Complete).unwrap();
 
         let mut buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(buffer.as_mut_ptr());
         }
@@ -709,6 +717,8 @@ mod tests {
         let entry2 = [5, 6, 7, 8, 9, 10];
         block.add_entry(&entry2, EntryFlag::Complete).unwrap();
         let mut buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(buffer.as_mut_ptr());
         }
@@ -901,6 +911,8 @@ mod tests {
         block.add_entry(data3, EntryFlag::Complete).unwrap();
 
         let mut block_buffer = vec![0u8; BLOCK_SIZE];
+        // SAFETY: `block_buffer` is `BLOCK_SIZE` bytes of exclusively owned
+        // storage; `finalize` writes only within it.
         unsafe {
             block.finalize(block_buffer.as_mut_ptr());
         }
