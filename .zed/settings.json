@@ -21,6 +21,18 @@
     }
   },
 
+  // Project-scoped MCP context server: the callgraph tool, launched via
+  // xtask so it inherits the repo toolchain and builds into target/.
+  // `callgraph mcp` execs the server, so Zed's kill lands on the server
+  // itself, not an orphaned rust-analyzer database behind `cargo`.
+  "context_servers": {
+    "sunbeam-callgraph": {
+      "command": "cargo",
+      "args": ["xtask", "callgraph", "--release", "mcp"],
+      "timeout": 300
+    }
+  },
+
   // The repo's rustfmt.toml uses nightly-only options (imports_granularity,
   // group_imports, ...); rust-toolchain.toml pins nightly, so rust-analyzer
   // formats with the correct rustfmt.

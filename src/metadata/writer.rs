@@ -281,12 +281,27 @@ mod tests {
             .collect();
         writer.commit_burst(&edits).unwrap();
 
-        // all ten edits replay from the manifest
-        let recovered =
-            crate::metadata::reader::ManifestReader::recover_with_quality(temp_dir.path(), 7)
-                .unwrap();
-        let vs = recovered.version_set.expect("burst replayed");
-        assert_eq!(vs.segments.len(), 10);
+        // all ten edits replay from the manifest — raw decode, since the
+        // referenced segment files don't exist here and recovery eagerly
+        // opens every live Add (they'd be skipped as benign)
+        let mut reader = crate::metadata::reader::ManifestReader::open(temp_dir.path()).unwrap();
+        let (replayed, truncated_at) = reader.read_all_edits_with_quality().unwrap();
+        assert!(truncated_at.is_none(), "burst must not tear the tail");
+        assert_eq!(replayed.len(), 10);
+        for (i, edit) in replayed.iter().enumerate() {
+            match edit {
+                | VersionEdit::AddL0Segment {
+                    segment_id,
+                    key_range,
+                    size,
+                } => {
+                    assert_eq!(*segment_id, i as u64);
+                    assert_eq!(*key_range, (vec![i as u8], vec![i as u8 + 1]));
+                    assert_eq!(*size, 1000 + i as u64);
+                },
+                | other => panic!("wrong edit type: {other:?}"),
+            }
+        }
     }
 
     #[test]

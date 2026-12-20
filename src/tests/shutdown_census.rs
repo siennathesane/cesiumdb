@@ -12,6 +12,8 @@ use std::{
     path::PathBuf,
 };
 
+use super::util;
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cesiumdb_shutdown_census_{tag}_{}",
@@ -61,7 +63,7 @@ fn dump_state(label: &str, dir: &std::path::Path) {
         "  segments: {}",
         if segs.is_empty() { "-".into() } else { segs }
     );
-    match cesiumdb::manifest_census(dir) {
+    match util::manifest_census(dir) {
         | Ok((l0, _, levels)) => {
             let mut ids: Vec<u64> = l0.into_iter().collect();
             for (_, lv) in levels {
@@ -86,11 +88,11 @@ fn dump_state(label: &str, dir: &std::path::Path) {
     }
 }
 
-fn open_opts(path: &std::path::Path, wal: bool) -> std::sync::Arc<cesiumdb::Db> {
-    let mut opts = cesiumdb::DbOptions::new();
+fn open_opts(path: &std::path::Path, wal: bool) -> std::sync::Arc<crate::Db> {
+    let mut opts = crate::DbOptions::new();
     opts.data_dir(path.to_path_buf());
     opts.wal_enabled(wal);
-    cesiumdb::Db::open(opts).expect("open")
+    crate::Db::open(opts).expect("open")
 }
 
 /// Referenced segment ids straight from the manifest replay.
@@ -98,7 +100,7 @@ fn open_opts(path: &std::path::Path, wal: bool) -> std::sync::Arc<cesiumdb::Db> 
 type ManifestIds = (BTreeSet<u64>, Vec<(Vec<u8>, Vec<u8>)>);
 
 fn manifest_ids(path: &std::path::Path) -> ManifestIds {
-    let (l0_ids, l0_ranges, level_ids) = cesiumdb::manifest_census(path).expect("manifest replay");
+    let (l0_ids, l0_ranges, level_ids) = util::manifest_census(path).expect("manifest replay");
     let mut ids = l0_ids;
     for (_, level) in level_ids {
         ids.extend(level);

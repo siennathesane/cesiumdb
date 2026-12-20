@@ -3,6 +3,9 @@
 
 //! Unit tests for the public [`Db`] API.
 
+mod shutdown_census;
+mod util;
+
 use std::sync::Arc;
 
 use crate::{

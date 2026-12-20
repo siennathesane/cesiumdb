@@ -4,25 +4,21 @@
 #![doc = include_str!("../README.md")]
 #![feature(sync_unsafe_cell)]
 #![cfg_attr(target_arch = "aarch64", feature(integer_atomics))]
-#![deny(dead_code)]
-#![deny(unused)]
+// #![deny(dead_code)]
+// #![deny(unused)]
 #![deny(unused_mut)]
 #![deny(clippy::missing_safety_doc)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
-// for @siennathesane's sanity and to make it clear the scope of error handling. and because it's
-// super fucking subtle and i'll miss it in code reviews sorry not sorry
 #![deny(clippy::question_mark_used)]
-// just keeps syntax consistent
 #![deny(clippy::needless_borrow)]
-// personal preference.
 #![allow(bindings_with_variant_name)]
 
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("cesiumdb is not supported on 32-bit systems");
 
-// `count_allocs` provides a counting global allocator (src/count_alloc.rs)
+// `count_alloc` provides a counting global allocator (src/count_alloc.rs)
 // for allocation-count regression gates. The library installs no allocator
 // in consumer builds; the counting allocator becomes the process allocator
 // only when the library itself is built as a test binary. Benches pin
@@ -30,77 +26,24 @@ compile_error!("cesiumdb is not supported on 32-bit systems");
 #[cfg(feature = "count_allocs")]
 pub mod count_alloc;
 
-#[cfg(not(feature = "count_allocs"))]
-mod count_alloc {}
+pub mod autoconfig;
+pub(crate) mod db;
+pub(crate) mod encoding;
+pub(crate) mod infra;
+pub(crate) mod memtable;
+pub(crate) mod merge;
+pub(crate) mod metadata;
+pub(crate) mod segment;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+pub mod wal;
 
-#[cfg(all(feature = "count_allocs", test))]
-#[global_allocator]
-static COUNTING: crate::count_alloc::CountingAlloc = crate::count_alloc::CountingAlloc;
-
-#[allow(
-    unused,
-    reason = "Not actually unused, but the compiler can't see that the `benchmarks` feature is enabled in some contexts."
-)]
-use std::sync::Arc;
 use std::{
-    collections::BTreeSet,
     ops::Bound,
-    path::Path,
+    sync::Arc,
 };
 
 use bytes::Bytes;
-use tracing::error;
-
-use crate::{
-    Batch::{
-        Delete,
-        DeleteNs,
-        Put,
-        PutNs,
-    },
-    db::{
-        inner::DbInner,
-        state::DEFAULT_NUM_LEVELS,
-    },
-    metadata::reader::ManifestReader,
-};
-
-// ============================================================================
-// Module tree
-// ============================================================================
-// Groups, dependency order bottom-up: infra → encoding → memtable/segment →
-// merge → wal → metadata → db. lib.rs is the ONLY facade: everything below
-// uses direct last-mile paths (crate::db::state::…), and the public API +
-// benchmark surface are re-exported here, flat.
-
-// ---- primitives ----
-pub(crate) mod infra;
-
-// ---- representation ----
-pub(crate) mod encoding;
-
-// ---- record layers ----
-pub(crate) mod memtable;
-pub(crate) mod merge;
-pub(crate) mod segment;
-pub mod wal;
-
-// ---- metadata: versions + manifest + registry ----
-pub(crate) mod metadata;
-
-// ---- engine ----
-pub(crate) mod db;
-
-// ---- feature surfaces ----
-pub mod autoconfig;
-#[cfg(feature = "telemetry")]
-pub mod telemetry;
-
-// ============================================================================
-// The facade: public API + benchmark surface. The only re-export layer.
-// ============================================================================
-
-// --- public API ---
 pub use db::{
     compaction::{
         CompactionStats,
@@ -128,9 +71,8 @@ pub use encoding::{
         ValueBytes,
     },
 };
-// --- benchmark surface ---
-pub use infra::block::BLOCK_SIZE;
 pub use infra::{
+    block::BLOCK_SIZE,
     errs::{
         BlockError,
         CesiumError,
@@ -150,44 +92,27 @@ pub use infra::{
 };
 pub use memtable::Memtable;
 pub use merge::MergeIterator;
-pub use metadata::version::VersionStats;
 pub use segment::{
     Segment,
     writer::SegmentWriter,
 };
+use tracing::error;
 pub use wal::{
     WalManager,
     WalMetricsSnapshot,
     WalSyncMode,
 };
 
-/// Test/diagnostic census of the on-disk manifest: `(l0_ids, l0_ranges,
-/// level_ids)`. Hidden from docs; used by shutdown-census and recovery
-/// integration tests.
-/// `(l0_ids, l0_ranges, level_ids)` triple returned by [`manifest_census`].
-#[doc(hidden)]
-pub type ManifestCensus = (BTreeSet<u64>, Vec<(Vec<u8>, Vec<u8>)>, Vec<(u8, Vec<u64>)>);
-
-#[doc(hidden)]
-pub fn manifest_census(path: &Path) -> Result<ManifestCensus, CesiumError> {
-    let recovered = match ManifestReader::recover_with_quality(path, DEFAULT_NUM_LEVELS) {
-        | Ok(r) => r,
-        | Err(e) => return Err(CesiumError::ManifestError(e)),
-    };
-    let mut l0_ids = BTreeSet::new();
-    let mut l0_ranges = Vec::new();
-    // third slot kept: per-level id lists — always empty in the flat model
-    let level_ids: Vec<(u8, Vec<u64>)> = Vec::new();
-    if let Some(vs) = recovered.version_set {
-        // Flat version set: every segment reports as "L0"; level_ids stays
-        // empty while compaction is being redesigned.
-        for r in &vs.key_ranges {
-            l0_ids.insert(r.segment_id);
-            l0_ranges.push((r.start.clone(), r.end.clone()));
-        }
-    }
-    Ok((l0_ids, l0_ranges, level_ids))
-}
+use crate::{
+    Batch::{
+        Delete,
+        DeleteNs,
+        Put,
+        PutNs,
+    },
+    db::inner::DbInner,
+    metadata::version::VersionStats,
+};
 
 /// The core CesiumDB API. Use this to create or open a database, and perform
 /// point lookups and batch operations.

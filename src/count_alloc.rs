@@ -3,7 +3,9 @@
 
 //! Counting global allocator (feature `count_allocs`): per-thread
 //! allocation counters for the zero-allocation regression gates. Installed
-//! as the process-wide global allocator while the feature is enabled.
+//! as the process-wide global allocator when the library itself is built
+//! as a test binary; consumer builds install no allocator, benches pin
+//! mimalloc, and the `alloc_probe` example pins `CountingAlloc` explicitly.
 
 use std::{
     alloc::{
@@ -86,3 +88,12 @@ pub fn global_count() -> usize {
 pub fn global_bytes() -> usize {
     BYTES.load(Ordering::Relaxed)
 }
+
+/// Installs this allocator as the process allocator when the library itself
+/// is built as a test binary (`--features count_allocs` + `cfg(test)`, i.e.
+/// the unit-test build). The module is only compiled with the feature, so
+/// plain `cfg(test)` here matches the old `all(feature = "count_allocs", test)`
+/// gate in `lib.rs`.
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: CountingAlloc = CountingAlloc;

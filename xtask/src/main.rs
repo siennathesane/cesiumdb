@@ -8,6 +8,8 @@
 //! joins the root workspace (unlike `tools/lints`, which must stay out —
 //! its rustc-private dependency universe is ABI-pinned to the toolchain).
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     path::PathBuf,
     process::{
@@ -30,7 +32,9 @@ tasks:
                              the vendored sunbeam-callgraph tool
                              (default: writes target/callgraph.json;
                              args pass through — traverse/mcp pass straight
-                             through; `--release` builds the tool in release)
+                             through; `--release` builds the tool in release;
+                             `callgraph mcp` execs the MCP server — the Zed
+                             project context server points here)
 
 options:
   -h, --help                 print this message";
@@ -126,10 +130,13 @@ fn callgraph(args: Vec<String>) -> ExitCode {
     // 1. Build the tool. Its workspace inherits no config from the repo root
     //    beyond .cargo/config.toml discovery walking up (panic = abort — fine
     //    for a pure-Rust CLI; tools/lints needed unwind only for
-    //    librustc_driver, which this does not link).
+    //    librustc_driver, which this does not link). No `-q`: a cold release
+    //    build of the ra_ap universe takes many minutes, and cargo's per-crate
+    //    progress is the only sign of life (this command is what Zed's context
+    //    server spawns).
     let profile = if release { "release" } else { "debug" };
     let mut build = Command::new("cargo");
-    build.args(["build", "-q"]);
+    build.arg("build");
     if release {
         build.arg("--release");
     }
@@ -166,6 +173,33 @@ fn callgraph(args: Vec<String>) -> ExitCode {
         command.arg("--json").arg(&default_out);
     }
     command.args(&passthrough).current_dir(&root);
+
+    // The MCP server is a long-running process that a host spawns and
+    // kills (e.g. Zed's `context_servers`). Spawn+wait would leave the
+    // loaded rust-analyzer database orphaned behind this process when the
+    // host kills the front `cargo`, so for `mcp` this process execs into
+    // the server instead — host shutdown lands on the server itself, and
+    // its stdin EOF (the MCP stdio contract) exits it cleanly.
+    if passthrough.first().map(String::as_str) == Some("mcp") {
+        #[cfg(unix)]
+        {
+            let error = command.exec();
+            eprintln!("error: could not exec {}: {error}", bin.display());
+            return ExitCode::FAILURE;
+        }
+        #[cfg(not(unix))]
+        {
+            return match command.status() {
+                | Ok(status) if status.success() => ExitCode::SUCCESS,
+                | Ok(_) => ExitCode::FAILURE,
+                | Err(error) => {
+                    eprintln!("error: could not run {}: {error}", bin.display());
+                    ExitCode::FAILURE
+                },
+            };
+        }
+    }
+
     match command.status() {
         | Ok(status) if status.success() => ExitCode::SUCCESS,
         | Ok(_) => ExitCode::FAILURE,
